@@ -216,7 +216,7 @@ if ! verify_helper "$NEW"; then
 fi
 mv -f "$NEW" "$DIR/parachute-keyboard" # atomic swap
 
-# Writes stdin to /Library/LaunchDaemons/$1.plist (root:wheel 0644) and (re)loads it.
+# Writes stdin to /Library/LaunchDaemons/$1.plist (root:wheel 0644) and (re)loads it, re-enabling the label first.
 load_daemon() {
   plist="/Library/LaunchDaemons/$1.plist"
   cat >"$plist.new"
@@ -230,6 +230,7 @@ load_daemon() {
     sleep 0.5
     i=$((i + 1))
   done
+  launchctl enable "system/$1" # a label left disabled (launchctl disable) would make bootstrap fail
   launchctl bootstrap system "$plist"
 }
 

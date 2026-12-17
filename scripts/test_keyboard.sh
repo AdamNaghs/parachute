@@ -246,6 +246,42 @@ expect "read_driver_state: enabled" enabled "$(driver activated_enabled)"
 expect "read_driver_state: old version + enabled" enabled "$(driver "terminated_waiting_to_uninstall_on_reboot activated_enabled")"
 expect "read_driver_state: waiting" waiting "$(driver activated_waiting_for_user)"
 
+# load_daemon with a stub launchctl that records its calls; the extracted copy writes plists to $T, not /Library.
+mkdir "$T/ld" "$T/LaunchDaemons"
+cat >"$T/ld/launchctl" <<EOF
+#!/bin/sh
+echo "\$*" >>"$T/launchctl.log"
+case \$1 in print) exit 1 ;; enable) exit "\${STUB_ENABLE_RC:-0}" ;; esac
+EOF
+printf '#!/bin/sh\n' >"$T/ld/chown" # root:wheel needs root; the rest of load_daemon runs for real on $T
+chmod +x "$T/ld/launchctl" "$T/ld/chown"
+{
+  grep '^LABEL=' scripts/setup_keyboard.sh
+  sed -n '/^load_daemon() {/,/^}/p' scripts/setup_keyboard.sh | sed "s|/Library/LaunchDaemons|$T/LaunchDaemons|"
+} >"$T/load_daemon.sh"
+LABEL=$(sed -n 's/^LABEL=//p' scripts/setup_keyboard.sh)
+# The labels exactly as setup passes them to load_daemon ($LABEL.<job>).
+# shellcheck disable=SC2016 # matches the literal text $LABEL in setup
+jobs=$(sed -n 's/^ *load_daemon "\$LABEL\.\([a-z-]*\)".*/\1/p' scripts/setup_keyboard.sh)
+expect "setup loads two launchd labels" "karabiner-daemon
+keyboard" "$jobs"
+plist='<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>'
+load() { # job [enable exit code]: runs the extracted load_daemon for $LABEL.job with set -e, as setup does
+  echo "$plist" | STUB_ENABLE_RC=${2:-0} PATH="$T/ld:$PATH" sh -ec '. "$1"; load_daemon "$LABEL.$2"' _ \
+    "$T/load_daemon.sh" "$1"
+}
+for job in $jobs; do
+  : >"$T/launchctl.log"
+  load "$job"
+  expect "launchctl enable: before bootstrap for $LABEL.$job" "enable system/$LABEL.$job
+bootstrap system $T/LaunchDaemons/$LABEL.$job.plist" "$(grep -E '^(enable|bootstrap) ' "$T/launchctl.log")"
+  : >"$T/launchctl.log"
+  rc=0
+  load "$job" 1 || rc=$?
+  expect "launchctl enable: a failed enable stops before bootstrap ($LABEL.$job)" "1 0" \
+    "$rc $(grep -c '^bootstrap ' "$T/launchctl.log")"
+done
+
 rc=0
 scripts/uninstall_keyboard.sh --user nobody >"$T/out" 2>"$T/err" || rc=$?
 expect "uninstall not as root -> exit 1, one stderr line" "1 1" "$rc $(wc -l <"$T/err" | tr -d ' ')"
