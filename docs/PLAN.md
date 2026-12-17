@@ -63,6 +63,12 @@ Every design choice is judged by one question: **does it reduce the seconds Skyd
   - The user **saw "2+2=4"** from d, even though AX showed nothing. Trivial answers are drawn on screen with no 'Working'.
   - The user saw the Calculator text sit in the composer and believed that task "never started". Yet 'Working' showed, and Calculator's process launched 24 s after Return. **Submitted text staying in the box looks unsent to the user.**
   - About 2 min later Skydive was by itself in the **Typing composer with replayd 0**: the muted voice session had closed on its own (exact timing unknown).
+  - **Correction:** the Calculator command ran only because the **user pressed Enter** after the probe. **Our Return to Skydive's pid never reached the field.**
+  - Submit tests run by the planner, twice, with the user watching:
+    - Keyboard events posted with `CGEventPostToPid`, unicode chars or Return, **never reach the Instructions field** while another app (Terminal) is active. The AX-set text appears and stays unsent.
+    - Earlier "successes" happened only when the panel happened to have keyboard focus.
+  - Focus-free routes still untested. The field's settable AX attributes are `AXFocused`, `AXSelectedText`, `AXSelectedTextRange` and `AXValue`; its parameterized ones include `AXReplaceRangeWithText`. Actions: AXPress, AXShowMenu. The Launcher window allows only AXRaise, and its `AXFocused`/`AXMain` aren't settable.
+  - **Control+Space doesn't hide the panel after a task:** it was visible at the end of every planner test.
   - **AXPress 'Stop Skydive' while idle (Typing composer) did nothing** (err 0). There was no change in 6 s and the panel stayed visible. It is probably a task-stop only.
 - Unknown: whether a visible or minimized Skydive in **Typing** mode with no task bills. The ledger (T4) lets the user measure this.
 
