@@ -1154,17 +1154,44 @@ def test_in_app_bundle(exe, inside):
     assert m.in_app_bundle(exe) is inside
 
 
-@pytest.mark.parametrize("argv, alerted", [(["run"], False), ([], True)])  # inside the app, no command means app
-def test_second_instance_exits_1_and_the_app_alerts_once(tmp_path, monkeypatch, argv, alerted):
+STUB = "/Applications/parachute.app/Contents/MacOS/parachute"
+
+
+def test_inside_the_app_the_stub_is_the_binary(env, monkeypatch):
+    """Briefcase's stub leaves sys.executable empty: argv[0] is the stub, so app mode and restart still work."""
+    monkeypatch.setattr(m.sys, "executable", "")
+    monkeypatch.setattr(m.sys, "orig_argv", [STUB, "app", "--dry-run", "--wav", "f.wav"])
+    execs = []
+    monkeypatch.setattr(m.os, "execv", lambda *a: execs.append(a))
+    assert m.in_app_bundle()
+    env.ctl.restart()
+    assert execs == [(STUB, [STUB, "app", "--dry-run", "--wav", "f.wav"])]
+
+
+@pytest.fixture
+def second_instance(tmp_path, monkeypatch):
+    """Another parachute holds the lock; in_app_bundle is True, so no command means app."""
     from parachute import menubar
     monkeypatch.setattr(m, "in_app_bundle", lambda: True)
     alerts = []
     monkeypatch.setattr(menubar, "alert_already_running", lambda: alerts.append(1))
     held = config.single_instance(config.LOCK)
-    with pytest.raises(SystemExit) as exit_:
-        m.main([*argv, "--config", str(tmp_path / "c.toml")])
-    assert str(exit_.value.code) == "parachute is already running" and alerts == ([1] if alerted else [])
+    yield alerts, ["--config", str(tmp_path / "c.toml")]
     held.close()
+
+
+def test_second_headless_instance_exits_1_without_an_alert(second_instance, capsys):
+    alerts, args = second_instance
+    with pytest.raises(SystemExit) as exit_:
+        m.main(["run", *args])
+    assert exit_.value.code == 1 and alerts == []  # an int: Briefcase's stub shows no crash dialog for it
+    assert "parachute is already running" in capsys.readouterr().err
+
+
+def test_second_app_alerts_once_then_exits_0(second_instance, capsys):
+    alerts, args = second_instance
+    assert m.main(args) is None  # a normal return: the stub exits 0 and never shows its crash dialog
+    assert alerts == [1] and "parachute is already running" in capsys.readouterr().err
 
 
 def test_warm_then_run_shows_loading_and_listens_only_after(env):

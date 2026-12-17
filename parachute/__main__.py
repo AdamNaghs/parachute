@@ -106,7 +106,8 @@ class Controller:
     def restart(self) -> None:
         """Menu bar "Restart": shut down, then re-run the same command (settings.json is re-read at startup)."""
         self.shutdown()
-        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+        exe = _binary()
+        os.execv(exe, [exe, *sys.orig_argv[1:]])
 
     def apply_settings(self) -> None:
         """Menu bar (main thread): re-read settings.json into cfg. Attribute updates only, never Skydive.
@@ -412,10 +413,16 @@ class DryRun:
         return act
 
 
+def _binary() -> str:
+    """The program we run as: Python, or inside parachute.app Briefcase's stub (it leaves sys.executable empty;
+    argv[0] is the stub, and the rest of argv is ours: no -m)."""
+    return sys.executable or sys.orig_argv[0]
+
+
 def in_app_bundle(executable: str | None = None) -> bool:
     """True inside parachute.app (Briefcase's stub, <name>.app/Contents/MacOS/<name>). Framework Python's own
     Python.app doesn't count."""
-    exe = executable or sys.executable
+    exe = executable or _binary()
     return ".app/Contents/" in exe and "/Python.app/" not in exe
 
 
@@ -449,10 +456,11 @@ def main(argv: list[str] | None = None) -> None:
         sys.stdout.reconfigure(line_buffering=True)
     lock = config.single_instance(config.LOCK)  # held until exit; exec (restart) releases it for the new image
     if lock is None:
-        if cmd == "app":
-            from parachute.menubar import alert_already_running
-            alert_already_running()
-        sys.exit("parachute is already running")
+        print("parachute is already running", file=sys.stderr, flush=True)
+        if cmd != "app":
+            sys.exit(1)  # an int code: Briefcase's stub shows its crash dialog for a SystemExit message, not for this
+        from parachute.menubar import alert_already_running
+        return alert_already_running()  # then a normal exit 0: no crash dialog
 
     from parachute.stt import Transcriber, load_message  # lazy: loads MLX, not needed for `report`
 

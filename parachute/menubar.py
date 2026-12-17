@@ -210,7 +210,7 @@ def _ask(text: str, info: str, *rows, button: str = "Save") -> list[str] | None:
 
 def alert_already_running() -> None:
     """A second `parachute app` says so once, then exits."""
-    _alert("parachute is already running", "Use its menu bar item, or quit it there first.")
+    _alert("parachute is already running", "Find it in the menu bar.")
 
 
 def _or_alert(title: str, action) -> None:
