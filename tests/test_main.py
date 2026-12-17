@@ -1304,13 +1304,18 @@ def test_quit_while_loading_never_opens_the_mic(env):
     env.ctl.warm_then_run("banner")
 
 
-def test_speech_model_failure_stops_with_a_reason(env):
+@pytest.mark.parametrize("loading,error", [
+    ("Loading speech model…", "speech model failed to load (OSError)"),
+    ("Downloading speech model (about 2.5 GB)…", "Couldn't download Parakeet v3: pick Whisper in Speech Model")])
+def test_speech_model_failure_stops_with_a_reason(env, loading, error):
     def fail():
-        raise OSError("no network")
-    env.stt.warm, env.ctl.loading = fail, "Downloading speech model (about 1.6 GB)…"
-    with pytest.raises(OSError):
+        raise OSError("no network at /Users/someone/.cache token=hf_secret")
+    env.stt.warm, env.ctl.loading = fail, loading
+    env.stt.model = "mlx-community/parakeet-tdt-0.6b-v3"
+    with pytest.raises(RuntimeError) as raised:
         env.ctl.warm_then_run("banner")
-    assert (env.ctl.loading, env.ctl.last_error) == (None, "speech model failed to load (OSError)")
+    assert str(raised.value) == "speech model failed to load (OSError)" and raised.value.__suppress_context__
+    assert (env.ctl.loading, env.ctl.last_error) == (None, error)  # the type only, never the exception's text
 
 
 # --- R3 review, finding 1: inside Parachute.app nothing a caller passes may pick the audio, config or models ---

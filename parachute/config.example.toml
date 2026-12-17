@@ -8,7 +8,7 @@ boost = 1.0                             # sherpa-onnx boosting score: higher tri
 threshold = 0.2                         # sherpa-onnx trigger threshold: lower triggers more easily
 
 [stt]
-model = "mlx-community/whisper-large-v3-turbo"
+model = "mlx-community/parakeet-tdt-0.6b-v3"  # parakeet: about 3x faster, half the memory, English + European languages. whisper ("mlx-community/whisper-large-v3-turbo"): most accurate, 99 languages, better with strong accents
 language = "en"                         # "" = auto-detect (adds ~0.85 s per command)
 initial_prompt = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."  # names Whisper should spell right
 app_vocab = false                       # also add your installed app names to that prompt (raised WER in tests)

@@ -6,13 +6,15 @@ import numpy as np
 import pytest
 from huggingface_hub import try_to_load_from_cache
 
-from parachute.config import Stt
+from parachute.config import STT_MODELS, Stt
+
+WHISPER = STT_MODELS[0]
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIPS = ROOT / "testdata/clips/stt"
 
 
-@pytest.mark.skipif(not isinstance(try_to_load_from_cache(Stt().model, "config.json"), str),
+@pytest.mark.skipif(not isinstance(try_to_load_from_cache(WHISPER, "config.json"), str),
                     reason="Whisper model not downloaded (run Transcriber.warm() once)")
 def test_transcribes_command():
     from parachute.stt import Transcriber
@@ -23,7 +25,7 @@ def test_transcribes_command():
                         "Computah, open Safari and go to apple.com", "daniel_safari"], check=True)
     with wave.open(str(path)) as f:
         audio = np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
-    text = Transcriber(Stt()).transcribe(audio).lower()
+    text = Transcriber(Stt(model=WHISPER)).transcribe(audio).lower()
     assert text == text.strip()
     for word in ("open", "safari", "apple.com"):
         assert word in text
@@ -63,7 +65,7 @@ def test_transcribe_reads_language_and_prompt_live(monkeypatch):
 
     calls = []
     monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda audio, **kw: calls.append(kw) or {"text": " hi "})
-    cfg = Stt(language="en", initial_prompt="Skydive.", app_vocab=False)
+    cfg = Stt(model=WHISPER, language="en", initial_prompt="Skydive.", app_vocab=False)
     t = stt.Transcriber(cfg, "jarvis")
     assert t.transcribe(np.zeros(160, np.float32)) == "hi"
     cfg.language, cfg.initial_prompt = "", "Slack."  # menu bar: auto-detect, new prompt, no restart
@@ -87,7 +89,7 @@ def test_transcribe_debug_line_has_text_language_and_time(monkeypatch, capsys, d
 
     monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda audio, **kw: {"text": " Commuter, open Safari. ",
                                                                             "language": "en"})
-    t = stt.Transcriber(Stt(app_vocab=False), "computah")
+    t = stt.Transcriber(Stt(model=WHISPER, app_vocab=False), "computah")
     assert t.transcribe(np.zeros(32000, np.float32)) == "Commuter, open Safari."
     out = capsys.readouterr().out
     assert out.startswith("debug: stt[whisper]: 'Commuter, open Safari.' (language en, ") and out.endswith(
@@ -104,7 +106,7 @@ def test_backend_follows_the_model():
     import parachute.stt as stt
     assert [stt.backend(m) for m in ("mlx-community/whisper-large-v3-turbo", PARAKEET, "/x/Parakeet-local")] == [
         "whisper", "parakeet", "parakeet"]
-    assert stt.Transcriber(Stt(app_vocab=False)).supports_language is True
+    assert stt.Transcriber(Stt(model=WHISPER, app_vocab=False)).supports_language is True
     assert stt.Transcriber(Stt(model=PARAKEET, app_vocab=False)).supports_language is False
 
 
@@ -119,7 +121,7 @@ def test_the_model_is_read_once_a_new_one_needs_a_restart(monkeypatch):
     import parachute.stt as stt
     calls = []
     monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda audio, **kw: calls.append(kw) or {"text": "hi"})
-    cfg = Stt(app_vocab=False)
+    cfg = Stt(model=WHISPER, app_vocab=False)
     t = stt.Transcriber(cfg, "computah")
     cfg.model = PARAKEET  # the menu saved it: applies at the restart that builds a new Transcriber
     t.transcribe(np.zeros(160, np.float32))
@@ -176,3 +178,55 @@ def test_parakeet_refuses_a_model_that_isnt_16_khz(monkeypatch):
 def test_load_message_names_the_parakeet_download(tmp_path):
     from parachute.stt import load_message
     assert load_message(PARAKEET, cache_dir=str(tmp_path)) == "Downloading speech model (about 2.5 GB)…"
+
+
+def test_parakeet_is_the_default_and_the_example_config_says_so():
+    from pathlib import Path
+
+    import parachute.stt as stt
+    assert Stt().model == PARAKEET and stt.backend(Stt().model) == "parakeet"
+    example = (Path(stt.__file__).parent / "config.example.toml").read_text()
+    assert f'model = "{PARAKEET}"' in example and WHISPER in example  # the comment names Whisper's id to copy
+
+
+def test_upgrader_downloads_parakeet_and_never_falls_back_to_whisper(tmp_path, monkeypatch):
+    import parakeet_mlx
+    from huggingface_hub import try_to_load_from_cache
+
+    import parachute.stt as stt
+    hub = tmp_path / "hub"  # an HF cache holding only Whisper, as 0.1.0 left it
+    whisper = hub / "models--mlx-community--whisper-large-v3-turbo"
+    for d in ("refs", "snapshots/abc"):
+        (whisper / d).mkdir(parents=True)
+    (whisper / "refs/main").write_text("abc")
+    (whisper / "snapshots/abc/config.json").write_text("{}")
+    before = sorted(p.relative_to(hub) for p in hub.rglob("*"))
+    assert isinstance(try_to_load_from_cache(WHISPER, "config.json", cache_dir=str(hub)), str)
+    assert stt.load_message(Stt().model, cache_dir=str(hub)) == "Downloading speech model (about 2.5 GB)…"
+    assert stt.load_message(WHISPER, cache_dir=str(hub)) == "Loading speech model…"
+
+    def offline(repo):
+        raise OSError("offline: /Users/someone/.cache/huggingface token=hf_secret")
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", offline)
+    monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda *a, **kw: pytest.fail("fell back to Whisper"))
+    with pytest.raises(OSError):
+        stt.Transcriber(Stt()).warm()
+    assert sorted(p.relative_to(hub) for p in hub.rglob("*")) == before  # Whisper's weights untouched
+
+
+def test_download_error_names_the_model_and_fits_the_menu():
+    import parachute.stt as stt
+    assert stt.download_error(PARAKEET) == "Couldn't download Parakeet v3: pick Whisper in Speech Model"
+    assert stt.download_error(WHISPER) == "Couldn't download Whisper: pick Parakeet v3 in Speech Model"
+    assert all(len(stt.download_error(m)) <= 60 for m in STT_MODELS)  # the Stopped line cuts at 60
+
+
+@pytest.mark.parametrize("language,warned", [("en", False), ("", False), ("uk", False), ("ja", True),
+                                             ("x" * 40, True)])
+def test_parakeet_warns_once_about_a_language_it_lacks(language, warned, capsys):
+    import parachute.stt as stt
+    stt.Transcriber(Stt(language=language, app_vocab=False))
+    stt.Transcriber(Stt(model=WHISPER, language=language, app_vocab=False))  # Whisper: never
+    out = capsys.readouterr().out
+    assert out == (f"stt: Parakeet doesn't support language {language[:10]!r}; choose Whisper in Speech Model "
+                   "for it\n" if warned else "")

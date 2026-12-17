@@ -61,8 +61,7 @@ def test_values_for_the_defaults(tmp_path):
                               "skydive.mic_while_busy", "skydive.busy_wake", "skydive.prewarm", "guard.enabled",
                               "log.debug", "capture.end_silence_s", "capture.followup_wait_s",
                               "skydive.done_grace_s", "skydive.reply_linger_s", "wake.word")} == {
-        "login": True, "paused": False, "skydive.delivery": 0, "stt.language": 0,
-        "stt.model": list(menubar.MODELS).index(Config().stt.model),  # the effective default, whichever it is
+        "login": True, "paused": False, "skydive.delivery": 0, "stt.model": 0, "stt.language": 0,
         "stt.app_vocab": False, "skydive.mic_while_busy": False, "skydive.busy_wake": 0, "skydive.prewarm": False,
         "guard.enabled": True, "log.debug": False, "capture.end_silence_s": 1, "capture.followup_wait_s": 1,
         "skydive.done_grace_s": 1, "skydive.reply_linger_s": 2, "wake.word": "computah"}

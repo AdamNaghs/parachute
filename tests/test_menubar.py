@@ -325,8 +325,7 @@ def test_setup_needed_ranks_below_stopped_and_above_everything_else(status, titl
 def test_nothing_missing_leaves_the_status_line_alone(tmp_path):
     ctl = FakeController()
     v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW, FakeSetup())
-    assert v["status"] == ("Listening for “computah”", f"Voice delivery · {menubar.model_name(ctl.cfg.stt.model)}",
-                           "green")
+    assert v["status"] == ("Listening for “computah”", "Voice delivery · Parakeet v3", "green")
     assert v["setup"] is None and v["today"].startswith("Today\t0\t")
 
 
