@@ -123,10 +123,7 @@ static std::string not_ready_reason() {
   if (version_mismatched == 1) return "driver_version_mismatched";
   if (driver_activated == 0) return "driver_not_activated";
   if (driver_connected == 0) return "driver_not_connected";
-  if (keyboard_ready != 1) {
-    initialize_keyboard();  // no-op if already ready; recovers after a driver restart
-    return "not_ready";
-  }
+  if (keyboard_ready != 1) return "not_ready";
   return "";
 }
 
@@ -251,6 +248,8 @@ static int daemon_mode(const char* path, uid_t uid) {
       .warning_reported = [](const std::string& m) { note("warning %s", m.c_str()); },
       .connected = [] {
         set_state(daemon_connected, true, "daemon_connected");
+        // The only keyboard creation: once per connection to Karabiner's daemon (again only if that daemon
+        // restarted, which took the keyboard with it). Each new device can pop Keyboard Setup Assistant.
         initialize_keyboard();
       },
       .connect_failed = [](auto&&) { set_state(daemon_connected, false, "daemon_connected"); },

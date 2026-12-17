@@ -22,6 +22,15 @@ for job in keyboard karabiner-daemon; do # a karabiner-daemon plist exists only 
 done
 rm -f /var/run/parachute-keyboard.sock /Library/Logs/parachute-keyboard.log
 
+KBTYPE_PLIST=/Library/Preferences/com.apple.keyboardtype.plist
+if [ -e "$DIR/added-keyboardtype" ]; then
+  echo "Removing the keyboard type entry setup added"
+  if [ -e "$KBTYPE_PLIST" ]; then # PlistBuddy would create a missing file
+    /usr/libexec/PlistBuddy -c "Delete :keyboardtype:10203-5824-0" "$KBTYPE_PLIST" 2>/dev/null || true
+  fi
+  rm -f "$DIR/added-keyboardtype"
+fi
+
 if [ -e "$DIR/installed-driver" ]; then
   if [ -e /Applications/Karabiner-Elements.app ]; then
     echo "Keeping the Karabiner driver parachute installed: Karabiner-Elements now uses it"

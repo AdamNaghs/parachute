@@ -13,6 +13,8 @@ UPSTREAM_DAEMON_PLIST=/Library/LaunchDaemons/org.pqrs.service.daemon.Karabiner-V
 DIR="/Library/Application Support/parachute"
 LOG=/Library/Logs/parachute-keyboard.log
 SOCK=/var/run/parachute-keyboard.sock
+KBTYPE=/Library/Preferences/com.apple.keyboardtype
+KBTYPE_KEY=10203-5824-0 # ProductID-VendorID-0 of pqrs' virtual keyboard (0x27db, 0x16c0 in its parameters.hpp)
 LABEL=io.github.adamnaghs.parachute
 
 if [ "$(id -u)" != 0 ] || [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ]; then
@@ -25,9 +27,9 @@ install -d -o root -g wheel -m 0755 "$DIR"
 
 # --- 1. driver package ---
 if [ -e "$MANAGER_APP" ] || [ -e "$KE_APP" ]; then
-  echo "1/5 Karabiner VirtualHIDDevice driver package: already installed"
+  echo "1/6 Karabiner VirtualHIDDevice driver package: already installed"
 else
-  echo "1/5 Installing Karabiner-DriverKit-VirtualHIDDevice 9.0.0 (signed pkg from github.com/pqrs-org) ..."
+  echo "1/6 Installing Karabiner-DriverKit-VirtualHIDDevice 9.0.0 (signed pkg from github.com/pqrs-org) ..."
   tmp=$(mktemp -d) # root-owned, 0700
   trap 'rm -rf "$tmp"' EXIT
   curl -fsSL -o "$tmp/vhid.pkg" "$PKG_URL"
@@ -44,13 +46,13 @@ activated() {
   systemextensionsctl list 2>/dev/null | grep -F org.pqrs.Karabiner-DriverKit-VirtualHIDDevice | grep -qF '[activated enabled]'
 }
 if activated; then
-  echo "2/5 Driver extension: activated"
+  echo "2/6 Driver extension: activated"
 else
   if [ ! -x "$MANAGER_APP/Contents/MacOS/Karabiner-VirtualHIDDevice-Manager" ]; then
-    echo "2/5 Driver extension is not active. Open Karabiner-Elements to activate its driver, then re-run." >&2
+    echo "2/6 Driver extension is not active. Open Karabiner-Elements to activate its driver, then re-run." >&2
     exit 1
   fi
-  echo "2/5 Activating the driver extension ..."
+  echo "2/6 Activating the driver extension ..."
   sudo -H -u "$SUDO_USER" "$MANAGER_APP/Contents/MacOS/Karabiner-VirtualHIDDevice-Manager" activate
   echo "    Approve it now: System Settings > General > Login Items & Extensions > Driver Extensions"
   echo "    (turn on Karabiner-DriverKit-VirtualHIDDevice). Waiting up to 2 minutes ..."
@@ -67,7 +69,7 @@ else
 fi
 
 # --- 3. helper binary ---
-echo "3/5 Building the helper as $SUDO_USER and installing it to $DIR ..."
+echo "3/6 Building the helper as $SUDO_USER and installing it to $DIR ..."
 sudo -H -u "$SUDO_USER" scripts/build_keyboard.sh
 # A root daemon must never run a user-writable file, so it runs a root-owned copy, swapped in atomically.
 install -o root -g wheel -m 0755 helpers/bin/parachute-keyboard "$DIR/.parachute-keyboard.new"
@@ -90,18 +92,27 @@ load_daemon() {
   launchctl bootstrap system "$plist"
 }
 
-# --- 4. Karabiner's daemon (mediates between clients and the driver) ---
+# --- 4. keyboard type: without it every appearance of the virtual keyboard opens Keyboard Setup Assistant ---
+if /usr/libexec/PlistBuddy -c "Print :keyboardtype:$KBTYPE_KEY" "$KBTYPE.plist" >/dev/null 2>&1; then
+  echo "4/6 Keyboard type for the virtual keyboard: already registered"
+else
+  echo "4/6 Registering the virtual keyboard as ANSI (stops Keyboard Setup Assistant popping up) ..."
+  defaults write "$KBTYPE" keyboardtype -dict-add "$KBTYPE_KEY" -int 40
+  touch "$DIR/added-keyboardtype" # uninstall removes the entry only if this exists
+fi
+
+# --- 5. Karabiner's daemon (mediates between clients and the driver) ---
 if [ -e "$KE_APP" ]; then
-  echo "4/5 Karabiner-Elements runs its own VirtualHIDDevice daemon; not adding one"
+  echo "5/6 Karabiner-Elements runs its own VirtualHIDDevice daemon; not adding one"
 elif [ -e "$UPSTREAM_DAEMON_PLIST" ]; then
-  echo "4/5 Karabiner VirtualHIDDevice daemon: already managed by $UPSTREAM_DAEMON_PLIST"
+  echo "5/6 Karabiner VirtualHIDDevice daemon: already managed by $UPSTREAM_DAEMON_PLIST"
 else
   if ! launchctl print "system/$LABEL.karabiner-daemon" >/dev/null 2>&1 && pgrep -qf "$VHID_DAEMON"; then
-    echo "4/5 A Karabiner-VirtualHIDDevice-Daemon is already running outside launchd (started by hand?)." >&2
+    echo "5/6 A Karabiner-VirtualHIDDevice-Daemon is already running outside launchd (started by hand?)." >&2
     echo "    Stop it (Ctrl-C in its Terminal, or: sudo killall Karabiner-VirtualHIDDevice-Daemon), then re-run." >&2
     exit 1
   fi
-  echo "4/5 Loading the Karabiner VirtualHIDDevice daemon ($LABEL.karabiner-daemon) ..."
+  echo "5/6 Loading the Karabiner VirtualHIDDevice daemon ($LABEL.karabiner-daemon) ..."
   load_daemon "$LABEL.karabiner-daemon" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -122,8 +133,8 @@ else
 EOF
 fi
 
-# --- 5. our helper ---
-echo "5/5 Loading the keyboard helper ($LABEL.keyboard), serving only uid $USER_ID ..."
+# --- 6. our helper ---
+echo "6/6 Loading the keyboard helper ($LABEL.keyboard), serving only uid $USER_ID ..."
 rm -f "$SOCK" # so the wait below can't see a stale socket
 load_daemon "$LABEL.keyboard" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
