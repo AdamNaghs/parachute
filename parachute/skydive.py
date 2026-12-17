@@ -413,11 +413,12 @@ def state() -> str:
 def _hide() -> bool:
     """Control+Space until the launcher is gone, at most twice. Never presses while the launcher is gone (that
     re-opens it) or while Skydive is busy (it ignores Control+Space then). The 2nd press is for an unfocused
-    panel, which the 1st press only focuses. False if Skydive stayed busy for 5 s (nothing pressed then)."""
-    for busy_wait_s in (5, 0):
+    panel, which the 1st press only focuses. False if Skydive is busy (nothing pressed then); never waits for
+    that, so the caller's poll loop and wake word keep running."""
+    for _ in range(2):
         if not is_visible():
             return True
-        if not _wait(lambda: not busy(), busy_wait_s):
+        if busy():
             return False
         _press(_SPACE, _CTRL)
         _wait(lambda: not is_visible(), 1.5)  # live: one press hides it in ~0.75 s
@@ -434,7 +435,7 @@ def end_session(end_action: str) -> str:
         Still visible: quit -> "quit" if the voice session is open (replayd), else "visible_idle" (an idle
         Typing composer; usage starts only when you type or it listens).
         Without Accessibility permission nothing can be pressed -> "no_accessibility".
-    Both minimize actions: Skydive still busy after 5 s -> "busy", nothing pressed; call again later.
+    Both minimize actions: Skydive busy -> "busy" at once, nothing pressed; call again once it's done.
     quit: terminate com.openai.sky.dive -> "quit".
     """
     if end_action == "quit":

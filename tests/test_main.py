@@ -229,25 +229,27 @@ def test_wake_word_during_linger_cancels_the_end(env):
     assert names(env.sky)[-1] == "send_command"
 
 
-def test_busy_end_keeps_the_session_and_retries(env):
+def test_busy_end_keeps_watching_until_really_done(env):
     env.say("Computah, open Calculator")
-    env.sky.end_step = "busy"  # Skydive stayed busy: end_session pressed nothing
+    env.sky.working, env.sky.end_step = True, "busy"  # Skydive ignores Control+Space while busy
     env.say("Computah stop")
     assert env.ctl.active and not ended(env)
-    poll(env, 2)
-    assert names(env.sky).count("end_session") == 3 and not ended(env)
-    env.sky.end_step = "minimize"
+    poll(env, 120)  # a long task: supervised, no retries, no give-up
+    assert env.ctl.active and names(env.sky).count("end_session") == 1 and not ended(env)
+    env.sky.working, env.sky.end_step = False, "minimize"
+    poll(env, int(env.cfg.skydive.done_grace_s) - 1)
+    assert env.ctl.active
     poll(env)
-    assert not env.ctl.active and ended(env)[-1]["end_reason"] == "stop" and ended(env)[-1]["end_step"] == "minimize"
+    assert not env.ctl.active and ended(env)[-1]["end_reason"] == "done" and ended(env)[-1]["end_step"] == "minimize"
 
 
-def test_busy_end_retries_are_bounded(env):
-    env.say("Computah, open Calculator")
-    env.sky.end_step = "busy"
+def test_busy_stop_on_hand_opened_skydive_is_supervised(env):
+    env.sky.visible, env.sky.end_step = True, "busy"
     env.say("Computah stop")
-    poll(env, m.END_RETRIES + 5)
-    assert names(env.sky).count("end_session") == m.END_RETRIES + 1
-    assert not env.ctl.active and ended(env)[-1]["end_step"] == "busy" and len(ended(env)) == 1
+    assert env.ctl.active and not ended(env)
+    env.sky.end_step = "minimize"
+    poll(env, int(env.cfg.skydive.done_grace_s))
+    assert not env.ctl.active and ended(env)[-1]["end_reason"] == "done"
 
 
 def test_shutdown_does_not_wait_on_busy(env):

@@ -428,14 +428,16 @@ def test_end_session_never_presses_while_busy(monkeypatch, fast_clock, action):
     assert skydive.end_session(action) == "busy" and MIN not in f.keys
     f = FakeSkydive(monkeypatch, "typing", layers=[105, 106])  # acting: no 'Working' in AX
     assert skydive.end_session(action) == "busy" and f.keys == []
-    fake_windows, calls = skydive._windows, iter(range(100))
-
-    def windows():
-        if next(calls) == 5:
-            f.layers = []  # acting ends within the 5 s wait
-        return fake_windows()
-    monkeypatch.setattr(skydive, "_windows", windows)
+    f.layers = []  # acting ended: the next call hides it
     assert skydive.end_session(action) == "minimize" and f.keys == [MIN]
+
+
+def test_end_session_returns_busy_without_waiting(monkeypatch, fast_clock):
+    FakeSkydive(monkeypatch, "typing", layers=[105])
+    monkeypatch.setattr(skydive.time, "sleep", lambda s: pytest.fail("end_session waited while busy"))
+    t0 = skydive.time.monotonic()
+    assert skydive.end_session("minimize_verified") == "busy" and skydive.end_session("minimize") == "busy"
+    assert skydive.time.monotonic() - t0 < 1  # fake clock: only a few reads, no polling loop
 
 
 def test_end_session_never_presses_when_the_launcher_is_gone(monkeypatch, fast_clock):
