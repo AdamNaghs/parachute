@@ -79,7 +79,7 @@ In Skydive's settings:
 
 Two parachute options in `config.toml`:
 
-- `prewarm` (`[skydive]`, off by default until the focus guard lands): opens Skydive in Typing mode while Whisper transcribes, so the command is sent sooner. If the transcript turns out to be a false trigger or "stop", parachute closes Skydive again and logs `prewarm_wasted`, which `parachute report` counts.
+- `prewarm` (`[skydive]`): opens Skydive in Typing mode while Whisper transcribes, so the command is sent sooner. It is off by default because a false wake-word trigger would also open Skydive; parachute closes it again and logs `prewarm_wasted`, which `parachute report` counts. It is safe to enable after the calibration step below.
 - `app_vocab` (`[stt]`, on by default): adds the names of the apps in `/Applications` and `~/Applications` to Whisper's prompt, so it can spell unusual app names. On the built-in accent test it raised the word error rate from 1.5% to 4.1% (Whisper copies the list's Title Case and runs words together, e.g. "OpenSafari"), so set `app_vocab = false` unless Whisper keeps mishearing one of your apps.
 
 ## Changing the wake word
