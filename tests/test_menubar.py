@@ -190,6 +190,43 @@ def test_save_and_restart_writes_nothing_and_never_restarts_on_a_bad_value():
     assert not settings.PATH.exists() and ctl.calls == []
 
 
+LIVE_ITEMS = {  # the menu action each live item runs -> what it saves
+    "stop phrases": (lambda ctl: menubar.set_stop_phrases(ctl, "stop, hold on"),
+                     {"wake.stop_phrases": ["stop", "hold on"]}),
+    "English": (lambda ctl: menubar.change(ctl, "stt.language", "en"), {"stt.language": "en"}),
+    "Detect automatically": (lambda ctl: menubar.change(ctl, "stt.language", ""), {"stt.language": ""}),
+    "words": (lambda ctl: menubar.set_words(ctl, "  Jarvis. Figma, Linear. "), {"stt.initial_prompt": "Jarvis. Figma, Linear."}),
+    "app names": (menubar.toggle_app_vocab, {"stt.app_vocab": True}),
+}
+
+
+@pytest.mark.parametrize("name", LIVE_ITEMS)
+def test_live_items_save_and_apply_without_restarting(name):
+    action, saved = LIVE_ITEMS[name]
+    ctl = FakeController()
+    action(ctl)
+    assert ctl.calls == [("apply", saved)]  # applied after the save, and no ("restart",)
+
+
+@pytest.mark.parametrize("action", [
+    lambda ctl: menubar.set_stop_phrases(ctl, " , "),
+    lambda ctl: menubar.set_stop_phrases(ctl, "stop, hold-on"),
+    lambda ctl: menubar.set_words(ctl, "x" * 301),
+    lambda ctl: menubar.set_wake_word(ctl, "jarvis", "ok, not-ok", SHOWN),
+])
+def test_bad_dialog_input_saves_and_applies_nothing(action):
+    ctl = FakeController()
+    with pytest.raises(ValueError):
+        action(ctl)
+    assert not settings.PATH.exists() and ctl.calls == []
+
+
+def test_wake_word_item_restarts_once_after_saving():
+    ctl = FakeController()
+    menubar.set_wake_word(ctl, "jarvis", SHOWN, SHOWN)
+    assert ctl.calls == [("apply", {"wake.word": "jarvis", "wake.aliases": []}), ("restart",)]
+
+
 def test_stats_rereads_the_ledger_at_most_every_5_s(monkeypatch):
     calls = []
     monkeypatch.setattr(ledger, "report", lambda path, now: calls.append(now) or {"at": now})

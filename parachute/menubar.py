@@ -74,10 +74,33 @@ def change(ctl, key: str, value) -> None:
 
 
 def save_and_restart(ctl, changes: dict) -> None:
-    """Settings read at startup: one write (nothing if any value is bad), then restart, never after a failed save."""
+    """Settings read at startup: one write (nothing if any value is bad), then restart, never after a failed save.
+    Only for what needs it: a restart drops an open session and leaves a busy Skydive unwatched."""
     settings.save_many(changes)
     ctl.apply_settings()
     ctl.restart()
+
+
+def set_wake_word(ctl, word_text: str, aliases_text: str, shown_aliases: str) -> None:
+    """The one item that restarts: the spotter tokenizes the wake word and aliases only at startup."""
+    save_and_restart(ctl, wake_changes(ctl.cfg.wake, word_text, aliases_text, shown_aliases))
+
+
+def set_stop_phrases(ctl, text: str) -> None:
+    change(ctl, "wake.stop_phrases", parse_list(text, "wake.stop_phrases"))
+
+
+def set_words(ctl, text: str) -> None:
+    text = text.strip()
+    if not settings.VALID["stt.initial_prompt"](text):
+        raise ValueError("Use up to 300 characters on one line.")
+    change(ctl, "stt.initial_prompt", text)
+
+
+def toggle_app_vocab(ctl) -> bool:
+    on = not ctl.cfg.stt.app_vocab
+    change(ctl, "stt.app_vocab", on)
+    return on
 
 
 def toggle_mic_while_busy(ctl) -> None:
@@ -165,7 +188,7 @@ def _alert(text: str, info: str, view=None, buttons=()) -> bool:
     return alert.runModal() == NSAlertFirstButtonReturn
 
 
-def _ask(text: str, info: str, *rows) -> list[str] | None:
+def _ask(text: str, info: str, *rows, button: str = "Save") -> list[str] | None:
     """Alert with a labelled text field per (label, value) row: the fields' text, or None on Cancel."""
     box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 300, 50 * len(rows)))
     fields = []
@@ -178,47 +201,40 @@ def _ask(text: str, info: str, *rows) -> list[str] | None:
         box.addSubview_(caption)
         box.addSubview_(field)
         fields.append(field)
-    if _alert(text, info, box, ("Save and restart", "Cancel")):
+    if _alert(text, info, box, (button, "Cancel")):
         return [str(f.stringValue()) for f in fields]
     return None
 
 
-def _try_restart(ctl, title: str, make_changes) -> None:
+def _or_alert(title: str, action) -> None:
+    """Run a dialog's save; a ValueError (bad input, nothing saved) becomes an alert naming the problem."""
     try:
-        save_and_restart(ctl, make_changes())
+        action()
     except ValueError as e:
         _alert(title, str(e))
-
-
-def _offer_restart(ctl, text: str, info: str) -> None:
-    if _alert(text, info, buttons=("Restart now", "Later")):
-        ctl.restart()
 
 
 def _ask_wake_word(ctl) -> None:
     w = ctl.cfg.wake
     shown = ", ".join(w.aliases)
-    got = _ask("Wake word", "Letters and spaces, up to 20. Saving restarts parachute.",
-               ("Wake word", w.word), ("Also accept (comma-separated)", shown))
+    got = _ask("Wake word", "Letters and spaces, up to 20. Takes effect after parachute restarts.",
+               ("Wake word", w.word), ("Also accept (comma-separated)", shown), button="Save and restart")
     if got:
-        _try_restart(ctl, "Wake word not changed", lambda: wake_changes(w, *got, shown))
+        _or_alert("Wake word not changed", lambda: set_wake_word(ctl, *got, shown))
 
 
 def _ask_stop_phrases(ctl) -> None:
-    got = _ask("Stop phrases", "Say the wake word, then one of these, to stop Skydive. Saving restarts parachute.",
+    got = _ask("Stop phrases", "Say the wake word, then one of these, to stop Skydive.",
                ("Stop phrases (comma-separated)", ", ".join(ctl.cfg.wake.stop_phrases)))
     if got:
-        _try_restart(ctl, "Stop phrases not changed",
-                     lambda: {"wake.stop_phrases": parse_list(got[0], "wake.stop_phrases")})
+        _or_alert("Stop phrases not changed", lambda: set_stop_phrases(ctl, got[0]))
 
 
 def _ask_words(ctl) -> None:
     got = _ask("Words to recognize", "Names and jargon Whisper should spell right, comma-separated.",
                ("Words", ctl.cfg.stt.initial_prompt))
-    if got and not settings.VALID["stt.initial_prompt"](got[0].strip()):
-        _alert("Words not changed", "Use up to 300 characters on one line.")
-    elif got:
-        _try_restart(ctl, "Words not changed", lambda: {"stt.initial_prompt": got[0].strip()})
+    if got:
+        _or_alert("Words not changed", lambda: set_words(ctl, got[0]))
 
 
 def run_menubar(controller, config_path: str = "config.toml") -> None:
@@ -250,15 +266,12 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
         items[label].setSubmenu_(sub)
         return sub
 
-    def choice(menu, key, value, label, then=None):
-        def act():
-            change(ctl, key, value)
-            if then:
-                then()
-        add(menu, f"{key}={value}", label, act)
+    def choice(menu, key, value, label):
+        add(menu, f"{key}={value}", label, lambda: change(ctl, key, value))
 
-    def restart_later(what):
-        return lambda: _offer_restart(ctl, what, "Takes effect after parachute restarts.")
+    def app_vocab():
+        if toggle_app_vocab(ctl):
+            _alert("Learn installed app names", "It can make recognition worse (see README).")
 
     menu = NSMenu.alloc().init()
     menu.setAutoenablesItems_(False)
@@ -288,14 +301,11 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
             choice(times, key, v, f"{v:g} s")
 
     sub = submenu(menu, "Speech recognition")
-    choice(sub, "stt.language", "en", "English", restart_later("Language"))
-    choice(sub, "stt.language", "", "Detect automatically", restart_later("Language"))
+    choice(sub, "stt.language", "en", "English")
+    choice(sub, "stt.language", "", "Detect automatically")
     sub.addItem_(sep())
     add(sub, "words", "Words to recognize…", lambda: _ask_words(ctl))
-    add(sub, "app_vocab", "Learn installed app names", lambda: (
-        change(ctl, "stt.app_vocab", not ctl.cfg.stt.app_vocab),
-        _offer_restart(ctl, "Learn installed app names",
-                       "Takes effect after parachute restarts. It can make recognition worse (see README).")))
+    add(sub, "app_vocab", "Learn installed app names", app_vocab)
 
     add(menu, "prewarm", "Open Skydive early (prewarm)",
         lambda: change(ctl, "skydive.prewarm", not ctl.cfg.skydive.prewarm))
