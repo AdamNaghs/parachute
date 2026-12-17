@@ -4,8 +4,9 @@ Skydive facts (verified 2026-12-16 on this Mac, Skydive 26.1214.1002552):
 - App: ~/.codex/skydive/Skydive.app, bundle id com.openai.sky.dive.
   Agent service: com.openai.sky.CUAService. Both appear as CoreAudio client processes.
 - Control+Space opens Skydive; pressing it again MINIMIZES (does not end the session).
-- Skydive NEVER takes keyboard focus (probe run 1), so any other system-wide keystroke lands in the
-  user's app. Everything except Control+Space goes through Accessibility (AX) on Skydive's own elements.
+- Skydive takes keyboard focus when it opens, but the user can click another app at any moment, so any
+  other system-wide keystroke may land in the user's app. Everything except Control+Space goes through
+  Accessibility (AX) on Skydive's own elements, which works whatever has focus.
 - Billing: "Usage starts when you type or Skydive begins listening." Listening while you're
   silent is billed. Whether an open, idle, Typing-mode Skydive is billed is unknown.
 NEVER post mouse events: any mouse movement hands control back from Skydive to the user.
@@ -198,10 +199,10 @@ def _post(key: int, down: bool, flags: int = 0) -> None:
 
 
 def _press(key: int, flags: int = 0) -> None:
-    """System-wide key press. Only Control+Space is allowed: Skydive never has keyboard focus."""
+    """System-wide key press. Only Control+Space (a global hotkey) is allowed: focus can't be relied on."""
     if (key, flags) != (_SPACE, _CTRL):
-        raise RuntimeError("refusing system-wide keystroke other than Control+Space: Skydive never has "
-                           "keyboard focus, so it would land in the user's app")
+        raise RuntimeError("refusing system-wide keystroke other than Control+Space: Skydive may not have "
+                           "keyboard focus, so it could land in the user's app")
     _check_accessibility()
     _post(key, True, flags)
     _post(key, False, flags)

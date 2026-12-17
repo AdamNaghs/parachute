@@ -3,7 +3,8 @@
     uv run python scripts/skydive_probe.py
 
 Uses only Control+Space and Accessibility (AX) actions on Skydive's own elements, plus at most one Return sent
-to Skydive's own process. No other keystrokes. Steps wait for Enter (s skips). Ctrl+C at any point still
+to Skydive's own process. No other keystrokes, and nothing depends on Skydive having keyboard focus: stay in
+this Terminal the whole run. Steps wait for Enter (s skips). Ctrl+C at any point still
 minimizes Skydive and turns its mic off (or quits it). The full log, with AX tree dumps, goes to
 ~/.parachute/probe-<timestamp>.txt. Paste the short SUMMARY block back to the planner.
 """
@@ -110,6 +111,7 @@ def main() -> None:
     except PermissionError as e:
         sys.exit(str(e))
     ready = True
+    log("Stay in this Terminal window the whole time; don't click Skydive.")
     log(f"Accessibility: OK. running={skydive.is_running()} visible={skydive.is_visible()} mic={skydive.mic_active()}")
 
     if step("a", "Open Skydive (Control+Space only if hidden), wait for its Instructions field, snapshot."):
@@ -143,12 +145,15 @@ def main() -> None:
         summary["d_set_value_ok"] = got is not None
         if got:
             rows, field = got
-            ax_dump("text set, before submit")
+            before = labels(ax_dump("text set, before submit"))
             tried = []
             for m in skydive.SUBMIT_ORDER:
                 ok = skydive._submit(m, rows, field)
-                tried.append(f"{m}={'sent' if ok else 'n/a'}")
-                if ok and ask(f"Submitted with {m!r}. Did Skydive start working on it? [y/n]") == "y":
+                # AX evidence first: the field clears or the labels change. Ask only if AX shows nothing.
+                seen = ok and skydive._wait(lambda: labels(skydive._ax_rows()) != before, 3)
+                tried.append(f"{m}={'n/a' if not ok else 'ax_changed' if seen else 'no_ax_change'}")
+                if seen or (ok and ask(f"AX shows no change after {m!r}. Did Skydive visibly start working? [y/n]")
+                            == "y"):
                     method = m
                     break
             summary["d_submit_tried"] = tried
@@ -180,14 +185,15 @@ def main() -> None:
         if got and skydive._submit(method, *got):
             time.sleep(2)
             ax_dump("working, before Stop Skydive")
-            row = skydive._ax_named(skydive._ax_rows(), skydive.STOP_SKYDIVE)
+            rows = skydive._ax_rows()
+            row = skydive._ax_named(rows, skydive.STOP_SKYDIVE)
             summary["g_press_err"] = skydive._ax_press(row[2]) if row else "not found"
             time.sleep(2)
             summary["g_after"] = (f"running={skydive.is_running()} visible={skydive.is_visible()} "
                                   f"mic={skydive.mic_active()}")
-            ax_dump("2 s after Stop Skydive")
-            summary["g_task_stopped"] = ask("Did the task stop (Calculator left mid-way or never opened)? [y/n]")
-            summary["g_panel_closed"] = ask("Did Skydive's panel close or disappear? [y/n]")
+            summary["g_panel_closed"] = not skydive.is_visible()
+            summary["g_labels_changed"] = labels(ax_dump("2 s after Stop Skydive")) != labels(rows)
+            summary["g_task_stopped"] = ask("Did the task visibly stop (Calculator left mid-way or never opened)? [y/n]")
 
     if step("h", "End: Control+Space to minimize, then check the mic after 1.5 s."):
         skydive._minimize()
