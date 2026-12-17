@@ -3,7 +3,7 @@ import json
 import pytest
 
 from parachute import settings
-from parachute.config import Config
+from parachute.config import STT_MODELS, Config
 
 
 @pytest.fixture(autouse=True)
@@ -59,7 +59,9 @@ def test_new_keys_accept_good_values(key, value):
     ("capture.followup_wait_s", 4), ("skydive.done_grace_s", True), ("skydive.done_grace_s", 2),
     ("stt.language", "fr"), ("stt.language", None), ("stt.initial_prompt", "two\nlines"),
     ("stt.initial_prompt", "x" * 301), ("stt.initial_prompt", 5), ("stt.app_vocab", 1), ("guard.enabled", "on"),
-    ("stt.model", "x"), ("log.ledger", "/tmp/x"), ("skydive.busy_wake", "loud"), ("skydive.prewarm", 1),
+    ("stt.model", "x"), ("stt.model", "/tmp/evil"), ("stt.model", "mlx-community/whisper-large-v3-turbo-q4"),
+    ("stt.model", "MLX-community/parakeet-tdt-0.6b-v3"), ("stt.model", "mlx-community/parakeet-tdt-0.6b-v3 "),
+    ("stt.model", ["mlx-community/parakeet-tdt-0.6b-v3"]), ("stt.model", None), ("log.ledger", "/tmp/x"), ("skydive.busy_wake", "loud"), ("skydive.prewarm", 1),
     ("skydive.mic_while_busy", "yes"), ("skydive.mic_while_busy", True), ("skydive.mic_while_busy", "ON"),
     ("skydive.reply_linger_s", 7), ("skydive.reply_linger_s", False), ("skydive.reply_linger_s", "10"),
     ("wake.word", ""), ("wake.word", "   "), ("wake.word", "a" * 21), ("wake.word", "hey-computer"),
@@ -146,3 +148,10 @@ def test_delivery_accepts_voice_and_text_and_drops_anything_else(capsys):
         assert settings.load() == {"skydive.delivery": value}
     settings.PATH.write_text(json.dumps({"skydive.delivery": "keyboard"}))
     assert settings.load() == {} and "ignoring bad or unknown setting 'skydive.delivery'" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("model", STT_MODELS)
+def test_stt_model_takes_exactly_the_two_offered_models(model):
+    settings.save("stt.model", model)
+    cfg = Config()
+    assert settings.apply_overrides(cfg) == {"stt.model": model} and cfg.stt.model == model
