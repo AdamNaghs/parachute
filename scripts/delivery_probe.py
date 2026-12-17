@@ -4,6 +4,7 @@ with the user watching (Accessibility only: no keyboard helper, no root). Quit P
     uv run python scripts/delivery_probe.py --plan         # print the steps, variants and costs; touches nothing
     uv run python scripts/delivery_probe.py                # interactive: Enter runs a step, s skips it
     uv run python scripts/delivery_probe.py --steps ab     # only these steps
+    uv run python scripts/delivery_probe.py --steps A5,C3  # only these tries
     uv run python scripts/delivery_probe.py --auto         # no prompts: A without A0/A4, B; C skipped (voice)
 
 A: AX-put the command in Skydive's field, then post a synthetic Return that looks hardware-sourced (A1-A4), with
@@ -35,7 +36,10 @@ VARIANTS = (
     {"name": "A2", "tap": "hid", "zero_source": True, "keyboard_type": False},
     {"name": "A3", "tap": "session", "zero_source": True, "keyboard_type": False},
     {"name": "A4", "tap": "hid", "zero_source": True, "keyboard_type": True},  # needs A0's physical keyboard type
+    # run 1: the synthetic Return carried Control (0x40000 | 0x20000000) left in the HID state by Control+Space
+    {"name": "A5", "tap": "hid", "zero_source": True, "keyboard_type": False, "clean_flags": True},
 )
+CLEAN_FLAGS = 0x100  # what a physical Return read back as (kCGEventFlagMaskNonCoalesced only)
 B_ROUTES = (("B1", "AXShowMenu on the field; press only an item titled Send/Submit"),
             ("B2", "AXReplaceRangeWithText '\\n' at the end of the field"),
             ("B3", "AXValue = command + '\\r'"),
@@ -43,32 +47,81 @@ B_ROUTES = (("B1", "AXShowMenu on the field; press only an item titled Send/Subm
 C_DELAYS = (0, 1, 2)  # C1: mute this long after the VAD hears the end of speech
 TAP_FIELDS = ("keycode", "source_pid", "source_state_id", "keyboard_type", "user_data", "flags")
 
-# Estimated billed Skydive seconds (typing into it or it listening, plus its answer): typical, worst.
-# shortcut: guesses from probe v3 (an answer ~10 s, a voice run ~6 s listening); replace with this run's numbers.
-COST = {
-    "a": (4 * 4, 4 * 4 + 15),  # 4 tries x (field set + 3 s wait); worst: one submits and Skydive answers
-    "b": (4 * 4, 4 * 4 + 15),
-    "c": (3 * 16 + 18, 3 * 25 + 30),  # C1 x3 (listening ~6 s + answer ~10 s) + C2; worst: slow answers
-}
+C_TRIES = ("C1", "C2", "C3")
+TRIES = tuple(v["name"] for v in VARIANTS) + tuple(n for n, _ in B_ROUTES) + C_TRIES
+# Estimated billed Skydive seconds per try (typing into it or it listening, plus its answer): typical, worst.
+# shortcut: guesses (run 1: C2 billed 4.9 s listening); an answer ~10 s. Update after the next run.
+TRY_COST = {**{n: (4, 4) for n in TRIES if n[0] in "AB"},  # field set + 3 s wait
+            "C1": (3 * 16, 3 * 25), "C2": (18, 30), "C3": (18, 30)}  # listening ~6 s + answer ~10 s
+ANSWER_S = 15  # A or B: the try that submits makes Skydive answer (once per step: it stops at the first)
 STEPS = "abc"
 
 
 # --- pure helpers (unit-tested)
 
-def plan_lines() -> list[str]:
-    typical, worst = sum(c[0] for c in COST.values()), sum(c[1] for c in COST.values())
-    lines = [f"A ({COST['a'][0]}-{COST['a'][1]} s billed): physical key A0, then synthetic Return, stop at the "
-             "first that submits"]
-    lines.append("  A0: you press Return once in this terminal; a listen-only tap records its numeric fields")
-    for v in VARIANTS:
-        lines.append(f"  {v['name']}: {describe(v)}")
-    lines.append(f"B ({COST['b'][0]}-{COST['b'][1]} s billed): AX-only routes, stop at the first that submits")
-    lines += [f"  {name}: {what}" for name, what in B_ROUTES]
-    lines.append(f"C ({COST['c'][0]}-{COST['c'][1]} s billed): voice; you say {SAY!r} after the chime")
-    lines += [f"  C1+{d}s: Speak to Skydive, VAD end of speech, mute after {d} s" for d in C_DELAYS]
-    lines.append("  C2: you say 'Computah, what is 7 plus 5' in one breath; Skydive's mic opens at the wake word")
+def select(spec: str) -> list[str]:
+    """--steps: step letters (a, b, c; "abc" works too) and/or try names (A5, C3), comma or space separated.
+    Returns the tries in run order."""
+    chosen = set()
+    for token in spec.replace(",", " ").split():
+        if token.upper() in TRIES:
+            chosen.add(token.upper())
+        elif set(token) <= set(STEPS):
+            chosen |= {t for t in TRIES if t[0].lower() in token}
+        else:
+            raise ValueError(f"unknown step {token!r}: use {STEPS} or {', '.join(TRIES)}")
+    if not chosen:
+        raise ValueError("no steps selected")
+    return [t for t in TRIES if t in chosen]
+
+
+def estimate(tries) -> tuple[int, int]:
+    """(typical, worst) billed seconds for these tries."""
+    typical = sum(TRY_COST[t][0] for t in tries)
+    worst = sum(TRY_COST[t][1] for t in tries) + ANSWER_S * len({t[0] for t in tries if t[0] in "AB"})
+    return typical, worst
+
+
+def plan_lines(tries=TRIES) -> list[str]:
+    def head(step: str, what: str) -> list[str]:
+        mine = [t for t in tries if t[0] == step]
+        return [f"{step} ({'-'.join(map(str, estimate(mine)))} s billed): {what}"] if mine else []
+    lines = head("A", "synthetic Return, stop at the first that submits")
+    if "A4" in tries:
+        lines.append("  A0: you press Return once in this terminal; a listen-only tap records its numeric fields")
+    lines += [f"  {v['name']}: {describe(v)}" for v in VARIANTS if v["name"] in tries]
+    lines += head("B", "AX-only routes, stop at the first that submits")
+    lines += [f"  {name}: {what}" for name, what in B_ROUTES if name in tries]
+    lines += head("C", "voice")
+    if "C1" in tries:
+        lines += [f"  C1+{d}s: you say {SAY!r} after the chime; Speak to Skydive, VAD end of speech, mute after {d} s"
+                  for d in C_DELAYS]
+    if "C2" in tries:
+        lines.append("  C2: you say 'Computah, what is 7 plus 5' in one breath; Skydive's mic opens at the wake word")
+    if "C3" in tries:
+        lines.append("  C3: as C2 from a HIDDEN Skydive: wake -> Control+Space -> visible -> Speak -> listening, "
+                     "mute at speech end")
+    typical, worst = estimate(tries)
     lines.append(f"Total billed Skydive time: ~{typical} s typical, ~{worst} s worst")
     return lines
+
+
+C3_STAGES = (("control_space", "Control+Space"), ("visible", "visible"), ("speak", "Speak"),
+             ("listening", "listening"))
+
+
+def c3_line(t: dict) -> str:
+    """Each interval from the previous stage, then the total wake -> listening. A stage that never came: 'never'."""
+    parts, prev = [], t["wake"]
+    for key, label in C3_STAGES:
+        if prev is not None and key in t:
+            parts.append(f"{label} +{t[key] - prev:.2f} s")
+            prev = t[key]
+        else:
+            parts.append(f"{label} never")
+            prev = None
+    total = f"{t['listening'] - t['wake']:.2f} s" if "listening" in t else "never"
+    return "C3: wake -> " + " -> ".join(parts) + f"; total {total}"
 
 
 def describe(v: dict) -> str:
@@ -77,6 +130,8 @@ def describe(v: dict) -> str:
         parts.append("source pid + user data = 0")
     if v["keyboard_type"]:
         parts.append("keyboard type = A0's")
+    if v.get("clean_flags"):
+        parts.append(f"flags = {CLEAN_FLAGS:#x} (no Control) right before each post")
     return ", ".join(parts)
 
 
@@ -241,16 +296,19 @@ class Live:
                 Q.CGEventSetIntegerValueField(ev, Q.kCGEventSourceUserData, 0)
             if v["keyboard_type"]:
                 Q.CGEventSetIntegerValueField(ev, Q.kCGKeyboardEventKeyboardType, self.physical["keyboard_type"])
+            if v.get("clean_flags"):
+                Q.CGEventSetFlags(ev, CLEAN_FLAGS)
             Q.CGEventPost(Q.kCGHIDEventTap if v["tap"] == "hid" else Q.kCGSessionEventTap, ev)
 
-    def step_a(self) -> str | None:
-        if not self.auto:
+    def step_a(self, tries) -> str | None:
+        if "A4" in tries and not self.auto:
             self.log("  A0: press Return ONCE now, in this terminal (Skydive is not open yet). Waiting 15 s...")
             got = self.tap(15, until_one=True)
             self.drain()
             self.physical = got[0] if got else None
             self.log(f"  A0 physical: {fmt_fields(self.physical) if self.physical else 'none recorded'}")
-        for v in VARIANTS:
+        self.log("  Hands off the mouse and keyboard until A is done.")
+        for v in (v for v in VARIANTS if v["name"] in tries):
             if v["keyboard_type"] and not self.physical:
                 self.log(f"  {v['name']}: skipped (no physical keyboard type from A0)")
                 continue
@@ -277,14 +335,17 @@ class Live:
         syn = next((e for e in got if e["keycode"] == RETURN), None)
         if syn:
             self.log(f"  {v['name']} tap: {fmt_fields(syn)}")
+            if v.get("clean_flags"):
+                self.log(f"  {v['name']} flags: set {CLEAN_FLAGS:#x}, read back {int(syn['flags']):#x} "
+                         f"({'stuck' if int(syn['flags']) == CLEAN_FLAGS else 'changed'})")
             if self.physical:
                 self.log(f"  {v['name']} vs physical: {diff_fields(syn, self.physical)}")
         return self.check(v["name"], CMD)
 
     # step B
 
-    def step_b(self) -> str | None:
-        for name, what in B_ROUTES:
+    def step_b(self, tries) -> str | None:
+        for name, what in (r for r in B_ROUTES if r[0] in tries):
             self.log(f"  {name}: {what}")
             if self.attempt(name, lambda name=name: self.try_route(name)):
                 return name
@@ -367,10 +428,29 @@ class Live:
         self.state(f"after {label}")
         self.wait_idle()
 
-    def step_c(self, mic, vad) -> None:
-        for d in C_DELAYS:
-            self.attempt(f"C1+{d}s", lambda d=d: self.c1(mic, vad, d))
-        self.attempt("C2", lambda: self.step_c2(mic, vad))
+    def step_c(self, mic, vad, tries) -> None:
+        if "C1" in tries:
+            for d in C_DELAYS:
+                self.attempt(f"C1+{d}s", lambda d=d: self.c1(mic, vad, d))
+        if "C2" in tries:
+            self.attempt("C2", lambda: self.step_c2(mic, vad))
+        if "C3" in tries:
+            self.attempt("C3", lambda: self.c3(mic, vad))
+
+    def wait_wake(self, mic, label: str) -> bool:
+        from parachute.config import Wake
+        from parachute.wake import WakeSpotter
+        spotter = WakeSpotter(Wake())
+        self.chime()
+        mic.drain()
+        end = time.monotonic() + 15
+        for block in mic.blocks():
+            if spotter.feed(block):
+                return True
+            if time.monotonic() > end:
+                break
+        self.log(f"  {label}: wake word not heard in 15 s")
+        return False
 
     def c1(self, mic, vad, d: int) -> None:
         from parachute.audio import record_utterance, wait_for_speech
@@ -395,22 +475,9 @@ class Live:
 
     def step_c2(self, mic, vad) -> None:
         from parachute.audio import record_utterance
-        from parachute.config import Wake
-        from parachute.wake import WakeSpotter
-        spotter = WakeSpotter(Wake())
         self.fresh()
         self.log("  C2: after the chime, say in ONE breath: 'Computah, what is 7 plus 5'")
-        self.chime()
-        mic.drain()
-        fired, end = False, time.monotonic() + 15
-        for block in mic.blocks():
-            if spotter.feed(block):
-                fired = True
-                break
-            if time.monotonic() > end:
-                break
-        if not fired:
-            self.log("  C2: wake word not heard in 15 s")
+        if not self.wait_wake(mic, "C2"):
             return
         took = self.open_mic_in_skydive()
         since = time.monotonic() if took is not None else None
@@ -420,9 +487,52 @@ class Live:
         self.mute()
         self.outcome("C2", since)
 
+    def c3(self, mic, vad) -> None:
+        """One breath from a HIDDEN Skydive: wake -> Control+Space -> visible -> Speak -> listening; mute at +0 s."""
+        from parachute.audio import record_utterance
+        sky = self.sky
+        self.wait_idle()
+        if sky.is_visible():
+            sky.ensure_typing()
+            sky._hide()
+            sky._wait(lambda: not sky.is_visible(), 2)
+        if sky.is_visible():
+            self.log("  C3: couldn't hide Skydive first: skipped")
+            return
+        self.log("  C3: Skydive is hidden. After the chime, say in ONE breath: 'Computah, what is 7 plus 5'")
+        if not self.wait_wake(mic, "C3"):
+            return
+        t = {"wake": time.monotonic()}
+        if sky.busy():  # never Control+Space a busy Skydive
+            self.log("  C3: Skydive busy at the wake word: skipped")
+            return
+        sky._press(sky._SPACE, sky._CTRL)
+        t["control_space"] = time.monotonic()
+        if sky._wait(sky.is_visible, 2, 0.02):
+            t["visible"] = time.monotonic()
+            controls = (sky.SPEAK, sky.UNMUTE)
+            sky._wait(lambda: any(sky._ax_named(sky._ax_rows(), x) for x in controls), 1.5, 0.02)  # renders lazily
+            rows = sky._ax_rows()
+            if sky._press_named(rows, sky.SPEAK) or sky._press_named(rows, sky.UNMUTE):
+                t["speak"] = time.monotonic()
+                if sky._wait(lambda: sky._ax_listening(sky._ax_rows()), 4, 0.02):
+                    t["listening"] = time.monotonic()
+            elif sky._ax_listening(rows):
+                self.log("  C3: it opened already listening (no Speak/Unmute to press)")
+        self.log("  " + c3_line(t))
+        if "listening" in t:
+            record_utterance(mic, vad, 0.8, 15)  # dropped: timing only
+        self.mute()
+        self.outcome("C3", t.get("listening"))
+
     def cleanup(self) -> None:
-        for label, fn in (("stop listening", self.sky.ensure_typing), ("minimize", self.sky._hide),
-                          ("verify", self.sky.failsafe)):
+        if self.sky.busy():  # as in run 1: never Control+Space a busy Skydive
+            self.log("  cleanup: Skydive busy, minimize skipped")
+            steps = (("stop listening", self.sky.ensure_typing),)
+        else:
+            steps = (("stop listening", self.sky.ensure_typing), ("minimize", self.sky._hide),
+                     ("verify", self.sky.failsafe))
+        for label, fn in steps:
             try:
                 self.log(f"  cleanup {label}: {fn()}")
             except Exception as e:  # cleanup must keep going
@@ -437,12 +547,15 @@ def run(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Try delivering a command to Skydive without the virtual keyboard.")
     p.add_argument("--plan", action="store_true", help="print the steps, variants and costs; touch nothing")
     p.add_argument("--auto", action="store_true", help="no prompts; skips A0, A4 and the voice step C")
-    p.add_argument("--steps", default=STEPS, help=f"letters of the steps to run (default {STEPS})")
+    p.add_argument("--steps", default=STEPS, help=f"steps ({STEPS}) and/or tries ({', '.join(TRIES)}), comma "
+                                                   f"separated, e.g. A5,C3 (default {STEPS}: everything)")
     args = p.parse_args(argv)
-    if set(args.steps) - set(STEPS):
-        p.error(f"--steps takes letters from {STEPS}")
+    try:
+        tries = select(args.steps)
+    except ValueError as e:
+        p.error(str(e))
     if args.plan:
-        print("\n".join(plan_lines()))
+        print("\n".join(plan_lines(tries)))
         print("Needs: Accessibility for your terminal; Input Monitoring for the A field diff (optional); "
               "Microphone for C. Quit Parachute.app first.")
         return 0
@@ -466,25 +579,28 @@ def run(argv: list[str] | None = None) -> int:
         if not is_terminal(live.terminal):
             log("Run this from Terminal (or iTerm etc.) so stray keys land in it; stopping.")
             return 2
-        for key in args.steps:
-            if key == "c" and args.auto:
+        for key in "ABC":
+            mine = [t for t in tries if t[0] == key]
+            if not mine:
+                continue
+            if key == "C" and args.auto:
                 log("\nC: skipped (needs your voice)")
                 continue
-            lo, hi = COST[key]
-            log(f"\n{key.upper()}: ~{lo} s billed, worst ~{hi} s")
+            lo, hi = estimate(mine)
+            log(f"\n{key} ({', '.join(mine)}): ~{lo} s billed, worst ~{hi} s")
             if not args.auto and input("  Enter to run, s to skip: ").strip().lower() == "s":
                 live.drain()
                 continue
             touched = True
-            if key == "a":
-                results["a"] = live.step_a()
-            elif key == "b":
-                results["b"] = live.step_b()
+            if key == "A":
+                results["a"] = live.step_a(mine)
+            elif key == "B":
+                results["b"] = live.step_b(mine)
             else:
                 from parachute.audio import Mic, Vad
                 with Mic(2.0) as mic:  # the mic is open only during C
-                    live.step_c(mic, Vad())
-            live.state(f"end of {key.upper()}")
+                    live.step_c(mic, Vad(), mine)
+            live.state(f"end of {key}")
         code = 0
     except PermissionError as e:
         log(str(e))

@@ -21,8 +21,9 @@ def test_import_pulls_in_nothing_live(probe):
 
 
 def test_variant_table(probe):
-    assert [v["name"] for v in probe.VARIANTS] == ["A1", "A2", "A3", "A4"]
-    a1, a2, a3, a4 = probe.VARIANTS
+    assert [v["name"] for v in probe.VARIANTS] == ["A1", "A2", "A3", "A4", "A5"]
+    a1, a2, a3, a4, a5 = probe.VARIANTS
+    assert a5 == {**a2, "name": "A5", "clean_flags": True} and probe.CLEAN_FLAGS == 0x100
     assert (a1["tap"], a1["zero_source"]) == ("hid", False)
     assert a2 == {**a1, "name": "A2", "zero_source": True}
     assert a3 == {**a2, "name": "A3", "tap": "session"}
@@ -33,9 +34,9 @@ def test_variant_table(probe):
 def test_plan_prints_everything_and_touches_nothing(probe, capsys, tmp_path):
     assert probe.run(["--plan"]) == 0
     out = capsys.readouterr().out
-    for name in ("A0", "A1", "A2", "A3", "A4", "B1", "B2", "B3", "B4", "C1+0s", "C1+1s", "C1+2s", "C2"):
+    for name in ("A0", "A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3", "B4", "C1+0s", "C1+1s", "C1+2s", "C2", "C3"):
         assert f"  {name}:" in out
-    assert "Total billed Skydive time: ~98 s typical, ~167 s worst" in out
+    assert "Total billed Skydive time: ~120 s typical, ~201 s worst" in out
     assert not list(tmp_path.iterdir())  # no log written
 
 
@@ -77,3 +78,29 @@ def test_refuses_while_parachute_app_runs(probe, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(probe, "app_running", lambda: True)
     monkeypatch.setattr(probe, "Live", lambda *a: pytest.fail("touched Skydive"))
     assert probe.run([]) == 2 and "still running" in capsys.readouterr().out and not list(tmp_path.iterdir())
+
+
+def test_steps_select_tries(probe):
+    assert probe.select("abc") == list(probe.TRIES)
+    assert probe.select("A5,C3") == probe.select("c3 a5") == ["A5", "C3"]
+    assert probe.select("b") == ["B1", "B2", "B3", "B4"] and probe.select("a, C2") == ["A1", "A2", "A3", "A4", "A5", "C2"]
+    for bad in ("z", "A9", ","):
+        with pytest.raises(ValueError):
+            probe.select(bad)
+
+
+def test_plan_for_only_the_new_tries(probe, capsys):
+    assert probe.run(["--plan", "--steps", "A5,C3"]) == 0
+    out = capsys.readouterr().out
+    assert "  A5:" in out and "flags = 0x100" in out and "  C3:" in out and "HIDDEN" in out
+    assert "A0" not in out and "  A1:" not in out and "  C2:" not in out
+    assert "Total billed Skydive time: ~22 s typical, ~49 s worst" in out
+    assert probe.estimate(["A5", "C3"]) == (22, 49) and probe.estimate(["B1", "B2"]) == (8, 23)
+
+
+def test_c3_timing_line(probe):
+    t = {"wake": 10.0, "control_space": 10.01, "visible": 10.9, "speak": 11.0, "listening": 11.05}
+    assert probe.c3_line(t) == ("C3: wake -> Control+Space +0.01 s -> visible +0.89 s -> Speak +0.10 s "
+                                "-> listening +0.05 s; total 1.05 s")
+    assert probe.c3_line({"wake": 10.0, "control_space": 10.01}) == (
+        "C3: wake -> Control+Space +0.01 s -> visible never -> Speak never -> listening never; total never")
