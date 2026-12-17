@@ -22,7 +22,7 @@ LOGIN_ENABLED, LOGIN_APPROVAL = 1, 2  # SMAppServiceStatus (0 not registered, 3 
 CANCELLED = -128  # AppleScript's "User canceled.": the password dialog's Cancel
 POLL_S, OK_PING_S = 3.0, 60.0  # a missing helper is pinged every poll, a working one every minute
 VHID_TEAM, VHID_ID = "G43BCU2T37", "org.pqrs.Karabiner-DriverKit-VirtualHIDDevice"  # Karabiner's driver extension
-APPROVE_NEEDED = "approve the keyboard driver in System Settings; parachute then finishes the install"
+APPROVE_NEEDED = "approve the keyboard driver in System Settings; Parachute then finishes the install"
 
 # Constant source: the prompt (item 1) and the command (the rest) arrive as argv and every command word goes through
 # `quoted form of`, never into this text. 2>&1 keeps the script's whole output for the log; the shell's last line
@@ -38,13 +38,13 @@ ADMIN_SCRIPT = """on run argv
         return msg & linefeed & "EXIT:" & n
     end try
 end run"""
-PROMPTS = {"install": "parachute is installing its keyboard helper.",
-           "uninstall": "parachute is removing its keyboard helper."}
-HELPER_WHY = ("Skydive only takes typing from a keyboard, so parachute types your commands through a "
+PROMPTS = {"install": "Parachute is installing its keyboard helper.",
+           "uninstall": "Parachute is removing its keyboard helper."}
+HELPER_WHY = ("Skydive only takes typing from a keyboard, so Parachute types your commands through a "
               "virtual one.")
 HELPER_BULLETS = ("• Karabiner's virtual keyboard driver, signed by its developer, downloaded from GitHub and checked "
                   "against a fixed checksum\n"
-                  "• a small helper that runs as root and types only for parachute\n"
+                  "• a small helper that runs as root and types only for Parachute\n"
                   "• two background items that start them")
 HELPER_ASKS = "macOS asks for your administrator password once, and may ask you to allow the driver."
 CONFIRM = {
@@ -56,32 +56,32 @@ CONFIRM = {
                   "until you install it again. macOS asks for your administrator password.",
                   "Uninstall"),
 }
-FINISHES = "parachute then finishes the install (it asks for your password once more)."
+FINISHES = "Parachute then finishes the install (it asks for your password once more)."
 APPROVE = ("Approve the keyboard driver",
            "In System Settings, open General → Login Items & Extensions → Driver Extensions and turn on "
            f"Karabiner-DriverKit-VirtualHIDDevice. {FINISHES}")
 GUIDE_APPROVE = ("Approve the keyboard driver",  # the guide opens the pane itself
                  "System Settings is open at Login Items & Extensions. Under Driver Extensions, turn on "
                  f"Karabiner-DriverKit-VirtualHIDDevice. {FINISHES}")
-WELCOME_TITLE = "Set up parachute"
+WELCOME_TITLE = "Set up Parachute"
 WELCOME_ITEMS = {
-    "Accessibility": "Accessibility: lets parachute open Skydive and press its buttons.",
-    "Microphone": "Microphone: lets parachute hear your wake word. It's turned off for parachute; Set Up opens "
+    "Accessibility": "Accessibility: lets Parachute open Skydive and press its buttons.",
+    "Microphone": "Microphone: lets Parachute hear your wake word. It's turned off for Parachute; Set Up opens "
                   "System Settings at Microphone so you can turn it on.",
     "keyboard helper": f"Keyboard helper: {HELPER_WHY} This installs:\n{HELPER_BULLETS}\n{HELPER_ASKS}",
 }
-WELCOME_END = "Set Up asks for each in turn. You'll also find them in parachute's menu."
-LOGIN_BOX = "Open parachute when you log in"
-ASK_LOGIN = ("Open parachute when you log in?", "You can change this later with Open at login in parachute's menu.")
+WELCOME_END = "Set Up asks for each in turn. You'll also find them in Parachute's menu."
+LOGIN_BOX = "Open Parachute when you log in"
+ASK_LOGIN = ("Open Parachute when you log in?", "You can change this later with Open at login in Parachute's menu.")
 
 
 def welcome_text(items: list[str]) -> str:
-    return "\n\n".join(["parachute needs a few things before it can work:", *map(WELCOME_ITEMS.get, items),
+    return "\n\n".join(["Parachute needs a few things before it can work:", *map(WELCOME_ITEMS.get, items),
                          WELCOME_END])
 
 
 def ready_text(word: str) -> tuple[str, str]:
-    return "parachute is ready", f'Say "{word}" and your command, e.g. "{word[:1].upper() + word[1:]}, open Safari".'
+    return "Parachute is ready", f'Say "{word}" and your command, e.g. "{word[:1].upper() + word[1:]}, open Safari".'
 
 
 def admin_argv(prompt: str, cmd: list) -> list[str]:

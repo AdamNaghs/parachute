@@ -135,11 +135,11 @@ def test_microphone_asks_once_then_sends_you_to_settings(status, call):
 
 def test_admin_argv_keeps_the_script_constant_and_every_word_in_argv():
     path = "/Users/a b/Adam's Apps/parachute.app/x $(touch pwned)"
-    argv = setup.admin_argv("parachute is installing its keyboard helper.", [path, "--user", "o'neil"])
+    argv = setup.admin_argv(setup.PROMPTS["install"], [path, "--user", "o'neil"])
     assert argv[0] == "/usr/bin/osascript"
     script = argv[1:-4]
     assert script[::2] == ["-e"] * (len(script) // 2) and "\n".join(script[1::2]) == setup.ADMIN_SCRIPT
-    assert argv[-4:] == ["parachute is installing its keyboard helper.", path, "--user", "o'neil"]
+    assert argv[-4:] == [setup.PROMPTS["install"], path, "--user", "o'neil"]
     assert "quoted form of (item i of argv)" in setup.ADMIN_SCRIPT and "repeat with i from 2" in setup.ADMIN_SCRIPT
 
 

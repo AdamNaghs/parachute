@@ -317,14 +317,14 @@ def test_install_and_uninstall_run_only_after_the_confirm(press, monkeypatch):
     assert ran == (["install", "uninstall"] if press else [])
     install_text = alerts[0][1]
     for words in ("Karabiner", "signed by its developer", "GitHub", "checksum", "runs as root",
-                  "types only for parachute", "two background items", "administrator password once"):
+                  "types only for Parachute", "two background items", "administrator password once"):
         assert words in install_text
     assert [a[2] for a in alerts] == [("Install", "Cancel"), ("Uninstall", "Cancel")]
 
 
 def test_waiting_for_driver_approval_says_what_to_do():
     assert menubar.status_line(FakeController().status(), NOW, [setup.APPROVE_NEEDED]) == (
-        "Setup needed: approve the keyboard driver in System Settings; parachute then finishes the install")
+        "Setup needed: approve the keyboard driver in System Settings; Parachute then finishes the install")
 
 
 @pytest.mark.parametrize("press", [True, False])
@@ -381,7 +381,7 @@ def test_the_welcome_alert(ask, press, checked, answer, monkeypatch):
     assert alerts == ([setup.LOGIN_BOX] if ask else []) + [
         (setup.WELCOME_TITLE, text, box if ask else None, ("Set Up", "Later"))]
     assert g.calls == [("do", "welcome"), answer]
-    assert "lets parachute open Skydive and press its buttons" in text and "Microphone" not in text
+    assert "lets Parachute open Skydive and press its buttons" in text and "Microphone" not in text
 
 
 @pytest.mark.parametrize("press", [True, False])
@@ -391,7 +391,7 @@ def test_the_login_question_alone(press, monkeypatch):
         (title, buttons)) or press)
     g = FakeGuide(["ask_login"])
     menubar._guide(g, "computah")
-    assert alerts == [("Open parachute when you log in?", ("Open at Login", "Not Now"))]
+    assert alerts == [("Open Parachute when you log in?", ("Open at Login", "Not Now"))]
     assert g.calls == [("do", "ask_login"), ("login", press)]
 
 
@@ -402,7 +402,7 @@ def test_ready_uses_the_wake_word(word, example, monkeypatch):
         (title, text, buttons)))
     g = FakeGuide(["ready"])
     menubar._guide(g, word)
-    assert alerts == [("parachute is ready", f'Say "{word}" and your command, e.g. {example}.', ())]
+    assert alerts == [("Parachute is ready", f'Say "{word}" and your command, e.g. {example}.', ())]
 
 
 def test_guide_steps_run_without_an_alert(monkeypatch):
