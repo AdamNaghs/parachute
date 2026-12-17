@@ -238,6 +238,7 @@ class _Window:
             item.setLabel_(title)
             item.setImage_(_symbol(symbol))
             tabs.addTabViewItem_(item)
+        self.sync(TEXTS)  # the notes' text first: their height counts
         height = max(v.fittingSize().height for v in views)  # one size for every tab: no jumping between them
         for v in views:
             v.setFrameSize_((WIDTH, height))
