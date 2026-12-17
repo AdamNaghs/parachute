@@ -289,6 +289,31 @@ rc=0
 scripts/uninstall_keyboard.sh --bogus >"$T/out" 2>"$T/err" || rc=$?
 expect "uninstall unknown option -> exit 1, one stderr line" "1 1" "$rc $(wc -l <"$T/err" | tr -d ' ')"
 
+# uninstall's driver-removal branch, extracted with every /Library and /Applications path moved under $T/u
+u="$T/u"
+sed -n '/^STEP="removing the driver"/,/^fi$/p' scripts/uninstall_keyboard.sh |
+  sed "s|/Library/|$u/Library/|g; s|/Applications/|$u/Applications/|g" >"$T/uninstall_driver.sh"
+grep -q 'rm -rf "/Library/Application Support/org.pqrs/tmp"$' scripts/uninstall_keyboard.sh &&
+  [ "$(grep -v "$u" "$T/uninstall_driver.sh" | grep -c -e /Library -e /Applications)" = 0 ] ||
+  { echo "FAIL uninstall's driver branch: unexpected paths; not running it"; exit 1; }
+driver_branch() { # [ke | other]: Karabiner-Elements installed / another entry in org.pqrs; prints what is left
+  pqrs="$u/Library/Application Support/org.pqrs"
+  rm -rf "$u"
+  mkdir -p "$u/dir" "$pqrs/tmp/rootonly" "$u/Applications" "$u/stub"
+  : >"$u/dir/installed-driver"
+  printf ': >"%s"\n' "$u/removed" >"$u/stub/remove_files.sh"
+  if [ "${1:-}" = ke ]; then mkdir "$u/Applications/Karabiner-Elements.app"; fi
+  if [ "${1:-}" = other ]; then mkdir "$pqrs/other"; fi
+  DIR="$u/dir" PQRS_UNINSTALL="$u/stub" MANAGER=/nonexistent sh -e "$T/uninstall_driver.sh" >/dev/null
+  for f in "$u/removed" "$pqrs/tmp" "$pqrs"; do if [ -e "$f" ]; then echo "${f#"$u/"}"; fi; done
+}
+expect "uninstall driver branch: removes org.pqrs/tmp, then the empty org.pqrs" "removed" "$(driver_branch)"
+expect "uninstall driver branch: keeps a non-empty org.pqrs" "removed
+Library/Application Support/org.pqrs" "$(driver_branch other)"
+expect "uninstall driver branch: Karabiner-Elements installed -> org.pqrs untouched" \
+  "Library/Application Support/org.pqrs/tmp
+Library/Application Support/org.pqrs" "$(driver_branch ke)"
+
 # --- shellcheck ---
 if command -v shellcheck >/dev/null; then
   set -- shellcheck

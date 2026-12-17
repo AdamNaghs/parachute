@@ -79,6 +79,9 @@ if [ -e "$DIR/installed-driver" ]; then
         fail "the Karabiner driver extension was not deactivated (prompt declined?); run uninstall again"
     fi
     /bin/bash "$PQRS_UNINSTALL/remove_files.sh"
+    # Karabiner's daemon, which setup's launch daemon ran, leaves tmp/rootonly behind; org.pqrs goes only if empty.
+    rm -rf "/Library/Application Support/org.pqrs/tmp"
+    rmdir "/Library/Application Support/org.pqrs" 2>/dev/null || true
   fi
 fi
 
