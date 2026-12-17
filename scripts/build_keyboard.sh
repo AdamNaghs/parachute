@@ -28,24 +28,64 @@ clang -c -O2 -Wall -Werror -fno-objc-arc -isystem "$SRC/vendor/vendor/include" \
 clang++ -std=c++23 -O2 -Wall -Werror -isystem "$SRC/include" -isystem "$SRC/vendor/vendor/include" \
   helpers/keyboard.cpp helpers/bin/autorelease_pool.o -framework Foundation -o helpers/bin/parachute-keyboard
 
-# Self-check: (char hex, HID usage, shift) for a known string ...
-expected='48 0x0b 1
-65 0x08 0
-6c 0x0f 0
-6c 0x0f 0
-6f 0x12 0
-2c 0x36 0
-20 0x2c 0
-57 0x1a 1
-6f 0x12 0
-72 0x15 0
-6c 0x0f 0
-64 0x07 0
-3f 0x38 1'
-[ "$(helpers/bin/parachute-keyboard --map "Hello, World?")" = "$expected" ] || { echo "self-check failed: Hello, World?" >&2; exit 1; }
-# ... every printable ASCII char gets its own (usage, shift) ...
+# Self-checks of the reports the daemon would send: "key <char hex> <HID usage> <shift>" or "release" (all keys up).
+check() { # $1 = name, $2 = expected output, then the helper's arguments
+  name=$1 want=$2
+  shift 2
+  [ "$(helpers/bin/parachute-keyboard "$@")" = "$want" ] || { echo "self-check failed: $name" >&2; exit 1; }
+}
+# Rollover: a release only between two presses of the same key (the l's) and at the end.
+check "Hello" 'key_delay_ms 12
+key 48 0x0b 1
+key 65 0x08 0
+key 6c 0x0f 0
+release
+key 6c 0x0f 0
+key 6f 0x12 0
+release' --map "Hello"
+check "Hello, World?" 'key_delay_ms 12
+key 48 0x0b 1
+key 65 0x08 0
+key 6c 0x0f 0
+release
+key 6c 0x0f 0
+key 6f 0x12 0
+key 2c 0x36 0
+key 20 0x2c 0
+key 57 0x1a 1
+key 6f 0x12 0
+key 72 0x15 0
+key 6c 0x0f 0
+key 64 0x07 0
+key 3f 0x38 1
+release' --map "Hello, World?"
+check "same key, shift differs" 'key_delay_ms 12
+key 31 0x1e 0
+release
+key 21 0x1e 1
+release' --map "1!"
+check "shift-only change, different keys" 'key_delay_ms 12
+key 61 0x04 0
+key 42 0x05 1
+release' --map "aB"
+check "single char" 'key_delay_ms 12
+key 61 0x04 0
+release' --map "a"
+check "empty text types nothing" 'key_delay_ms 12' --map ""
+# --key-delay-ms is clamped to 1-50 and must be digits only.
+check "delay 30" "key_delay_ms 30" --map "" --key-delay-ms 30
+check "delay clamp low" "key_delay_ms 1" --map "" --key-delay-ms 0
+check "delay clamp high" "key_delay_ms 50" --map "" --key-delay-ms 999
+for bad in -5 " 5" 5x ""; do
+  if helpers/bin/parachute-keyboard --map "" --key-delay-ms "$bad" >/dev/null 2>&1; then
+    echo "self-check failed: --key-delay-ms '$bad' was accepted" >&2
+    exit 1
+  fi
+done
+# Every printable ASCII char gets its own (usage, shift); the only same-key ASCII neighbours are ':' and ';' ...
 all=$(awk 'BEGIN { for (i = 32; i < 127; i++) printf "%c", i }')
-[ "$(helpers/bin/parachute-keyboard --map "$all" | cut -d' ' -f2- | sort -u | wc -l)" -eq 95 ] ||
+[ "$(helpers/bin/parachute-keyboard --map "$all" | grep '^key ' | cut -d' ' -f3- | sort -u | wc -l)" -eq 95 ] &&
+  [ "$(helpers/bin/parachute-keyboard --map "$all" | grep -c '^release$')" -eq 2 ] ||
   { echo "self-check failed: printable ASCII map" >&2; exit 1; }
 # ... and anything else is refused.
 if helpers/bin/parachute-keyboard --map "$(printf 'a\tb')" >/dev/null; then
@@ -55,4 +95,4 @@ fi
 # The keyboard type key setup registers (vendor 0x16c0, product 0x27db, country us = 33 in the pinned pqrs headers).
 [ "$(helpers/bin/parachute-keyboard --keyboard-type-key)" = 10203-5824-33 ] ||
   { echo "self-check failed: --keyboard-type-key" >&2; exit 1; }
-echo "built helpers/bin/parachute-keyboard (key map and keyboard type self-checks passed)"
+echo "built helpers/bin/parachute-keyboard (key map, rollover, delay and keyboard type self-checks passed)"

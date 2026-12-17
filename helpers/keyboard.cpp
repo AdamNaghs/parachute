@@ -1,8 +1,8 @@
 // parachute-keyboard: root daemon that types through Karabiner's DriverKit virtual HID keyboard.
 // Skydive's composer only reads hardware-level keys (docs/PLAN.md section 2), so parachute asks this helper to type.
 //
-//   parachute-keyboard --uid N [--socket PATH]   daemon (root); serves only uid N on PATH (0600)
-//   parachute-keyboard --map TEXT                print the (usage, shift) reports TEXT would send; no root
+//   parachute-keyboard --uid N [--socket PATH] [--key-delay-ms N]   daemon (root); serves only uid N on PATH (0600)
+//   parachute-keyboard --map TEXT [--key-delay-ms N]   print the reports TEXT would send; no root
 //   parachute-keyboard --keyboard-type-key       print our keyboard's com.apple.keyboardtype key; no root
 //
 // Protocol, one request line -> one reply line:
@@ -12,7 +12,9 @@
 #include <pqrs/karabiner/driverkit/virtual_hid_device_driver.hpp>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdarg>
 #include <csignal>
@@ -22,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -34,7 +37,7 @@ using pqrs::hid::usage::value_t;
 
 constexpr size_t max_text = 500;
 constexpr size_t max_line = 5 + max_text;  // "TYPE " + text, without '\n'; longer lines are refused untyped
-constexpr auto key_gap = std::chrono::milliseconds(12);  // spacing the prototype proved in Skydive
+static auto key_delay = std::chrono::milliseconds(12);  // after each report; the prototype proved 12 in Skydive
 constexpr auto request_timeout = std::chrono::seconds(5);  // to receive one whole request line; typing not counted
 
 struct key {
@@ -95,14 +98,38 @@ static int keyboard_type_key_mode() {
   return 0;
 }
 
+// Rollover: one report per key. {B} right after {A} releases A and presses B, and shift rides in each report, so a
+// shift change is atomic too. An empty report (nullopt: all keys up) goes only between two presses of the same usage
+// ("ll", "1!"), which would otherwise read as one held key, and after the last key.
+static std::vector<std::optional<key>> reports(const std::vector<key>& keys) {
+  std::vector<std::optional<key>> out;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i > 0 && keys[i].usage == keys[i - 1].usage) out.push_back(std::nullopt);
+    out.push_back(keys[i]);
+  }
+  if (!keys.empty()) out.push_back(std::nullopt);
+  return out;
+}
+
+static std::vector<key> keys_for(const std::string& text) {  // text must have passed first_unsupported()
+  std::vector<key> keys;
+  for (unsigned char c : text) keys.push_back(*key_for(c));
+  return keys;
+}
+
 static int map_mode(const std::string& text) {
   if (auto i = first_unsupported(text); i != std::string::npos) {
     std::printf("ERR unsupported_char %s\n", hex(text[i]).c_str());
     return 2;
   }
-  for (unsigned char c : text) {
-    auto k = *key_for(c);
-    std::printf("%02x 0x%02x %d\n", c, unsigned(type_safe::get(k.usage)), k.shift);
+  std::printf("key_delay_ms %lld\n", (long long)key_delay.count());
+  size_t i = 0;
+  for (const auto& r : reports(keys_for(text))) {
+    if (r) {
+      std::printf("key %02x 0x%02x %d\n", (unsigned char)text[i++], unsigned(type_safe::get(r->usage)), r->shift);
+    } else {
+      std::printf("release\n");
+    }
   }
   return 0;
 }
@@ -143,51 +170,46 @@ static std::string not_ready_reason() {
   return "";
 }
 
-static void release_all() { client->async_post_report(hr::keyboard_input()); }
+static void post(const std::optional<key>& k) {
+  hr::keyboard_input report;
+  if (k && k->shift) report.modifiers.insert(hr::modifier::left_shift);
+  if (k) report.keys.insert(type_safe::get(k->usage));
+  client->async_post_report(report);
+}
+
+static void release_all() { post(std::nullopt); }
 
 // Releases every key when it goes out of scope, so no exit path leaves a key down to auto-repeat.
 struct release_guard {
   ~release_guard() { release_all(); }
 };
 
-static void press(const key& k) {
-  hr::keyboard_input down;
-  if (k.shift) down.modifiers.insert(hr::modifier::left_shift);
-  down.keys.insert(type_safe::get(k.usage));
-  client->async_post_report(down);
-  std::this_thread::sleep_for(key_gap);
-  release_all();
-  std::this_thread::sleep_for(key_gap);
-}
-
 static std::string handle(const std::string& line) {
   if (line == "PING") {
     auto reason = not_ready_reason();
     return reason.empty() ? "OK ready" : "ERR " + reason;
   }
-  std::string text;
-  std::optional<key> named;
+  std::vector<key> keys;
   if (line.rfind("TYPE ", 0) == 0) {
-    text = line.substr(5);  // <= max_text: serve() refuses longer lines
+    auto text = line.substr(5);  // <= max_text: serve() refuses longer lines
+    // Every char is checked before the first key goes down.
     if (auto i = first_unsupported(text); i != std::string::npos) return "ERR unsupported_char " + hex(text[i]);
+    keys = keys_for(text);
   } else if (line == "KEY return") {
-    named = key{pqrs::hid::usage::keyboard_or_keypad::keyboard_return_or_enter, false};
+    keys = {key{pqrs::hid::usage::keyboard_or_keypad::keyboard_return_or_enter, false}};
   } else if (line == "KEY backspace") {
-    named = key{pqrs::hid::usage::keyboard_or_keypad::keyboard_delete_or_backspace, false};
+    keys = {key{pqrs::hid::usage::keyboard_or_keypad::keyboard_delete_or_backspace, false}};
   } else {
     return "ERR bad_request";
   }
   if (auto reason = not_ready_reason(); !reason.empty()) return "ERR " + reason;
   {
     release_guard guard;
-    if (named) {
-      press(*named);
-    } else {
-      for (unsigned char c : text) {
-        if (stop_requested) return "ERR stopping";
-        if (auto reason = not_ready_reason(); !reason.empty()) return "ERR " + reason;  // stop at the first loss
-        press(*key_for(c));
-      }
+    for (const auto& r : reports(keys)) {
+      if (stop_requested) return "ERR stopping";
+      if (auto reason = not_ready_reason(); !reason.empty()) return "ERR " + reason;  // stop at the first loss
+      post(r);
+      std::this_thread::sleep_for(key_delay);
     }
   }
   // Reports are dropped silently if the keyboard went away mid-request; don't claim success then.
@@ -357,6 +379,11 @@ int main(int argc, char** argv) {
       map_text = value;
     } else if (flag == "--socket") {
       path = value;
+    } else if (flag == "--key-delay-ms") {
+      char* end;
+      unsigned long v = std::strtoul(value, &end, 10);
+      ok = std::isdigit((unsigned char)*value) && !*end;  // digits only (strtoul would also take a sign or spaces)
+      key_delay = std::chrono::milliseconds(std::clamp(v, 1UL, 50UL));
     } else if (flag == "--uid") {
       char* end;
       unsigned long v = std::strtoul(value, &end, 10);
@@ -368,7 +395,9 @@ int main(int argc, char** argv) {
   }
   if (ok && map_text) return map_mode(*map_text);
   if (!ok || !uid) {
-    std::fprintf(stderr, "usage: parachute-keyboard --uid N [--socket PATH] | --map TEXT | --keyboard-type-key\n");
+    std::fprintf(stderr,
+                 "usage: parachute-keyboard --uid N [--socket PATH] [--key-delay-ms 1-50] | --map TEXT [--key-delay-ms 1-50]"
+                 " | --keyboard-type-key\n");
     return 2;
   }
   if (*uid == 0) {

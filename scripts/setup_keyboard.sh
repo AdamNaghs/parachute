@@ -1,7 +1,9 @@
 #!/bin/sh
 # Installs parachute's virtual-keyboard helper: Karabiner's DriverKit virtual HID keyboard (pinned v9.0.0)
 # plus helpers/keyboard.cpp as a root LaunchDaemon serving only you. Safe to re-run (e.g. after updating
-# the helper). Run: sudo scripts/setup_keyboard.sh    Undo: sudo scripts/uninstall_keyboard.sh
+# the helper). Run: sudo scripts/setup_keyboard.sh [--key-delay-ms 1-50]    Undo: sudo scripts/uninstall_keyboard.sh
+# --key-delay-ms sets the helper's pause after each key report; without it a re-run keeps the installed value,
+# and a fresh install uses the helper's built-in default.
 set -eu
 
 PKG_URL=https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/releases/download/v9.0.0/Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg
@@ -15,6 +17,31 @@ LOG=/Library/Logs/parachute-keyboard.log
 SOCK=/var/run/parachute-keyboard.sock
 KBTYPE=/Library/Preferences/com.apple.keyboardtype
 LABEL=io.github.adamnaghs.parachute
+HELPER_PLIST="/Library/LaunchDaemons/$LABEL.keyboard.plist"
+
+valid_delay() { # digits only, 1-50
+  case $1 in "" | *[!0-9]* | ???*) return 1 ;; esac
+  [ "$1" -ge 1 ] && [ "$1" -le 50 ]
+}
+# Prints the --key-delay-ms value from the installed helper plist $1, if it has one.
+installed_key_delay() {
+  i=0
+  while arg=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:$i" "$1" 2>/dev/null); do
+    if [ "$arg" = --key-delay-ms ]; then
+      /usr/libexec/PlistBuddy -c "Print :ProgramArguments:$((i + 1))" "$1" 2>/dev/null || echo invalid
+      return
+    fi
+    i=$((i + 1))
+  done
+}
+
+KEY_DELAY_MS=
+if [ $# -eq 2 ] && [ "$1" = --key-delay-ms ] && valid_delay "$2"; then
+  KEY_DELAY_MS=$2
+elif [ $# -ne 0 ]; then
+  echo "usage: sudo $0 [--key-delay-ms 1-50]" >&2
+  exit 1
+fi
 
 if [ "$(id -u)" != 0 ] || [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ]; then
   echo "Run from your own account as: sudo $0" >&2
@@ -141,7 +168,20 @@ EOF
 fi
 
 # --- 6. our helper ---
-echo "6/6 Loading the keyboard helper ($LABEL.keyboard), serving only uid $USER_ID ..."
+if [ -z "$KEY_DELAY_MS" ]; then
+  KEY_DELAY_MS=$(installed_key_delay "$HELPER_PLIST")
+  if [ -n "$KEY_DELAY_MS" ] && ! valid_delay "$KEY_DELAY_MS"; then
+    echo "6/6 The installed plist has an invalid --key-delay-ms ($KEY_DELAY_MS); using the helper's default"
+    KEY_DELAY_MS=
+  fi
+fi
+DELAY_ARGS= # ProgramArguments gets "--key-delay-ms" and the number as two strings, or nothing (helper default)
+if [ -n "$KEY_DELAY_MS" ]; then
+  DELAY_ARGS="
+    <string>--key-delay-ms</string>
+    <string>$KEY_DELAY_MS</string>"
+fi
+echo "6/6 Loading the keyboard helper ($LABEL.keyboard), serving only uid $USER_ID, key delay ${KEY_DELAY_MS:-default} ms ..."
 rm -f "$SOCK" # so the wait below can't see a stale socket
 load_daemon "$LABEL.keyboard" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -154,7 +194,7 @@ load_daemon "$LABEL.keyboard" <<EOF
   <array>
     <string>$DIR/parachute-keyboard</string>
     <string>--uid</string>
-    <string>$USER_ID</string>
+    <string>$USER_ID</string>$DELAY_ARGS
   </array>
   <key>RunAtLoad</key>
   <true/>
