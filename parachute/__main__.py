@@ -31,8 +31,8 @@ class Controller:
     """IDLE until a command opens Skydive (ACTIVE). The session ends on "Computah, stop", on shutdown, when
     Skydive is done (not busy for done_grace_s after it was busy), or when it never looked busy for
     idle_timeout_s after the command (trivial answers never do). While Skydive works, time never ends the session.
-    If an answer or question is drawn on screen when it's done, the panel stays up reply_linger_s first (less if
-    the overlay goes; a wake word cancels it). If end_session reports "busy" (Skydive ignores Control+Space
+    If an answer or question is drawn on screen when it's done, the panel stays up until reply_linger_s after the
+    task ended (so max(done_grace_s, reply_linger_s) in all; less if the overlay goes; a wake word cancels it). If end_session reports "busy" (Skydive ignores Control+Space
     while busy), that counts as busy just now: the session stays ACTIVE and the done rule ends it later.
 
     Every POLL_S it also polls Skydive's mic: counts listening seconds and runs the guard. Skydive errors are
@@ -369,7 +369,8 @@ class Controller:
             if done:
                 reply = self.sky.reply_on_screen()
                 if reply and self.linger_until is None:
-                    self.linger_until = now + sd.reply_linger_s
+                    # counted from the task's end like done_grace_s, not after it: the two don't stack
+                    self.linger_until = (self.last_busy if self.busy_seen else now) + sd.reply_linger_s
                     self.ledger.log("linger", s=sd.reply_linger_s)
                 if not reply or now >= self.linger_until:
                     return self._end(done)

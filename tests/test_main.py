@@ -1405,3 +1405,30 @@ def test_voice_pill_error_reaches_the_menu_and_ends_the_session(env):
     env.say("Computah, open Safari")
     assert env.ctl.status()["last_error"] == "Skydive opened as the voice pill; Parachute couldn't reach its text box"
     assert names(env.sky)[-2:] == ["end_session", "failsafe"] and ended(env)[-1]["end_reason"] == "error"
+
+
+@pytest.mark.parametrize("linger, reply, after", [
+    (10, True, 10),  # not 3 + 10: both count from the task's end
+    (0, True, 3),
+    (10, False, 3),  # no answer on screen: the done grace only
+    (2, True, 3),  # the linger is already over at done: done_grace_s still wins, never earlier
+])
+def test_done_grace_and_reply_linger_dont_stack(env, linger, reply, after):
+    env.cfg.skydive.done_grace_s, env.cfg.skydive.reply_linger_s = 3, linger
+    env.say("Computah, open Calculator")
+    env.sky.working = True
+    poll(env, 2)
+    env.sky.working, env.sky.reply = False, reply
+    task_end = env.ctl.last_busy
+    while env.ctl.active and env.clock.t < task_end + 30:
+        poll(env)
+    assert ended(env)[-1]["end_reason"] == "done" and env.clock.t == task_end + after
+
+
+def test_idle_reply_lingers_from_when_the_idle_rule_fires(env):
+    env.cfg.skydive.idle_timeout_s, env.cfg.skydive.reply_linger_s = 8, 10
+    env.say("Computah, what is 2 plus 2")  # never looks busy
+    start, env.sky.reply = env.clock.t, True
+    while env.ctl.active and env.clock.t < start + 40:
+        poll(env)
+    assert ended(env)[-1]["end_reason"] == "idle" and env.clock.t == start + 8 + 10
