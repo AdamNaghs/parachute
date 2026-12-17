@@ -13,6 +13,7 @@ from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicat
 from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
 from parachute import config, ledger, settings, wake
+from parachute.setup import CONFIRM, outcome
 
 ERROR_S = 60  # the status line shows an error this long
 ICON = Path(__file__).parent / "assets" / "parachute.svg"
@@ -35,9 +36,11 @@ def _error(status: dict, now: float) -> str | None:
     return status["last_error"] if ts is not None and now - ts < ERROR_S else None
 
 
-def status_line(status: dict, now: float) -> str:
+def status_line(status: dict, now: float, needs: list[str] = ()) -> str:
     if status["state"] == "stopped":  # the listener thread died: never expires, never looks like "Listening"
         return f"Stopped: {(status['last_error'] or 'listener stopped')[:60]}. Choose Restart parachute."
+    if needs:
+        return f"Setup needed: {', '.join(needs)}"
     if status["state"] == "loading":
         return status["loading"]
     if err := _error(status, now):
@@ -50,12 +53,12 @@ def stats_line(label: str, b: dict) -> str:
     return f"{label}  {b['commands']} commands · saved {b['saved_min']:.1f} min · billed {b['billed_min']:.1f} min"
 
 
-def view(status: dict, cfg, rep: dict, now: float) -> dict:
-    """Menu item key -> its title (str) or check mark (bool); "dimmed" greys out the menu bar icon.
-    Choice items are keyed "<setting>=<value>"."""
+def view(status: dict, cfg, rep: dict, now: float, setup=None) -> dict:
+    """Menu item key -> its title (str) or check mark (bool), None hides it; "dimmed" greys out the menu bar icon.
+    Choice items are keyed "<setting>=<value>". setup: a parachute.setup.Setup for the Setup items."""
     return {
         "dimmed": status["state"] in ("paused", "stopped", "loading"),
-        "status": status_line(status, now),
+        "status": status_line(status, now, setup.needs() if setup else ()),
         "today": stats_line("Today:", rep["today"]),
         "week": stats_line("7 days:", rep["last 7 days"]),
         "outside": f"Skydive listening outside parachute today: {rep['today']['outside_min']:.1f} min",
@@ -66,6 +69,7 @@ def view(status: dict, cfg, rep: dict, now: float) -> dict:
         "guard": cfg.guard.enabled,
         **{f"{key}={v}": _get(cfg, key) == v for key, values in CHOICES.items() for v in values},
         "wake": f'Wake word: "{cfg.wake.word}"…',
+        **(setup.view() if setup else {}),
     }
 
 
@@ -221,6 +225,21 @@ def _or_alert(title: str, action) -> None:
         _alert(title, str(e))
 
 
+def _confirm(job: str, action) -> None:
+    title, text, button = CONFIRM[job]
+    if _alert(title, text, buttons=(button, "Cancel")):
+        action()
+
+
+def _finished(setup) -> None:
+    """The alert for an install/uninstall the setup thread finished (alerts belong on the main thread)."""
+    done, setup.done = setup.done, None  # cleared first: the timer keeps ticking while the alert is up
+    if done and (shown := outcome(*done)):
+        title, text, button, open_args = shown
+        if _alert(title, text, buttons=(button, "OK")):
+            setup.sys.open(*open_args)
+
+
 def _ask_wake_word(ctl) -> None:
     w = ctl.cfg.wake
     shown = ", ".join(w.aliases)
@@ -244,8 +263,9 @@ def _ask_words(ctl) -> None:
         _or_alert("Words not changed", lambda: set_words(ctl, got[0]))
 
 
-def run_menubar(controller, config_path: str = "config.toml") -> None:
-    """Take over the main thread with NSApplication; the controller loop must already run in another thread."""
+def run_menubar(controller, config_path: str, setup) -> None:
+    """Take over the main thread with NSApplication; the controller loop and setup's poller must already run in
+    other threads."""
     ctl, app = controller, NSApplication.sharedApplication()
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)  # menu bar only, no Dock icon
     target, items, stats = _Target.alloc().init(), {}, Stats(ctl.cfg.log.ledger)
@@ -284,6 +304,11 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
     menu.setAutoenablesItems_(False)
     sep = NSMenuItem.separatorItem
     add(menu, "status", "")
+    add(menu, "ax", "", setup.allow_accessibility)  # the Setup items: shown only while something is missing
+    add(menu, "mic", "", setup.allow_microphone)
+    add(menu, "install", "", lambda: _confirm("install", setup.install))
+    add(menu, "installing", "")
+    add(menu, "unsigned", "")
     menu.addItem_(sep())
     for key in ("today", "week", "outside"):
         add(menu, key, "")
@@ -318,10 +343,13 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
         lambda: change(ctl, "skydive.prewarm", not ctl.cfg.skydive.prewarm))
     add(menu, "guard", "Mute Skydive if it listens on its own",
         lambda: change(ctl, "guard.enabled", not ctl.cfg.guard.enabled))
+    add(menu, "login", "Open at login", lambda: _or_alert("Open at login not changed", setup.toggle_login))
     path = Path(config_path).resolve()
     add(menu, "edit", "Edit config.toml…", lambda: subprocess.Popen(["open", "-t", str(config.ensure_exists(path))]))
     add(menu, "log", "Show log", lambda: subprocess.Popen(["open", "-t", str(config.LOG)]))
     menu.addItem_(sep())
+    add(menu, "uninstall", "", lambda: _confirm("uninstall", setup.uninstall))
+    add(menu, "uninstalling", "")
     add(menu, "restart", "Restart parachute", ctl.restart)
     add(menu, "quit", "Quit parachute", quit_)
 
@@ -335,13 +363,16 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
 
     def refresh():
         now = time.time()
-        for key, value in view(ctl.status(), ctl.cfg, stats.get(now), now).items():
+        for key, value in view(ctl.status(), ctl.cfg, stats.get(now), now, setup).items():
             if key == "dimmed":
                 status_item.button().setAppearsDisabled_(value)
-            elif isinstance(value, bool):
+                continue
+            items[key].setHidden_(value is None)
+            if isinstance(value, bool):
                 items[key].setState_(int(value))
-            else:
+            elif value is not None:
                 items[key].setTitle_(value)
+        _finished(setup)
 
     target.refresh = refresh
     _run(refresh)

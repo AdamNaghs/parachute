@@ -1040,11 +1040,12 @@ def test_restart_reexecs_the_same_command(env, monkeypatch):
     assert execs == [(m.sys.executable, [m.sys.executable, "-m", "parachute", "app", "--config", "c.toml"])]
 
 
-@pytest.mark.parametrize("cmd", ["run", "app"])
-def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, monkeypatch, cmd):
+@pytest.mark.parametrize("cmd, extra", [("run", []), ("app", []), ("app", ["--dry-run"])])
+def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, monkeypatch, cmd, extra):
     import types
 
     import parachute.menubar as menubar
+    import parachute.setup as setup
     stt = types.ModuleType("parachute.stt")
     stt.Transcriber = lambda cfg, word: SimpleNamespace(warm=lambda: None)  # no MLX
     stt.load_message = lambda model: "Loading speech model…"
@@ -1066,17 +1067,29 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
         def is_alive(self):
             return True
     monkeypatch.setattr(m.threading, "Thread", Thread)
-    monkeypatch.setattr(menubar, "run_menubar", lambda ctl, path: calls.append(("menubar", ctl, path)))
+
+    class Setup:  # fake: no AX, microphone or helper socket calls
+        def __init__(self, system, team, user, helper, login):
+            self.team = team
+            calls.append(("setup", team, helper, login))
+
+        def start(self):
+            calls.append("setup.start")
+    monkeypatch.setattr(setup, "Setup", Setup)
+    monkeypatch.setattr(setup, "team_id", lambda: pytest.fail("only inside parachute.app"))
+    monkeypatch.setattr(menubar, "run_menubar", lambda ctl, path, setup: calls.append(("menubar", ctl, path)))
     settings.save("wake.word", "Jarvis")
     settings.save("paused", True)
     (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
-    m.main([cmd, "--config", str(tmp_path / "c.toml")])
+    m.main([cmd, "--config", str(tmp_path / "c.toml"), *extra])
     assert words == ["Jarvis"]  # settings.json applied before the spotter is built
     if cmd == "run":  # headless, as before
         assert calls == [("run", threading.main_thread())]
         return
-    ctl = calls[2][1]
-    assert calls == [("thread", True), "start", ("menubar", ctl, tmp_path / "c.toml")]
+    ctl = calls[4][1]
+    helper = not extra  # a dry run never pings the helper; outside parachute.app no team and no login item
+    assert calls == [("thread", True), "start", ("setup", None, helper, False), "setup.start",
+                     ("menubar", ctl, tmp_path / "c.toml")]
     assert ctl.paused and ctl.status()["wake_word"] == "Jarvis" and ctl.thread.target == ctl.warm_then_run
     assert ctl.status()["state"] == "loading"  # the menu is up before Whisper (warm runs in the thread)
 

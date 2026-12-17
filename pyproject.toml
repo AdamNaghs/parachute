@@ -16,6 +16,8 @@ dependencies = [
     "pyobjc-framework-Quartz",           # CGEvent keystrokes, CGWindowList
     "pyobjc-framework-Cocoa",            # NSWorkspace / NSRunningApplication
     "pyobjc-framework-ApplicationServices",  # Accessibility (AX) tree, activity detection
+    "pyobjc-framework-AVFoundation",     # microphone permission status (menu Setup)
+    "pyobjc-framework-ServiceManagement",  # Open at login (SMAppService)
 ]
 
 [project.urls]

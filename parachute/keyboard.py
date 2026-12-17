@@ -7,12 +7,14 @@ Protocol: one request line per Unix-socket connection, one reply line back:
     KEY return|backspace -> OK
 """
 import socket
+import threading
 import unicodedata
 
 SOCKET = "/var/run/parachute-keyboard.sock"
 MAX_CHARS = 500
 BASE_TIMEOUT_S, PER_CHAR_S = 2.0, 0.04  # typing takes time on the helper's side
-NOT_RUNNING = "keyboard helper not running — run: sudo scripts/setup_keyboard.sh"
+FIRST_TIMEOUT_S = 5.0  # the release helper checks a new client's signature once, ~1.3 s cold
+NOT_RUNNING = "keyboard helper not running — choose Install keyboard helper… in parachute's menu"
 # Characters Whisper emits that NFKD doesn't fold to ASCII.
 _FOLD = str.maketrans({"‘": "'", "’": "'", "‚": "'", "‛": "'", "′": "'",
                        "“": '"', "”": '"', "„": '"', "″": '"',
@@ -28,27 +30,35 @@ def normalize(text: str) -> str:
     return " ".join(text.split())
 
 
+_lock = threading.Lock()  # one request at a time: the menu's PING mustn't time out queued behind a long TYPE
+_warm = False  # the helper has answered OK: its one slow signature check of this process is done
+
+
 def _request(line: str, timeout_s: float) -> str:
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout_s)
-            s.connect(SOCKET)
-            s.sendall(line.encode("ascii") + b"\n")
-            reply = s.makefile("r", encoding="utf-8").readline().strip()
-    except (FileNotFoundError, ConnectionRefusedError):
-        raise RuntimeError(NOT_RUNNING) from None
-    except TimeoutError:
-        raise RuntimeError(f"keyboard helper didn't reply within {timeout_s:.1f} s") from None
-    except OSError as e:  # incl. PermissionError on the socket: not an Accessibility problem
-        raise RuntimeError(f"keyboard helper: {e.strerror or e}") from None
-    if not reply.startswith("OK"):
-        raise RuntimeError(f"keyboard helper: {reply or 'no reply'}")
-    return reply
+    global _warm
+    with _lock:
+        timeout_s = timeout_s if _warm else max(timeout_s, FIRST_TIMEOUT_S)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout_s)
+                s.connect(SOCKET)
+                s.sendall(line.encode("ascii") + b"\n")
+                reply = s.makefile("r", encoding="utf-8").readline().strip()
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise RuntimeError(NOT_RUNNING) from None
+        except TimeoutError:
+            raise RuntimeError(f"keyboard helper didn't reply within {timeout_s:.1f} s") from None
+        except OSError as e:  # incl. PermissionError on the socket: not an Accessibility problem
+            raise RuntimeError(f"keyboard helper: {e.strerror or e}") from None
+        if not reply.startswith("OK"):
+            raise RuntimeError(f"keyboard helper: {reply or 'no reply'}")
+        _warm = True
+        return reply
 
 
-def ping() -> str:
+def ping(timeout_s: float | None = None) -> str:
     """'OK ready' if the helper can type; RuntimeError otherwise."""
-    return _request("PING", BASE_TIMEOUT_S)
+    return _request("PING", timeout_s or BASE_TIMEOUT_S)
 
 
 def type_text(text: str) -> None:

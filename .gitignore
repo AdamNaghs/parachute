@@ -32,3 +32,6 @@ logs/
 parachute/models/*
 !parachute/models/*.LICENSE.txt
 parachute/bin/
+
+# Copied in by scripts/build_app.sh for Briefcase to bundle
+parachute/scripts/

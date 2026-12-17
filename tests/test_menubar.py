@@ -1,10 +1,11 @@
 """Pure parts of the menu bar only: never create NSApplication, NSStatusItem or NSAlert here."""
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
-from parachute import ledger, menubar, settings, wake
+from parachute import config, ledger, menubar, settings, setup, wake
 from parachute.config import Config
 
 
@@ -250,3 +251,72 @@ def test_menu_actions_and_timer_errors_are_logged_not_raised(capsys):
     target.tick_(None)
     assert hits == [1]
     assert capsys.readouterr().out.count("menubar: ZeroDivisionError") == 1  # logged once, not every tick
+
+
+class FakeSetup:
+    """Stands in for parachute.setup.Setup (its own tests cover it): what's missing, a finished job, `open`."""
+
+    def __init__(self, needs=(), done=None):
+        self._needs, self.done, self.opened = list(needs), done, []
+        self.sys = SimpleNamespace(open=lambda *args: self.opened.append(args))
+
+    def needs(self):
+        return self._needs
+
+    def view(self):
+        return {"ax": "Allow Accessibility…" if "Accessibility" in self._needs else None, "login": None}
+
+
+@pytest.mark.parametrize("status, line", [
+    ({"state": "stopped", "last_error": "mic error"}, "Stopped: mic error. Choose Restart parachute."),
+    ({"state": "loading", "loading": "Loading speech model…"}, "Setup needed: Accessibility, keyboard helper"),
+    ({"state": "paused"}, "Setup needed: Accessibility, keyboard helper"),
+    ({"last_error": "focus lost", "last_error_ts": NOW - 1}, "Setup needed: Accessibility, keyboard helper"),
+])
+def test_setup_needed_ranks_below_stopped_and_above_everything_else(status, line, tmp_path):
+    ctl = FakeController(**status)
+    v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW,
+                     FakeSetup(["Accessibility", "keyboard helper"]))
+    assert v["status"] == line and v["ax"] == "Allow Accessibility…" and v["login"] is None
+
+
+def test_nothing_missing_leaves_the_status_line_alone(tmp_path):
+    ctl = FakeController()
+    v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW, FakeSetup())
+    assert v["status"] == 'Listening for "computah"' and v["ax"] is None
+
+
+@pytest.mark.parametrize("done, alert, press, opened", [
+    (None, None, True, []),
+    (("install", 0, ""), None, True, []),
+    (("install", setup.CANCELLED, "User canceled."), None, True, []),
+    (("uninstall", setup.CANCELLED, "User canceled."), None, True, []),
+    (("install", 2, "Approve …"), (setup.APPROVE[0], ("Open System Settings", "OK")), True, [(setup.DRIVER_PANE,)]),
+    (("install", 2, "Approve …"), (setup.APPROVE[0], ("Open System Settings", "OK")), False, []),
+    (("install", 1, "no network"), ("Keyboard helper not installed", ("Show log", "OK")), True,
+     [("-t", str(config.LOG))]),
+    (("uninstall", 1, "declined"), ("Keyboard helper not uninstalled", ("Show log", "OK")), False, []),
+])
+def test_a_finished_job_alerts_once_on_the_main_thread(done, alert, press, opened, monkeypatch):
+    alerts = []
+    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(
+        (title, buttons)) or press)
+    s = FakeSetup(done=done)
+    menubar._finished(s)
+    menubar._finished(s)  # the next tick: nothing left to show
+    assert alerts == ([alert] if alert else []) and s.opened == opened and s.done is None
+
+
+@pytest.mark.parametrize("press", [True, False])
+def test_install_and_uninstall_run_only_after_the_confirm(press, monkeypatch):
+    alerts, ran = [], []
+    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(
+        (title, text, buttons)) or press)
+    menubar._confirm("install", lambda: ran.append("install"))
+    menubar._confirm("uninstall", lambda: ran.append("uninstall"))
+    assert ran == (["install", "uninstall"] if press else [])
+    install_text = alerts[0][1]
+    for words in ("Karabiner", "signed by its developer", "GitHub", "checksum", "runs as root",
+                  "types only for parachute", "two background items", "administrator password once"):
+        assert words in install_text
+    assert [a[2] for a in alerts] == [("Install", "Cancel"), ("Uninstall", "Cancel")]

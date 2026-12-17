@@ -484,12 +484,20 @@ def main(argv: list[str] | None = None) -> None:
     banner = f"parachute listening for '{cfg.wake.word}'" + (" (dry run)" if args.dry_run else "")
     if cmd == "run":
         return ctl.warm_then_run(banner)
+    from Foundation import NSUserName
+
     from parachute.menubar import run_menubar  # lazy: AppKit, only for the menu bar
+    from parachute.setup import Setup, System, team_id
 
     ctl.loading = load_message(cfg.stt.model)
     ctl.thread = threading.Thread(target=ctl.warm_then_run, args=(banner,), name="parachute-loop", daemon=True)
     ctl.thread.start()
-    run_menubar(ctl, cfg_path)  # takes the main thread until Quit
+    bundle = in_app_bundle()  # a dry run never touches the helper's socket or the login item
+    setup = Setup(System(), team_id() if bundle else None, NSUserName(), helper=not args.dry_run,
+                  login=bundle and not args.dry_run)
+    print(f"setup: team {setup.team or 'none (install needs a signed build)'}", flush=True)
+    setup.start()
+    run_menubar(ctl, cfg_path, setup)  # takes the main thread until Quit
 
 
 if __name__ == "__main__":

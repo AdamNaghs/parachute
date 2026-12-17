@@ -4,6 +4,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 
 import pytest
 
@@ -25,7 +26,7 @@ def server(monkeypatch):
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(path)
     srv.listen()
-    state = {"requests": [], "replies": {}, "stop": threading.Event()}
+    state = {"requests": [], "replies": {}, "stop": threading.Event(), "delay": 0}
 
     def serve():
         while not state["stop"].is_set():
@@ -37,10 +38,14 @@ def server(monkeypatch):
                 line = conn.makefile("r", encoding="utf-8").readline().rstrip("\n")
                 state["requests"].append(line)
                 reply = state["replies"].get(line, "OK")
+                time.sleep(state["delay"])
                 if reply is None:
                     state["stop"].wait(2)  # hold the connection open without replying
                 else:
-                    conn.sendall(reply.encode() + b"\n")
+                    try:
+                        conn.sendall(reply.encode() + b"\n")
+                    except BrokenPipeError:  # the client timed out first
+                        pass
     t = threading.Thread(target=serve, daemon=True)
     t.start()
     monkeypatch.setattr(keyboard, "SOCKET", path)
@@ -71,13 +76,30 @@ def test_err_reply_raises(server):
 
 def test_timeout_raises(server, monkeypatch):
     monkeypatch.setattr(keyboard, "BASE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(keyboard, "_warm", True)
     server["replies"]["KEY return"] = None
     with pytest.raises(RuntimeError, match="didn't reply"):
         keyboard.key("return")
 
 
+def test_only_the_first_answered_call_gets_the_cold_signature_check_timeout(server, monkeypatch):
+    monkeypatch.setattr(keyboard, "BASE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(keyboard, "FIRST_TIMEOUT_S", 2.0)
+    server["delay"] = 0.5  # the helper's first check of a new client (~1.3 s on a real Mac)
+    keyboard.key("return")  # cold: allowed 2 s
+    assert keyboard.ping(timeout_s=2.0) == "OK"  # setup's warm-up after an install asks for the long one itself
+    with pytest.raises(RuntimeError, match="didn't reply within 0.2 s"):
+        keyboard.key("return")  # warm: back to the base timeout
+
+
+def test_a_failed_call_leaves_the_next_one_cold(monkeypatch):
+    with pytest.raises(RuntimeError):
+        keyboard.ping()  # no helper: the conftest socket path doesn't exist
+    assert keyboard._warm is False
+
+
 def test_missing_helper_says_how_to_install():
-    with pytest.raises(RuntimeError, match="setup_keyboard.sh"):
+    with pytest.raises(RuntimeError, match="Install keyboard helper… in parachute's menu"):
         keyboard.ping()
 
 
