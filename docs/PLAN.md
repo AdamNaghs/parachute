@@ -78,7 +78,18 @@ Every design choice is judged by one question: **does it reduce the seconds Skyd
     - Skydive opened. System-wide AXFocusedUIElement **stayed on Terminal's shell**, and the front app stayed Terminal.
     - A synthetic HID Return after AX-inserting "What is 12 plus 12?" **landed in Terminal** (an extra prompt), and Skydive did not submit.
     - So Skydive never takes keyboard focus. It must read the user's real keystrokes through an event tap that swallows them and ignores synthetic events.
-    - **Text delivery is impossible without spoofing hardware input.** Decision (user, 2026-12-17): deliver commands by voice.
+    - **Text delivery is impossible with synthetic CGEvents.** (Superseded: a virtual HID keyboard works, see below.)
+  - **Virtual keyboard WORKS (2026-12-17 02:02).** Setup:
+    - Karabiner-DriverKit-VirtualHIDDevice v9.0.0 (signed/notarized pkg, supports macOS 27) installed and activated, the driver extension approved, and its daemon run with sudo.
+    - A tiny root client `~/vhid-test/vhidtype "TEXT" [--enter]`, built from the repo's header-only C++ client, posts real HID keyboard reports.
+    - The first use pops macOS's Keyboard Setup Assistant ("pqrs.org device cannot be identified"); Quit is fine.
+  - Test (Terminal in front, `sudo -v` cached), with the user watching:
+    1. Synthetic Control+Space opens Skydive fresh.
+    2. `ensure_typing`, then AX-clear the field.
+    3. `vhidtype "What is 16 plus 16?"`. After 1 s, **AX read the field as exactly that text**.
+    4. `vhidtype "" --enter` → **field cleared and state 'working'**.
+  - Real hardware-level keys go where the user's typing goes (Skydive's composer) even though AX reports the front app as focused.
+  - **Guard: type, read the field via AX, send Enter only on an exact match.**
   - **E2 retries (02:00–02:05):** fresh open, then unicode key events posted to Skydive's pid. **The user heard the system beep once per keystroke** and no text appeared: the events reach Skydive's process, but its text view is not first responder, so nothing accepts them. `AXRaise` on the Launcher window returns 0. **`AXPress` on the Instructions field returns -25206 (action unsupported)**, even though the field lists it, and the field stays unfocused. The v3/v3.1 "2+2" answers are best explained by a stray real keypress or a briefly focused panel submitting Skydive's own (stale) copy of the text. Not reproducible, not usable.
   - **A second Control+Space hides the panel.** When the panel is visible but unfocused, the first press focuses it (or does nothing visible) and the second hides it. End sessions with up to two presses.
   - `micwatch` timed out after 5 s once (binary on the SMB share). `_replayd_input()` raised `subprocess.TimeoutExpired`, which crashed the caller. It must return False on SubprocessError/OSError.
