@@ -21,6 +21,8 @@ NOT_DETERMINED, AUTHORIZED = 0, 3  # AVAuthorizationStatus (1 restricted, 2 deni
 LOGIN_ENABLED, LOGIN_APPROVAL = 1, 2  # SMAppServiceStatus (0 not registered, 3 not found)
 CANCELLED = -128  # AppleScript's "User canceled.": the password dialog's Cancel
 POLL_S, OK_PING_S = 3.0, 60.0  # a missing helper is pinged every poll, a working one every minute
+RESUME_S = 600.0  # a relaunch's guide marker counts this long; older, the welcome asks again (e.g. after a crash)
+RELAUNCH_SH = 'sleep 1; exec /usr/bin/open -n "$0"'  # the bundle path arrives as $0, never in this text
 VHID_TEAM, VHID_ID = "G43BCU2T37", "org.pqrs.Karabiner-DriverKit-VirtualHIDDevice"  # Karabiner's driver extension
 APPROVE_NEEDED = "approve the keyboard driver in System Settings; Parachute then finishes the install"
 
@@ -202,11 +204,27 @@ class System:
     def open(self, *args: str) -> None:
         subprocess.Popen(["open", *args])
 
+    def relaunch(self) -> bool:
+        """A new instance of this app a second after we quit (a fresh process: exec would keep its stale
+        Accessibility state). False, logged, if we aren't running from an .app bundle."""
+        from Foundation import NSBundle
+        return relaunch(str(NSBundle.mainBundle().bundlePath()))
+
+
+def relaunch(bundle: str) -> bool:
+    if not bundle.endswith(".app"):
+        print(f"setup: not relaunching: {bundle!r} is not an app bundle", flush=True)
+        return False
+    subprocess.Popen(["/bin/sh", "-c", RELAUNCH_SH, bundle], start_new_session=True, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
 
 class Setup:
     """What parachute still needs. helper=False: never ping (dry run). login=False: no Open at login item."""
 
-    def __init__(self, system, team: str | None, user: str, helper: bool = True, login: bool = False):
+    def __init__(self, system, team: str | None, user: str, helper: bool = True, login: bool = False,
+                 relaunch: bool = False):
         self.sys, self.team, self.user, self.check_helper, self.check_login = system, team, user, helper, login
         self.trusted, self.mic = True, AUTHORIZED
         self.helper = None  # None: not checked (yet, or never in a dry run)
@@ -223,12 +241,18 @@ class Setup:
         self.guiding = self.guided = False  # Set Up chosen: steps run now; it ran this launch (for "ready")
         self.did = set()  # guide steps started this launch
         self.ready_shown = False
+        # relaunch: the signed app, not a dry run (open -n starts it with no arguments, so live)
+        self.can_relaunch, self.relaunch_due, self.restart_hint = relaunch, False, False
+        self.guide_marker = config.HOME_CONFIG.parent / "guide-running"  # a relaunch mid-guide: continue it
         self.spawn = lambda fn, *args: threading.Thread(target=fn, args=args, daemon=True).start()
 
     def poll(self, now: float) -> None:
         """One round. The first ping is the warm-up: the helper's first signature check of us takes ~1.3 s, and
         this way it doesn't land on a command."""
-        self.trusted, self.mic = self.sys.trusted(), self.sys.mic()
+        trusted = self.sys.trusted()
+        if self.polled and trusted and not self.trusted and self.can_relaunch:
+            self.relaunch_due = True  # this process stays blind to other apps' AX until it's relaunched
+        self.trusted, self.mic = trusted, self.sys.mic()
         if self.check_login:
             self.login = self.sys.login()
         if self.check_helper and self.job is None and (self.helper is not True or now - self.pinged >= OK_PING_S):
@@ -273,10 +297,40 @@ class Setup:
     def login_question(self) -> bool:
         return self.check_login and self.login != LOGIN_ENABLED and not self.marker.exists()
 
+    def resuming(self) -> bool:
+        """A relaunch mid-guide left a fresh marker. A stale or unreadable one is deleted: the welcome asks again."""
+        try:
+            age = time.time() - float(self.guide_marker.read_text())
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            age = -1.0
+        if 0 <= age < RESUME_S:
+            return True
+        self.guide_marker.unlink(missing_ok=True)
+        return False
+
+    def relaunch_now(self) -> bool:
+        """The "relaunch" step (main thread, no alert up): mark a running guide so the new process continues it,
+        then start that process; the caller quits. If it can't, the status line asks for a restart instead."""
+        if self.guiding:
+            self.guide_marker.parent.mkdir(parents=True, exist_ok=True)
+            self.guide_marker.write_text(f"{time.time()}\n")
+        print("setup: relaunching to apply Accessibility", flush=True)
+        if self.sys.relaunch():
+            return True
+        self.guide_marker.unlink(missing_ok=True)
+        self.restart_hint = True
+        return False
+
     def first_offer(self) -> str | None:
         """After the first poll: the welcome if anything's missing, else maybe just the login question. Only in the
         signed app (a team) and not in a dry run (it never checks the helper)."""
         if not (self.team and self.check_helper):
+            return None
+        if self.resuming():
+            print("setup: continuing the guide after the relaunch", flush=True)
+            self.guiding = self.guided = True
             return None
         return "welcome" if self.welcome_items() else "ask_login" if self.login_question() else None
 
@@ -286,6 +340,8 @@ class Setup:
         system dialogs never stack."""
         if self.offer:
             return self.offer
+        if self.relaunch_due and "relaunch" not in self.did and self.job is None:  # once per process
+            return "relaunch"
         if not self.guided:
             return None
         if not self.needs():
@@ -309,6 +365,7 @@ class Setup:
             self.offer = None
         elif action == "ready":
             self.ready_shown = True
+            self.guide_marker.unlink(missing_ok=True)  # the guide is done
         elif action == "mic":
             self.allow_microphone()  # not asked yet: its prompt; denied: its pane, and the guide goes on
         elif action == "ax":
@@ -322,6 +379,8 @@ class Setup:
         if set_up and login is not None:
             self.answer_login(login)
         self.guiding = self.guided = set_up
+        if not set_up:
+            self.guide_marker.unlink(missing_ok=True)
 
     def answer_login(self, yes: bool) -> None:
         self.marker.parent.mkdir(parents=True, exist_ok=True)
@@ -398,4 +457,5 @@ class Setup:
             self.armed = code == 2 and not auto  # an automatic run that exits 2 again leaves it to the menu
         if job == "install" and code not in (0, 2):
             self.guiding = False  # Cancel or a failure stops the guide; the menu items still work
+            self.guide_marker.unlink(missing_ok=True)
         self.done, self.job = (job, code, reason, self.guiding and not auto), None

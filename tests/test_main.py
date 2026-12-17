@@ -1044,8 +1044,9 @@ def test_restart_reexecs_the_same_command(env, monkeypatch):
     assert execs == [(m.sys.executable, [m.sys.executable, "-m", "parachute", "app", "--config", "c.toml"])]
 
 
-@pytest.mark.parametrize("cmd, extra", [("run", []), ("app", []), ("app", ["--dry-run"])])
-def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, monkeypatch, cmd, extra):
+@pytest.mark.parametrize("cmd, extra, bundle", [("run", [], False), ("app", [], False), ("app", ["--dry-run"], False),
+                                                 ("app", [], True), ("app", ["--dry-run"], True)])
+def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, monkeypatch, cmd, extra, bundle):
     import types
 
     import parachute.menubar as menubar
@@ -1074,14 +1075,16 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
     monkeypatch.setattr(keyboard, "ping", lambda: "OK ready")  # a helper that serves this source run
 
     class Setup:  # fake: no AX, microphone or helper socket calls
-        def __init__(self, system, team, user, helper, login):
+        def __init__(self, system, team, user, helper, login, relaunch):
             self.team = team
-            calls.append(("setup", team, helper, login))
+            calls.append(("setup", team, helper, login, relaunch))
 
         def start(self):
             calls.append("setup.start")
     monkeypatch.setattr(setup, "Setup", Setup)
-    monkeypatch.setattr(setup, "team_id", lambda: pytest.fail("only inside Parachute.app"))
+    monkeypatch.setattr(m, "in_app_bundle", lambda: bundle)
+    monkeypatch.setattr(setup, "team_id", (lambda: "ABCDE12345") if bundle else (
+        lambda: pytest.fail("only inside Parachute.app")))
     monkeypatch.setattr(menubar, "run_menubar", lambda ctl, path, setup: calls.append(("menubar", ctl, path)))
     settings.save("wake.word", "Jarvis")
     settings.save("paused", True)
@@ -1093,8 +1096,9 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
         return
     ctl = calls[4][1]
     helper = not extra  # a dry run never pings the helper; outside Parachute.app no team and no login item
-    assert calls == [("thread", True), "start", ("setup", None, helper, False), "setup.start",
-                     ("menubar", ctl, tmp_path / "c.toml")]
+    live_app = bundle and not extra  # only it may relaunch: open -n starts the app with no arguments, so live
+    assert calls == [("thread", True), "start", ("setup", "ABCDE12345" if bundle else None, helper, live_app, live_app),
+                     "setup.start", ("menubar", ctl, tmp_path / "c.toml")]
     assert ctl.paused and ctl.status()["wake_word"] == "Jarvis" and ctl.thread.target == ctl.warm_then_run
     assert ctl.status()["state"] == "loading"  # the menu is up before Whisper (warm runs in the thread)
 
@@ -1194,6 +1198,7 @@ def second_instance(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "in_app_bundle", lambda: True)
     alerts = []
     monkeypatch.setattr(menubar, "alert_already_running", lambda: alerts.append(1))
+    monkeypatch.setattr(m, "LOCK_WAIT_S", 0.3)  # the app's wait for a relaunch, shortened
     held = config.single_instance(config.LOCK)
     yield alerts, ["--dry-run", "--config", str(tmp_path / "c.toml")]  # in the app, --config needs --dry-run
     held.close()
@@ -1209,8 +1214,27 @@ def test_second_headless_instance_exits_1_without_an_alert(second_instance, caps
 
 def test_second_app_alerts_once_then_exits_0(second_instance, capsys):
     alerts, args = second_instance
+    start = time.monotonic()
     assert m.main(args) is None  # a normal return: the stub exits 0 and never shows its crash dialog
     assert alerts == [1] and "Parachute is already running" in capsys.readouterr().err
+    assert time.monotonic() - start >= 0.3  # only after waiting for an old instance to quit
+
+
+def test_the_lock_freed_within_the_wait_is_taken_with_no_alert():
+    held = config.single_instance(config.LOCK)
+    threading.Timer(0.4, held.close).start()  # the old instance quits a little late
+    start = time.monotonic()
+    lock = m._take_lock(m.LOCK_WAIT_S)
+    assert lock is not None and 0.3 < time.monotonic() - start < 2
+    lock.close()
+
+
+def test_the_lock_still_held_after_the_wait_is_none():
+    held = config.single_instance(config.LOCK)
+    start = time.monotonic()
+    assert m._take_lock(0.3) is None and time.monotonic() - start >= 0.3
+    assert m._take_lock(0) is None  # run and report: no wait
+    held.close()
 
 
 def test_warm_then_run_shows_loading_and_listens_only_after(env):
@@ -1381,3 +1405,30 @@ def test_voice_pill_error_reaches_the_menu_and_ends_the_session(env):
     env.say("Computah, open Safari")
     assert env.ctl.status()["last_error"] == "Skydive opened as the voice pill; Parachute couldn't reach its text box"
     assert names(env.sky)[-2:] == ["end_session", "failsafe"] and ended(env)[-1]["end_reason"] == "error"
+
+
+@pytest.mark.parametrize("linger, reply, after", [
+    (10, True, 10),  # not 3 + 10: both count from the task's end
+    (0, True, 3),
+    (10, False, 3),  # no answer on screen: the done grace only
+    (2, True, 3),  # the linger is already over at done: done_grace_s still wins, never earlier
+])
+def test_done_grace_and_reply_linger_dont_stack(env, linger, reply, after):
+    env.cfg.skydive.done_grace_s, env.cfg.skydive.reply_linger_s = 3, linger
+    env.say("Computah, open Calculator")
+    env.sky.working = True
+    poll(env, 2)
+    env.sky.working, env.sky.reply = False, reply
+    task_end = env.ctl.last_busy
+    while env.ctl.active and env.clock.t < task_end + 30:
+        poll(env)
+    assert ended(env)[-1]["end_reason"] == "done" and env.clock.t == task_end + after
+
+
+def test_idle_reply_lingers_from_when_the_idle_rule_fires(env):
+    env.cfg.skydive.idle_timeout_s, env.cfg.skydive.reply_linger_s = 8, 10
+    env.say("Computah, what is 2 plus 2")  # never looks busy
+    start, env.sky.reply = env.clock.t, True
+    while env.ctl.active and env.clock.t < start + 40:
+        poll(env)
+    assert ended(env)[-1]["end_reason"] == "idle" and env.clock.t == start + 8 + 10

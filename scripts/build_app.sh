@@ -107,8 +107,8 @@ sign() { # $1 = path, then codesign options; a real identity adds a secure times
 }
 
 step scripts/build_keyboard.sh --team "$TEAM" # checks TEAM; -> parachute/bin/parachute-keyboard
-# build_helpers.sh's swiftc -O, but into the package and for the app's macOS 14 (swiftc's default is this Mac's macOS)
-step swiftc -O -target arm64-apple-macos14.0 helpers/micwatch.swift -o parachute/bin/micwatch
+# build_helpers.sh's swiftc -O, but into the package and for the app's macOS 14.2 (swiftc's default is this Mac's macOS)
+step swiftc -O -target arm64-apple-macos14.2 helpers/micwatch.swift -o parachute/bin/micwatch
 step mkdir -p parachute/scripts
 step install -m 755 scripts/setup_keyboard.sh scripts/uninstall_keyboard.sh parachute/scripts/
 step scripts/fetch_models.sh # skips what's already there
