@@ -47,6 +47,13 @@ Every design choice is judged by one question: **does it reduce the seconds Skyd
     - +15.5 s: the whole panel disappears, and Skydive has no AX windows at all.
     - Unknown: whether it is still listening while hidden after the task.
   - So a typed command does not keep Skydive muted: it listens while it acts. That costs nothing extra (billing is the union), but **after** the task it must be stopped.
+- **Probe v3 (2026-12-17 00:59, `--auto`, the planner launched it in Terminal):**
+  - Control+Space again opened straight into 'Starting voice…'. `ensure_typing` pressed "Cancel voice connection", and the state went to not listening.
+  - **replayd tracks Skydive's capture.** micwatch showed replayd 0 during 'Starting voice…', and 1 from about 2 s after 'Listening'. It was still 1 right after Mute (whether it drops later is unknown). After Control+Space minimized a listening Skydive, replayd was 0 from the first sample and AX showed no windows. **Minimizing appears to stop listening.**
+  - The listening composer did **not** collapse into the pill during 12 s untouched, so the pill's trigger is unknown. `ensure_typing` handles both.
+  - The Instructions draft persists across minimize/open.
+  - **Text submit works.** The user saw Skydive draw "2+2=4" on screen. But **no busy signal** ("Stop and hide composer" / "Working") appeared within 8 s, so the probe skipped the task timeline.
+  - The second command ("Open Calculator…"), set and sent right after, never ran: Calculator never opened. It was probably sent while the first task was still running. The AX tree after Return wasn't sampled, which leaves a gap.
 - Unknown: whether a visible or minimized Skydive in **Typing** mode with no task bills. The ledger (T4) lets the user measure this.
 
 ## 3. Architecture
