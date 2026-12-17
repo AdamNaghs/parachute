@@ -1045,7 +1045,6 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
     stt = types.ModuleType("parachute.stt")
     stt.Transcriber = lambda cfg, word: SimpleNamespace(warm=lambda: None)  # no MLX
     monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
-    monkeypatch.setattr(m, "keyword_lines", lambda w: None)  # "Jarvis" spots fine
     words, calls = [], []
     monkeypatch.setattr(m, "Mic", lambda lookback: LoopMic())
     monkeypatch.setattr(m, "Vad", lambda: Vad())
@@ -1059,6 +1058,9 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
 
         def start(self):
             calls.append("start")  # never really started
+
+        def is_alive(self):
+            return True
     monkeypatch.setattr(m.threading, "Thread", Thread)
     monkeypatch.setattr(menubar, "run_menubar", lambda ctl, path: calls.append(("menubar", ctl, path)))
     settings.save("wake.word", "Jarvis")
@@ -1103,13 +1105,13 @@ def test_cli_falls_back_to_config_wake_word_if_the_override_cannot_be_spotted(tm
     monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
     built = []
 
-    def keyword_lines(w):
+    def spotter(w):  # the real WakeSpotter raises keyword_lines' ValueError when nothing tokenizes
         if w.word == "Qxz":
             raise ValueError("doesn't tokenize")
-    monkeypatch.setattr(m, "keyword_lines", keyword_lines)
+        return built.append((w.word, list(w.aliases))) or Spotter()
     monkeypatch.setattr(m, "Mic", lambda lookback: LoopMic())
     monkeypatch.setattr(m, "Vad", lambda: Vad())
-    monkeypatch.setattr(m, "WakeSpotter", lambda w: built.append((w.word, list(w.aliases))) or Spotter())
+    monkeypatch.setattr(m, "WakeSpotter", spotter)
     monkeypatch.setattr(m.Controller, "run", lambda self: built.append(("run", self.status()["wake_word"])))
     settings.save("wake.word", "Qxz")
     settings.save("wake.aliases", ["qux"])
@@ -1118,3 +1120,20 @@ def test_cli_falls_back_to_config_wake_word_if_the_override_cannot_be_spotted(tm
     toml = Config().wake
     assert built == [(toml.word, toml.aliases), ("run", toml.word)] and prompts == [toml.word]
     assert "settings: wake word 'Qxz' doesn't tokenize, using config.toml's" in capsys.readouterr().out
+
+
+def test_status_stopped_when_the_listener_died(env):
+    class DeadMic(LoopMic):
+        def blocks(self):
+            raise OSError("mic unplugged")
+            yield
+    env.ctl.mic = DeadMic()
+    env.ctl.thread = t = threading.Thread(target=env.ctl.run, daemon=True)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(threading, "excepthook", lambda args: None)  # the thread's traceback is expected
+        t.start()
+        t.join(5)
+    env.ctl.paused = True  # "stopped" outranks paused/busy/session/idle
+    env.ctl.last_error_ts -= 3600  # an hour later: the error text has expired, the state hasn't
+    st = env.ctl.status()
+    assert st["state"] == "stopped" and st["last_error"] == "listener stopped (OSError)"

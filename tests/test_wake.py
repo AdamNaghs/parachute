@@ -112,3 +112,16 @@ if __name__ == "__main__":
             for th in (0.1, 0.15, 0.2, 0.25, 0.3, 0.4):
                 rate, false, misses = evaluate(replace(base, boost=boost, threshold=th), word.title())
                 print(f"{word} boost={boost} threshold={th}: hits {rate:.0%} false {len(false)} misses {misses}")
+
+
+def test_keyword_lines_logs_each_skipped_alias(tmp_path, monkeypatch, capsys):
+    import parachute.wake as wake
+
+    d = tmp_path / KWS_MODEL
+    d.mkdir()
+    (d / "tokens.txt").write_text("▁COMPUTAH 1\n▁JARVIS 2\n")
+    sp = type("Sp", (), {"encode": lambda self, text, out_type: ["▁" + text.replace(" ", "")]})
+    monkeypatch.setattr(wake.spm, "SentencePieceProcessor", lambda model_file: sp())
+    lines = wake.keyword_lines(Wake(word="computah", aliases=["jarvis", "zzx"]), str(tmp_path))
+    assert [x.rsplit("@", 1)[1] for x in lines.splitlines()] == ["computah", "jarvis"]
+    assert capsys.readouterr().out == "wake: 'zzx' doesn't tokenize for the KWS model, skipped\n"

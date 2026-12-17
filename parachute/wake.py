@@ -24,6 +24,8 @@ def keyword_lines(cfg: Wake, model_dir: str = "models") -> str:
         toks = sp.encode(word.upper(), out_type=str)  # the gigaspeech BPE vocab is upper case
         if toks and all(t in vocab for t in toks):
             lines.append(f"{' '.join(toks)} :{cfg.boost} #{cfg.threshold} @{word.replace(' ', '_')}")
+        else:  # the user's own config word, never a transcript
+            print(f"wake: '{word}' doesn't tokenize for the KWS model, skipped", flush=True)
     if not lines:
         raise ValueError(f"wake word {cfg.word!r} and its aliases don't tokenize for the KWS model")
     return "\n".join(lines)
