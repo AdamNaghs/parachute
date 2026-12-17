@@ -255,42 +255,56 @@ class Live:
                 self.log(f"  {v['name']}: skipped (no physical keyboard type from A0)")
                 continue
             self.log(f"  {v['name']}: {describe(v)}")
-            self.put(CMD)
-            if not self.terminal_front():
-                self.log(f"  {v['name']}: skipped: front app is {self.front_app()}")
-                continue
-            got = self.tap(0.5, until_one=False, during=lambda v=v: self.post_return(v))
-            self.drain()
-            syn = next((e for e in got if e["keycode"] == RETURN), None)
-            if syn:
-                self.log(f"  {v['name']} tap: {fmt_fields(syn)}")
-                if self.physical:
-                    self.log(f"  {v['name']} vs physical: {diff_fields(syn, self.physical)}")
-            if self.check(v["name"], CMD):
+            if self.attempt(v["name"], lambda v=v: self.try_variant(v)):
                 return v["name"]
         return None
+
+    def attempt(self, name: str, fn) -> bool:
+        """One try; an error (e.g. an AX call Skydive rejects) is logged and the next try runs."""
+        try:
+            return bool(fn())
+        except (RuntimeError, PermissionError, TypeError, ValueError, AttributeError) as e:
+            self.log(f"  {name}: error {type(e).__name__}: {e}")
+            return False
+
+    def try_variant(self, v: dict) -> bool:
+        self.put(CMD)
+        if not self.terminal_front():
+            self.log(f"  {v['name']}: skipped: front app is {self.front_app()}")
+            return False
+        got = self.tap(0.5, until_one=False, during=lambda: self.post_return(v))
+        self.drain()
+        syn = next((e for e in got if e["keycode"] == RETURN), None)
+        if syn:
+            self.log(f"  {v['name']} tap: {fmt_fields(syn)}")
+            if self.physical:
+                self.log(f"  {v['name']} vs physical: {diff_fields(syn, self.physical)}")
+        return self.check(v["name"], CMD)
 
     # step B
 
     def step_b(self) -> str | None:
         for name, what in B_ROUTES:
             self.log(f"  {name}: {what}")
-            field = self.put(CMD)
-            sent = CMD
-            if name == "B1":
-                self.b1_menu(field)
-            elif name == "B2":
-                self.b2(field)
-            elif name == "B3":
-                sent = CMD + "\r"
-                self.log(f"  AXValue+CR err={self.sky._ax_set_value(field, sent)}")
-            elif name == "B4":
-                self.select_end(field)
-                from ApplicationServices import AXUIElementSetAttributeValue
-                self.log(f"  AXSelectedText err={AXUIElementSetAttributeValue(field, 'AXSelectedText', chr(13))}")
-            if self.check(name, sent):
+            if self.attempt(name, lambda name=name: self.try_route(name)):
                 return name
         return None
+
+    def try_route(self, name: str) -> bool:
+        field = self.put(CMD)
+        sent = CMD
+        if name == "B1":
+            self.b1_menu(field)
+        elif name == "B2":
+            self.b2(field)
+        elif name == "B3":
+            sent = CMD + "\r"
+            self.log(f"  AXValue+CR err={self.sky._ax_set_value(field, sent)}")
+        elif name == "B4":
+            self.select_end(field)
+            from ApplicationServices import AXUIElementSetAttributeValue
+            self.log(f"  AXSelectedText err={AXUIElementSetAttributeValue(field, 'AXSelectedText', chr(13))}")
+        return self.check(name, sent)
 
     def select_end(self, field) -> int:
         from ApplicationServices import AXUIElementSetAttributeValue, AXValueCreate, kAXValueCFRangeType
@@ -354,28 +368,30 @@ class Live:
         self.wait_idle()
 
     def step_c(self, mic, vad) -> None:
-        from parachute.audio import record_utterance, wait_for_speech
         for d in C_DELAYS:
-            label = f"C1+{d}s"
-            self.fresh()
-            self.log(f"  {label}: after the chime, say: {SAY!r}")
-            self.chime()
-            mic.drain()
-            took = self.open_mic_in_skydive()
-            since = time.monotonic() if took is not None else None
-            self.log(f"  {label}: AXPress -> listening {took} s")
-            if since is None or not wait_for_speech(mic, vad, 8):
-                self.log(f"  {label}: {'no speech heard' if since else 'Skydive never listened'}")
-                self.mute()
-                self.outcome(label, since)
-                continue
-            heard = time.monotonic()
-            record_utterance(mic, vad, 0.8, 15)  # returned audio is dropped at once: only the timing matters
-            self.log(f"  {label}: speech {round(time.monotonic() - heard, 1)} s; muting in {d} s")
-            time.sleep(d)
+            self.attempt(f"C1+{d}s", lambda d=d: self.c1(mic, vad, d))
+        self.attempt("C2", lambda: self.step_c2(mic, vad))
+
+    def c1(self, mic, vad, d: int) -> None:
+        from parachute.audio import record_utterance, wait_for_speech
+        label = f"C1+{d}s"
+        self.fresh()
+        self.log(f"  {label}: after the chime, say: {SAY!r}")
+        self.chime()
+        mic.drain()
+        took = self.open_mic_in_skydive()
+        since = time.monotonic() if took is not None else None
+        self.log(f"  {label}: AXPress -> listening {took} s")
+        if since is None or not wait_for_speech(mic, vad, 8):
+            self.log(f"  {label}: {'no speech heard' if since else 'Skydive never listened'}")
             self.mute()
-            self.outcome(label, since)
-        self.step_c2(mic, vad)
+            return self.outcome(label, since)
+        heard = time.monotonic()
+        record_utterance(mic, vad, 0.8, 15)  # returned audio is dropped at once: only the timing matters
+        self.log(f"  {label}: speech {round(time.monotonic() - heard, 1)} s; muting in {d} s")
+        time.sleep(d)
+        self.mute()
+        self.outcome(label, since)
 
     def step_c2(self, mic, vad) -> None:
         from parachute.audio import record_utterance
