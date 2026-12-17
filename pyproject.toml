@@ -3,7 +3,7 @@ name = "parachute"
 version = "0.1.0"
 description = "Local wake-word gate for OpenAI Skydive that keeps it from burning usage while you're silent"
 readme = "README.md"
-license = "MIT"
+license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "AdamNaghs" }]
 requires-python = ">=3.12"

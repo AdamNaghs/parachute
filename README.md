@@ -172,4 +172,4 @@ See [docs/PLAN.md](docs/PLAN.md) for the verified Skydive facts, the architectur
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Apache License 2.0. Copyright 2026 AdamNaghs. See [LICENSE](LICENSE).
