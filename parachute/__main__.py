@@ -318,6 +318,11 @@ class Controller:
                 self.active, self.session_start = True, self.clock()
             self.busy_seen, self.last_busy, self.linger_until = True, self.clock(), None
             return
+        if reason == "error":  # we may have pressed Control+Space and lost the panel: verify it isn't listening
+            try:
+                self.sky.failsafe()
+            except (RuntimeError, PermissionError) as e:
+                self._error("failsafe", e)
         open_s = self.clock() - self.session_start if self.active else 0.0
         self.ledger.log("session_end", open_s=round(open_s, 1), billed_s=round(min(self.billed_s, open_s), 1),
                         skydive_mic_s=round(self.mic_s_session, 1), end_reason=reason, end_step=step)

@@ -1380,4 +1380,4 @@ def test_voice_pill_error_reaches_the_menu_and_ends_the_session(env):
     env.sky.send_command = boom(m.skydive.NoComposer())
     env.say("Computah, open Safari")
     assert env.ctl.status()["last_error"] == "Skydive opened as the voice pill; Parachute couldn't reach its text box"
-    assert names(env.sky)[-1] == "end_session" and ended(env)[-1]["end_reason"] == "error"  # end_action mutes/hides
+    assert names(env.sky)[-2:] == ["end_session", "failsafe"] and ended(env)[-1]["end_reason"] == "error"

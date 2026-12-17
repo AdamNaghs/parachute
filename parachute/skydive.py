@@ -43,8 +43,11 @@ BUNDLE_IDS = (APP_BUNDLE_ID, APP_BUNDLE_ID + ".agent")  # the app and its Shared
 AGENT_LAYERS = (105, 106)  # agent cursor (28x40) and full-screen overlay: on screen exactly while Skydive acts
 REPLY_LAYER = 102  # full-screen text overlay with answers/questions ("2+2=4"); hiding the panel removes it
 
-_ROOT = Path(__file__).resolve().parent.parent
-_MICWATCH = _ROOT / "helpers/bin/micwatch"
+_PKG = Path(__file__).resolve().parent
+_ROOT = _PKG.parent
+# Parachute.app ships it next to the package (build_app.sh); a source checkout builds helpers/bin/micwatch.
+_MICWATCH_PATHS = (_PKG / "bin" / "micwatch", _ROOT / "helpers/bin/micwatch")
+_micwatch_missing_logged = False
 # Virtual key codes (HID-level, layout independent for these).
 _SPACE = 49
 _CTRL = Quartz.kCGEventFlagMaskControl
@@ -125,12 +128,26 @@ def _parse_micwatch(text: str, prefix: str = BUNDLE_PREFIX) -> bool:
     return False
 
 
+def _micwatch() -> Path | None:
+    """The micwatch binary, bundled one first; None if there is none (never builds it)."""
+    return next((p for p in _MICWATCH_PATHS if p.exists()), None)
+
+
 def _replayd_input() -> bool:
     """micwatch: is com.apple.replayd (ScreenCaptureKit's daemon) capturing audio?"""
+    global _micwatch_missing_logged
+    path = _micwatch()
+    build = _ROOT / "scripts/build_helpers.sh"
     try:
-        if not _MICWATCH.exists():
-            subprocess.run([str(_ROOT / "scripts/build_helpers.sh")], check=True, capture_output=True)
-        out = subprocess.run([str(_MICWATCH)], check=True, capture_output=True, text=True, timeout=5).stdout
+        if path is None:
+            if ".app/Contents/" in str(_PKG) or not build.exists():  # inside Parachute.app: never compile
+                if not _micwatch_missing_logged:
+                    _micwatch_missing_logged = True
+                    print("skydive: micwatch missing; replayd can't be read", file=sys.stderr, flush=True)
+                return False
+            subprocess.run([str(build)], check=True, capture_output=True)
+            path = _MICWATCH_PATHS[1]
+        out = subprocess.run([str(path)], check=True, capture_output=True, text=True, timeout=5).stdout
     except (subprocess.SubprocessError, OSError):  # micwatch sometimes hangs past its timeout
         return False
     return _parse_micwatch(out, REPLAYD)
@@ -298,9 +315,63 @@ def open() -> None:
     if not is_visible():
         _press(_SPACE, _CTRL)
         if not _wait(is_visible, 2):
+            print(f"skydive: open_failed {_ax_diagnostic()}", file=sys.stderr, flush=True)
             raise RuntimeError("Skydive panel did not appear after Control+Space")
     # the panel renders lazily, and may open straight into the voice pill or "connecting"
     _wait(lambda: any(_ax_named(rows, x) for rows in [_ax_rows()] for x in (INSTRUCTIONS, EXPAND, CANCEL)), 2)
+
+
+def _ax_diagnostic() -> str:
+    """Why AX didn't see the panel: per Skydive process, the AXWindows read's error and each window's role/title.
+    Titles, roles, counts and error codes only: never values or field text."""
+    parts = []
+    for b in BUNDLE_IDS:
+        for app in _apps(b):
+            err, wins = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app.processIdentifier()),
+                                                      "AXWindows", None)
+            wins = list(wins or []) if err == 0 else []
+            titles = ", ".join(f"{_ax_attr(w, 'AXRole')} {_ax_attr(w, 'AXTitle')!r}" for w in wins)
+            parts.append(f"{b} windows_err={err} windows={len(wins)} [{titles}]")
+    return f"trusted={bool(AXIsProcessTrusted())} roots={len(_ax_roots())} " + ("; ".join(parts) or "no Skydive process")
+
+
+def _listening() -> tuple[bool | None, str]:
+    """(listening, signal). None: can't tell (no Skydive window for AX and no micwatch)."""
+    rows = _ax_rows()
+    if _ax_listening(rows):
+        return True, "ax"
+    if _micwatch() is not None:
+        return _replayd_input(), "replayd"  # shortcut: any screen recorder trips it (then we quit Skydive)
+    if any(d == 0 and n["Role"] == "AXWindow" for d, n, _ in rows):
+        return False, "ax"
+    return None, "no_ax_window_no_micwatch"
+
+
+def failsafe() -> str:
+    """After a session ends on an error (we may have pressed Control+Space and lost track of the panel): make sure
+    Skydive isn't listening. Check; else ensure_typing; else hide; else quit. Never touches a busy Skydive.
+    One pass, no loop. Returns the step that settled it."""
+    def say(step, listening=None, signal=""):
+        print(f"skydive: failsafe step={step} listening={listening} {signal}".rstrip(), file=sys.stderr, flush=True)
+    if not is_running():
+        say("not_running", False)
+        return "not_running"
+    for step, act in (("check", None), ("ensure_typing", ensure_typing), ("hide", _hide)):
+        if busy():
+            say("skip_busy")
+            return "skip_busy"
+        if act:
+            try:
+                act()
+            except (RuntimeError, PermissionError) as e:
+                say(f"{step}_failed ({type(e).__name__})")
+        listening, signal = _listening()
+        say(step, listening, signal)
+        if listening is False:
+            return step
+    quit()
+    say("quit")
+    return "quit"
 
 
 def ensure_typing(timeout_s: float = 4.0) -> bool:

@@ -920,3 +920,84 @@ def test_probe_step_p_skipped_in_auto(probe, monkeypatch, fast_clock):
     FakeSkydive(monkeypatch, "typing")
     monkeypatch.setattr(probe, "app_running", lambda: False)
     assert probe.run(["--auto", "--steps", "p"]) == 0 and not any(k.startswith("p_") for k in probe.summary)
+
+
+# --- P1a addendum: micwatch in the bundle, fail-safe after an error, open() diagnostic
+
+
+def test_micwatch_prefers_the_bundled_binary(monkeypatch, tmp_path):
+    import parachute
+    assert skydive._MICWATCH_PATHS[0] == Path(parachute.__file__).resolve().parent / "bin" / "micwatch"
+    bundled, source = tmp_path / "pkg/bin/micwatch", tmp_path / "helpers/bin/micwatch"
+    monkeypatch.setattr(skydive, "_MICWATCH_PATHS", (bundled, source))
+    assert skydive._micwatch() is None
+    source.parent.mkdir(parents=True)
+    source.touch()
+    assert skydive._micwatch() == source  # source checkout
+    bundled.parent.mkdir(parents=True)
+    bundled.touch()
+    assert skydive._micwatch() == bundled  # Parachute.app
+
+
+def test_replayd_never_compiles_inside_the_app(monkeypatch, tmp_path, capsys):
+    pkg = tmp_path / "Parachute.app/Contents/Resources/app/parachute"
+    monkeypatch.setattr(skydive, "_PKG", pkg)
+    monkeypatch.setattr(skydive, "_MICWATCH_PATHS", (pkg / "bin/micwatch", tmp_path / "helpers/bin/micwatch"))
+    monkeypatch.setattr(skydive, "_micwatch_missing_logged", False)
+    monkeypatch.setattr(skydive.subprocess, "run", lambda *a, **k: pytest.fail("ran a subprocess"))
+    assert skydive._replayd_input() is False and skydive._replayd_input() is False
+    assert capsys.readouterr().err.count("micwatch missing") == 1  # one line, not one per poll
+
+
+def failsafe_env(monkeypatch, panel, replayd, micwatch=True):
+    f = FakeSkydive(monkeypatch, panel)
+    f.replayd = replayd
+    monkeypatch.setattr(skydive, "_micwatch", lambda: Path("/x/micwatch") if micwatch else None)
+    return f
+
+
+def test_failsafe_quits_when_hidden_skydive_still_captures(monkeypatch, fast_clock, capsys):
+    f = failsafe_env(monkeypatch, "hidden", replayd=True)
+    f.sticky = True  # Control+Space brings up nothing AX can see (the R5 bug): open() raises
+    assert skydive.failsafe() == "quit" and f.keys == [MIN, "quit"]
+    err = capsys.readouterr().err
+    assert "failsafe step=check listening=True replayd" in err and "failsafe step=quit" in err
+
+
+def test_failsafe_does_nothing_when_nothing_captures(monkeypatch, fast_clock, capsys):
+    f = failsafe_env(monkeypatch, "hidden", replayd=False)
+    assert skydive.failsafe() == "check" and f.keys == []
+    assert "failsafe step=check listening=False replayd" in capsys.readouterr().err
+
+
+def test_failsafe_mutes_a_visible_pill_without_quitting(monkeypatch, fast_clock):
+    f = failsafe_env(monkeypatch, "pill", replayd=False)
+    assert skydive.failsafe() == "ensure_typing" and "quit" not in f.keys
+
+
+def test_failsafe_escalates_when_listening_cant_be_verified(monkeypatch, fast_clock, capsys):
+    f = failsafe_env(monkeypatch, "hidden", replayd=False, micwatch=False)  # no micwatch, AX sees no window
+    assert skydive.failsafe() == "quit" and f.keys[-1] == "quit"
+    assert "listening=None no_ax_window_no_micwatch" in capsys.readouterr().err
+
+
+def test_failsafe_never_touches_a_busy_skydive(monkeypatch, fast_clock, capsys):
+    f = failsafe_env(monkeypatch, "hidden", replayd=True)
+    f.layers = [105]
+    assert skydive.failsafe() == "skip_busy" and f.keys == []
+    assert "failsafe step=skip_busy" in capsys.readouterr().err
+
+
+def test_open_failure_logs_one_diagnostic_line(monkeypatch, fast_clock, capsys):
+    f = FakeSkydive(monkeypatch, "hidden")
+    monkeypatch.setattr(skydive, "is_visible", lambda: False)
+    win = SimpleNamespace(role="AXWindow", title="Voice")
+    monkeypatch.setattr(skydive, "AXUIElementCopyAttributeValue", lambda el, name, _: (0, [win]))
+    monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: getattr(el, name[2:].lower()))
+    monkeypatch.setattr(skydive, "_ax_roots", lambda: [win])
+    with pytest.raises(RuntimeError, match="did not appear"):
+        skydive.open()
+    lines = [x for x in capsys.readouterr().err.splitlines() if "open_failed" in x]
+    assert lines == ["skydive: open_failed trusted=True roots=1 com.openai.sky.dive windows_err=0 windows=1 "
+                     "[AXWindow 'Voice']; com.openai.sky.dive.agent windows_err=0 windows=1 [AXWindow 'Voice']"]
+    assert f.keys == [MIN]
