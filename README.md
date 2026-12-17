@@ -61,6 +61,13 @@ Setup:
 
 Uninstall removes the driver and the keyboard-type entry only if setup added them. It never touches Karabiner-Elements.
 
+macOS will list two new items under System Settings > General > Login Items & Extensions > Allow in the Background:
+
+- **Fumihiko Takayama**: Karabiner's developer, who signed its background service.
+- **parachute-keyboard**: the helper.
+
+Both must stay on for typing to work.
+
 How parachute uses it:
 
 - Commands are converted to plain ASCII first: accents stripped, smart quotes straightened, emoji dropped.
