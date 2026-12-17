@@ -16,6 +16,7 @@ import numpy as np
 
 from parachute import config, keyboard, settings, skydive
 from parachute.audio import SAMPLE_RATE, Mic, Vad, record_utterance, wait_for_speech
+from parachute.config import debug
 from parachute.ledger import Ledger, report
 from parachute.wake import WakeSpotter, parse_command
 
@@ -226,8 +227,12 @@ class Controller:
                 self._error("stop_task", e)  # still end the session: that's what "stop" asks for
             return self._end("stop")
         if heard_by_skydive:  # never turn Skydive's mic on during or for speech it would only hear part of
+            debug("voice: classified as " + ("a bare wake word" if kind == "wake" else "one breath (wake + command)"))
             if kind == "command" and self._helper_answers():
+                debug("voice: one breath: typed_fallback through the keyboard helper; Speak never pressed")
                 return self._command(cmd, times, warm, warm_at, delivery="typed_fallback")
+            if kind == "command":
+                debug("voice: one breath with no keyboard helper: asking the user to say it again after the chime")
             return self._voice_wake(w, warm_at, repeat=kind == "command")
         if busy == "listen":  # Skydive heard it by voice: typing it too would deliver it twice
             return
@@ -248,9 +253,11 @@ class Controller:
     def _helper_answers(self) -> bool:
         """Asked at delivery time (the launch ping may be stale): can the keyboard helper type right now?"""
         try:
-            return keyboard.ping(HELPER_PING_S) == "OK ready"
-        except RuntimeError:  # not installed, not running or too slow: ask the user to say it again instead
-            return False
+            reply = keyboard.ping(HELPER_PING_S)
+        except RuntimeError as e:  # not installed, not running or too slow: ask the user to say it again instead
+            reply = f"no answer ({e})"  # keyboard's own fixed messages: never user text
+        debug(lambda: f"voice: keyboard helper ping ({HELPER_PING_S} s): {reply}")
+        return reply == "OK ready"
 
     def _voice_wake(self, w, warm_at: float | None = None, repeat: bool = False) -> None:
         """delivery=voice, Skydive not busy, the wake already transcribed: a bare wake word, or (repeat) a one-breath
@@ -277,6 +284,7 @@ class Controller:
             self._error(step, e)
             return self._end("error")  # the fail-safe checks Skydive isn't left listening
         t_listen, self.voice_window = self.clock(), True
+        debug(lambda: f"voice: Skydive listening {t_listen - t_wake:.2f} s after the wake was classified; chime now")
         if repeat:
             self.notice = VOICE_REPEAT
             self.ledger.log("voice_repeat_asked")
@@ -287,6 +295,7 @@ class Controller:
             self.notice = None
         self._voice_mute()
         listen_s = round(self.clock() - t_listen, 2)
+        debug(lambda: f"voice: muted {listen_s:.2f} s after listening; overlap {overlap_s:.2f} s")
         self.billed_s += listen_s  # no poll runs inside the window: count Skydive's listening here
         self.mic_s_session += listen_s
         self.last_poll = self.clock()
@@ -316,8 +325,10 @@ class Controller:
         try:
             if held := self.sky.clear_draft():
                 self.ledger.log("voice_cleared_draft", chars=held)
+            debug(lambda: f"voice: draft cleared ({held} chars)" if held else "voice: no draft to clear")
         except (RuntimeError, PermissionError) as e:
             self.ledger.log("voice_clear_failed", error=type(e).__name__)
+            debug(f"voice: clearing the draft failed ({type(e).__name__}); listening anyway")
 
     def _voice_capture(self, listen_at: float):
         """Read the mic from the drain before opening on (blocks queue up while Skydive opens). listen_at: seconds
@@ -326,6 +337,7 @@ class Controller:
         before Skydive listened (only Parachute's chime invites speech, so ~0), heard is speech after it did."""
         c = self.cfg.capture
         out, t, overlap, silent, heard = [self.mic.lookback()], 0.0, 0.0, 0.0, False
+        first = last = None  # speech after listening, seconds from listen_at: for the debug line only
         for block in self.mic.blocks():
             out.append(block)
             dt = len(block) / SAMPLE_RATE
@@ -334,11 +346,15 @@ class Controller:
             if speech and t <= listen_at:
                 overlap += dt
             heard = heard or (speech and t > listen_at)
+            if speech and t > listen_at:
+                first, last = (max(t - dt - listen_at, 0.0) if first is None else first), t - listen_at
             silent = 0.0 if speech else silent + dt
             waited = t - listen_at + 1e-6  # 1e-6: summed block lengths fall just short of round numbers
             if (heard and silent + 1e-6 >= c.end_silence_s) or (not heard and waited >= c.followup_wait_s) \
                     or waited >= c.max_command_s:
                 break
+        debug(lambda: f"voice: speech {first:.1f}-{last:.1f} s after listening" if heard else
+              f"voice: no speech in {t - listen_at:.1f} s after listening")
         return np.concatenate(out), round(overlap, 2), heard
 
     def _voice_mute(self) -> None:

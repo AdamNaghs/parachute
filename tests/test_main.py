@@ -1690,3 +1690,40 @@ def test_voice_dry_run_presses_nothing(voice, monkeypatch, capsys):
     for action in ("open()", "ensure_composer()", "clear_draft()", "ensure_voice()", "ensure_typing()"):
         assert f"[dry-run] skydive.{action}" in out
     assert voice.events()[-1]["event"] == "command"
+
+
+def test_voice_debug_lines_bare_wake_and_one_breath(voice, capsys, monkeypatch):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    voice.cfg.log.debug, voice.sky.draft = True, 17
+    voice.run(["Computah.", "open Safari"], VOICE_SPEECH)
+    voice.ctl.active = False
+    voice.helper = "OK ready"
+    voice.run(["Computah, open Safari"], [])
+    voice.helper = None
+    voice.run(["Computah, open Mail", "open Mail"], VOICE_SPEECH)
+    lines = [x for x in capsys.readouterr().out.splitlines() if x.startswith("debug: voice:")]
+    assert lines == [
+        "debug: voice: classified as a bare wake word",
+        "debug: voice: draft cleared (17 chars)",
+        "debug: voice: Skydive listening 0.00 s after the wake was classified; chime now",
+        "debug: voice: speech 0.5-1.5 s after listening",
+        "debug: voice: muted 2.30 s after listening; overlap 0.00 s",
+        "debug: voice: classified as one breath (wake + command)",
+        f"debug: voice: keyboard helper ping ({m.HELPER_PING_S} s): OK ready",
+        "debug: voice: one breath: typed_fallback through the keyboard helper; Speak never pressed",
+        "debug: voice: classified as one breath (wake + command)",
+        f"debug: voice: keyboard helper ping ({m.HELPER_PING_S} s): no answer ({keyboard.NOT_RUNNING})",
+        "debug: voice: one breath with no keyboard helper: asking the user to say it again after the chime",
+        "debug: voice: no draft to clear",
+        "debug: voice: Skydive listening 0.00 s after the wake was classified; chime now",
+        "debug: voice: speech 0.5-1.5 s after listening",
+        "debug: voice: muted 2.30 s after listening; overlap 0.00 s",
+    ]
+
+
+def test_voice_debug_off_prints_no_debug_lines_and_never_the_draft(voice, capsys):
+    voice.sky.draft = 17
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
+    out = capsys.readouterr().out
+    assert "debug:" not in out and '"chars": 17' in out
