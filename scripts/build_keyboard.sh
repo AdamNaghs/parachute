@@ -52,4 +52,7 @@ if helpers/bin/parachute-keyboard --map "$(printf 'a\tb')" >/dev/null; then
   echo "self-check failed: tab was accepted" >&2
   exit 1
 fi
-echo "built helpers/bin/parachute-keyboard (key map self-check passed)"
+# The keyboard type key setup registers (vendor 0x16c0, product 0x27db, country us = 33 in the pinned pqrs headers).
+[ "$(helpers/bin/parachute-keyboard --keyboard-type-key)" = 10203-5824-33 ] ||
+  { echo "self-check failed: --keyboard-type-key" >&2; exit 1; }
+echo "built helpers/bin/parachute-keyboard (key map and keyboard type self-checks passed)"

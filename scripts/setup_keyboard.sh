@@ -14,7 +14,6 @@ DIR="/Library/Application Support/parachute"
 LOG=/Library/Logs/parachute-keyboard.log
 SOCK=/var/run/parachute-keyboard.sock
 KBTYPE=/Library/Preferences/com.apple.keyboardtype
-KBTYPE_KEY=10203-5824-0 # ProductID-VendorID-0 of pqrs' virtual keyboard (0x27db, 0x16c0 in its parameters.hpp)
 LABEL=io.github.adamnaghs.parachute
 
 if [ "$(id -u)" != 0 ] || [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ]; then
@@ -93,12 +92,20 @@ load_daemon() {
 }
 
 # --- 4. keyboard type: without it every appearance of the virtual keyboard opens Keyboard Setup Assistant ---
+# ProductID-VendorID-CountryCode, from the same parameters the helper creates the keyboard with.
+KBTYPE_KEY=$("$DIR/parachute-keyboard" --keyboard-type-key)
+case $KBTYPE_KEY in
+"" | *[!0-9-]*)
+  echo "4/6 Unexpected keyboard type key from the helper: '$KBTYPE_KEY'" >&2
+  exit 1
+  ;;
+esac
 if /usr/libexec/PlistBuddy -c "Print :keyboardtype:$KBTYPE_KEY" "$KBTYPE.plist" >/dev/null 2>&1; then
-  echo "4/6 Keyboard type for the virtual keyboard: already registered"
+  echo "4/6 Keyboard type for the virtual keyboard ($KBTYPE_KEY): already registered"
 else
-  echo "4/6 Registering the virtual keyboard as ANSI (stops Keyboard Setup Assistant popping up) ..."
+  echo "4/6 Registering the virtual keyboard ($KBTYPE_KEY) as ANSI (stops Keyboard Setup Assistant popping up) ..."
   defaults write "$KBTYPE" keyboardtype -dict-add "$KBTYPE_KEY" -int 40
-  touch "$DIR/added-keyboardtype" # uninstall removes the entry only if this exists
+  echo "$KBTYPE_KEY" >"$DIR/added-keyboardtype" # uninstall removes exactly this entry, and only if this file exists
 fi
 
 # --- 5. Karabiner's daemon (mediates between clients and the driver) ---

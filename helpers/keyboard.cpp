@@ -3,6 +3,7 @@
 //
 //   parachute-keyboard --uid N [--socket PATH]   daemon (root); serves only uid N on PATH (0600)
 //   parachute-keyboard --map TEXT                print the (usage, shift) reports TEXT would send; no root
+//   parachute-keyboard --keyboard-type-key       print our keyboard's com.apple.keyboardtype key; no root
 //
 // Protocol, one request line -> one reply line:
 //   PING -> OK ready | ERR <reason>;  TYPE <printable ASCII, max 500> -> OK;  KEY return|backspace -> OK
@@ -79,6 +80,21 @@ static std::string hex(unsigned char c) {
   return b;
 }
 
+// The one definition of our virtual keyboard. Setup derives the com.apple.keyboardtype key from it as well.
+static vhid::virtual_hid_keyboard_parameters keyboard_parameters() {
+  vhid::virtual_hid_keyboard_parameters p;
+  p.set_country_code(pqrs::hid::country_code::us);
+  return p;
+}
+
+// ProductID-VendorID-CountryCode: macOS looks the keyboard up by this key, and opens Keyboard Setup Assistant if it's missing.
+static int keyboard_type_key_mode() {
+  auto p = keyboard_parameters();
+  std::printf("%llu-%llu-%llu\n", (unsigned long long)type_safe::get(p.get_product_id()),
+              (unsigned long long)type_safe::get(p.get_vendor_id()), (unsigned long long)type_safe::get(p.get_country_code()));
+  return 0;
+}
+
 static int map_mode(const std::string& text) {
   if (auto i = first_unsupported(text); i != std::string::npos) {
     std::printf("ERR unsupported_char %s\n", hex(text[i]).c_str());
@@ -115,11 +131,7 @@ static void set_state(std::atomic<int>& state, bool value, const char* name) {
   if (state.exchange(value) != int(value)) note("%s %d", name, int(value));
 }
 
-static void initialize_keyboard() {
-  vhid::virtual_hid_keyboard_parameters p;
-  p.set_country_code(pqrs::hid::country_code::us);
-  client->async_virtual_hid_keyboard_initialize(p);
-}
+static void initialize_keyboard() { client->async_virtual_hid_keyboard_initialize(keyboard_parameters()); }
 
 // "" if keys can be typed now, else the ERR reason.
 static std::string not_ready_reason() {
@@ -333,6 +345,7 @@ static int daemon_mode(const char* path, uid_t uid) {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--keyboard-type-key") return keyboard_type_key_mode();
   std::optional<std::string> map_text;
   const char* path = "/var/run/parachute-keyboard.sock";
   std::optional<uid_t> uid;
@@ -355,7 +368,7 @@ int main(int argc, char** argv) {
   }
   if (ok && map_text) return map_mode(*map_text);
   if (!ok || !uid) {
-    std::fprintf(stderr, "usage: parachute-keyboard --uid N [--socket PATH] | --map TEXT\n");
+    std::fprintf(stderr, "usage: parachute-keyboard --uid N [--socket PATH] | --map TEXT | --keyboard-type-key\n");
     return 2;
   }
   if (*uid == 0) {

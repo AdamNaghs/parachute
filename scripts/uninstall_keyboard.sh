@@ -24,10 +24,16 @@ rm -f /var/run/parachute-keyboard.sock /Library/Logs/parachute-keyboard.log
 
 KBTYPE_PLIST=/Library/Preferences/com.apple.keyboardtype.plist
 if [ -e "$DIR/added-keyboardtype" ]; then
-  echo "Removing the keyboard type entry setup added"
-  if [ -e "$KBTYPE_PLIST" ]; then # PlistBuddy would create a missing file
-    /usr/libexec/PlistBuddy -c "Delete :keyboardtype:10203-5824-0" "$KBTYPE_PLIST" 2>/dev/null || true
-  fi
+  key=$(cat "$DIR/added-keyboardtype") # the exact key setup added
+  case $key in
+  "" | *[!0-9-]*) echo "Skipping the keyboard type entry: unreadable marker" ;;
+  *)
+    echo "Removing the keyboard type entry $key that setup added"
+    if [ -e "$KBTYPE_PLIST" ]; then # PlistBuddy would create a missing file
+      /usr/libexec/PlistBuddy -c "Delete :keyboardtype:$key" "$KBTYPE_PLIST" 2>/dev/null || true
+    fi
+    ;;
+  esac
   rm -f "$DIR/added-keyboardtype"
 fi
 
