@@ -1102,7 +1102,7 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
     import parachute.menubar as menubar
     import parachute.setup as setup
     stt = types.ModuleType("parachute.stt")
-    stt.Transcriber = lambda cfg, word: SimpleNamespace(warm=lambda: None)  # no MLX
+    stt.Transcriber = lambda cfg, word, aliases=(): SimpleNamespace(warm=lambda: None)  # no MLX
     stt.load_message = lambda model: "Loading speech model…"
     monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
     words, calls = [], []
@@ -1180,7 +1180,7 @@ def test_cli_falls_back_to_config_wake_word_if_the_override_cannot_be_spotted(tm
 
     stt = types.ModuleType("parachute.stt")
     prompts = []
-    stt.Transcriber = lambda cfg, word: prompts.append(word) or SimpleNamespace(warm=lambda: None)
+    stt.Transcriber = lambda cfg, word, aliases=(): prompts.append(word) or SimpleNamespace(warm=lambda: None)
     stt.load_message = lambda model: "Loading speech model…"
     monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
     built = []

@@ -7,6 +7,8 @@ import re
 import tempfile
 from pathlib import Path
 
+from parachute.config import STT_MODELS
+
 PATH = Path("~/.parachute/settings.json").expanduser()
 PHRASE = r"[A-Za-z' ]{1,30}"  # one alias or stop phrase, after strip
 TIMINGS = {  # the only values the menu offers
@@ -40,6 +42,7 @@ VALID = {
     "skydive.mic_while_busy": lambda v: v in ("off", "on"),
     "skydive.prewarm": _bool,
     "stt.language": lambda v: v in ("en", ""),  # "" = detect automatically
+    "stt.model": lambda v: type(v) is str and v in STT_MODELS,  # exact repo ids only: never a path or another repo
     "stt.initial_prompt": lambda v: isinstance(v, str) and len(v) <= 300 and v.isprintable(),  # no newlines
     "stt.app_vocab": _bool,
     "guard.enabled": _bool,
