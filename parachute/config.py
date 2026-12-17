@@ -27,7 +27,7 @@ STT_MODELS = ("mlx-community/whisper-large-v3-turbo", "mlx-community/parakeet-td
 
 @dataclass
 class Stt:
-    model: str = "mlx-community/whisper-large-v3-turbo"  # or "mlx-community/parakeet-tdt-0.6b-v3" (STT_MODELS)
+    model: str = "mlx-community/parakeet-tdt-0.6b-v3"  # or "mlx-community/whisper-large-v3-turbo" (STT_MODELS)
     language: str = "en"  # auto-detect costs a second encoder pass (~0.85 s)
     initial_prompt: str = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."
     app_vocab: bool = False  # append installed app names to initial_prompt; off: T8 measured WER 1.5% -> 4.1% with it on

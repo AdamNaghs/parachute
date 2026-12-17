@@ -19,11 +19,22 @@ APP_DIRS = ("/Applications", "~/Applications")
 PROMPT_CAP_TOKENS = 223
 BOOST = 4.0  # Parakeet: log-prob bonus per boosted word (parakeet-mlx's own example uses 4.0)
 SIZES = {"parakeet": "about 2.5 GB", "whisper": "about 1.6 GB"}  # what the first run downloads
+NAMES = {"parakeet": "Parakeet v3", "whisper": "Whisper"}  # as the Speech Model menu says them
+# nvidia/parakeet-tdt-0.6b-v3 model card: English and 24 European languages, detected by the model itself
+PARAKEET_LANGUAGES = {"en", "es", "fr", "de", "bg", "hr", "cs", "da", "nl", "et", "fi", "el", "hu", "it", "lv", "lt",
+                      "mt", "pl", "pt", "ro", "sk", "sl", "sv", "ru", "uk"}
 
 
 def backend(model: str) -> str:
     """"parakeet" for a Parakeet repo or folder, else "whisper"."""
     return "parakeet" if "parakeet" in model.lower() else "whisper"
+
+
+def download_error(model: str) -> str:
+    """The menu's error when the first-use download fails: names the model, points at the other one. Fixed text,
+    at most 60 chars (the menu's Stopped line cuts there): never the exception's text, which may hold paths."""
+    other = "whisper" if backend(model) == "parakeet" else "parakeet"
+    return f"Couldn't download {NAMES[backend(model)]}: pick {NAMES[other]} in Speech Model"
 
 
 def boost_words(prompt: str, aliases=()) -> list[str]:
@@ -77,6 +88,9 @@ class Transcriber:
         self.model, self.backend = cfg.model, backend(cfg.model)
         self.supports_language = self.backend == "whisper"  # Parakeet v3 detects the language itself: no parameter
         self._prompt_key = self._parakeet = self._decoding = None
+        if self.backend == "parakeet" and cfg.language and cfg.language not in PARAKEET_LANGUAGES:  # kept: no switch
+            print(f"stt: Parakeet doesn't support language {cfg.language[:10]!r}; choose Whisper in Speech Model "
+                  "for it", flush=True)
         self.prompt = self._prompt()
 
     def _prompt(self) -> str:
