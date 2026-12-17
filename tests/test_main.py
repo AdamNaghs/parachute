@@ -562,11 +562,61 @@ def test_busy_wake_never_grabs_focus_or_types(env, mode):
     assert set(names(env.sky)) <= {"ensure_voice", "chime"}  # not focus_composer/open/ensure_typing/send_command
 
 
-def test_bare_wake_never_regrabs_a_busy_skydive_outside_a_session(env):
+def outside_busy(env, mode, visible=True):
+    """Skydive doing a task the user started by hand (no parachute session); Skydive calls recorded from here."""
+    env.cfg.skydive.busy_wake = mode
     env.ctl.chime = lambda: env.sky.calls.append(("chime",))
-    env.sky.visible = env.sky.working = True  # hand-opened Skydive doing a task; no active session
+    env.sky.working, env.sky.visible = True, visible
+    assert not env.ctl.active
+    return len(env.events())
+
+
+NEVER_WHILE_BUSY = {"open", "ensure_typing", "send_command", "focus_composer", "end_session"}  # + Control+Space
+
+
+def test_outside_session_busy_listen_adopts_and_hides_when_done(env):
+    n = outside_busy(env, "listen")
+    env.say("Computah, also delete its models")
+    assert names(env.sky) == ["ensure_voice", "chime"] and env.ctl.active
+    assert [(e["event"], e.get("adopted")) for e in env.events()[n:]] == [("wake", None), ("busy_listen", True)]
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s))
+    assert names(env.sky)[-1] == "end_session" and ended(env)[-1]["end_reason"] == "done"
+
+
+def test_outside_session_busy_listen_needs_a_visible_panel(env):
+    outside_busy(env, "listen", visible=False)
+    env.say("Computah, also delete its models")
+    assert env.sky.calls == []  # ensure_voice would Control+Space it open: queued instead
+    last = env.events()[-1]
+    assert last["event"] == "queued" and last["adopted"] is True
+
+
+@pytest.mark.parametrize("bare", [False, True])
+def test_outside_session_busy_queue_touches_nothing_then_sends_when_done(env, bare):
+    env.cfg.skydive.prewarm = True  # and no prewarm either
+    n = outside_busy(env, "queue")
+    env.say(*(["Computah", "open Finder"] if bare else ["Computah, open Finder"]))
+    assert names(env.sky) == (["chime"] if bare else [])  # no open/regrab/ensure_typing/send_command
+    assert [e["event"] for e in env.events()[n:]] == ["wake", "queued"] and env.events()[-1]["adopted"] is True
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s))
+    assert names(env.sky)[-2:] == ["ensure_typing", "send_command"] and env.sky.calls[-1][1] == "open Finder"
+    assert env.ctl.active and not NEVER_WHILE_BUSY & set(names(env.sky)[:-2])
+
+
+def test_bare_wake_never_regrabs_a_busy_skydive_outside_a_session(env):
+    outside_busy(env, "listen")
     env.say("Computah", "open Finder")
-    assert "focus_composer" not in names(env.sky) and names(env.sky)[0] == "chime"
+    assert names(env.sky) == ["ensure_voice", "chime"]  # no focus_composer at the chime
+
+
+def test_command_refuses_a_skydive_that_turned_busy(env):
+    env.sky.working = True  # busy after the wake check (a race), or busy_wake set to something else
+    env.cfg.skydive.busy_wake = ""
+    env.say("Computah, open Finder")
+    assert env.sky.calls == [] and env.events()[-1].keys() == {"event", "ts"}
+    assert env.events()[-1]["event"] == "busy_refused"
 
 
 def test_guard_fires_only_after_silence(env):

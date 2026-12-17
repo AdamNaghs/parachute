@@ -82,27 +82,27 @@ class Controller:
         w = self.cfg.wake
         self.ledger.log("wake")
         self.linger_until = None  # never hide the reply while the user may be answering it
-        busy = self.active and self.sky.busy() and self.cfg.skydive.busy_wake  # "listen" | "queue" | False
+        sky_busy = self.sky.busy()  # in our session or not: a busy Skydive is never opened, focused or typed into
+        busy = sky_busy and self.cfg.skydive.busy_wake  # "listen" | "queue" | falsy
         if busy == "listen":  # open Skydive's mic now, while the user is still talking
             try:  # ensure_voice would Control+Space a hidden panel: never while busy
                 listening = self.sky.is_visible() and bool(self.sky.ensure_voice())
             except (RuntimeError, PermissionError) as e:
                 self._error("ensure_voice", e)
                 listening = False
-            self.ledger.log("busy_listen", listening=listening)
+            self.ledger.log("busy_listen", listening=listening, **(self._adopt() if listening else {}))
             if listening:
                 self.chime()
             else:
                 busy = "queue"
         warm = warm_at = None
-        if self.cfg.skydive.prewarm and not self.active and not self.sky.is_visible():
+        if self.cfg.skydive.prewarm and not sky_busy and not self.active and not self.sky.is_visible():
             self._flush_mic()
             warm, warm_at = self.pool.submit(self._prewarm), self.clock()
         text = self._listen()
         parsed = parse_command(text, w)
         if parsed and parsed[0] == "wake":  # bare "Computah": chime, then the next utterance is the command
-            # never take focus from a task Skydive is doing (also one it started outside our session)
-            if not busy and self.sky.is_visible() and not self.sky.busy():
+            if not sky_busy and self.sky.is_visible():  # never take focus from a task Skydive is doing
                 self.sky.focus_composer()  # AX only; never raises. send_command regrabs again before typing
             if busy != "listen":  # listen already chimed
                 self.chime()
@@ -137,9 +137,18 @@ class Controller:
             return
         if busy == "queue":  # sent when the done rule fires; a newer command replaces it
             self.held = cmd
-            self.ledger.log("queued")
+            self.ledger.log("queued", **self._adopt())
             return
         self._command(cmd, times, warm, warm_at)
+
+    def _adopt(self) -> dict:
+        """A busy Skydive outside our session (a task the user started by hand) that we just turned the mic on for,
+        or hold a command for: supervise it so the done rule mutes and hides it, or sends the held command."""
+        if self.active:
+            return {}
+        now = self.clock()
+        self.active, self.session_start, self.busy_seen, self.last_busy = True, now, True, now
+        return {"adopted": True}
 
     def _timed(self, times: dict, key: str, fn, *args):
         t0 = self.clock()
@@ -150,6 +159,9 @@ class Controller:
 
     def _command(self, cmd: str, times: dict | None = None, warm=None, warm_at: float | None = None) -> None:
         """Open Skydive if needed, stop its listening, type and submit `cmd`, log it. Skydive must not be busy."""
+        if self.sky.busy():  # it turned busy since the wake check: press nothing (no open, no ensure_typing)
+            self.ledger.log("busy_refused")
+            return
         times = times or {"open_s": 0.0, "ensure_typing_s": 0.0, "type_s": 0.0}
         step = "open"
         try:
