@@ -220,8 +220,8 @@ def _check_accessibility() -> None:
     if not AXIsProcessTrusted():
         raise PermissionError(
             "parachute needs Accessibility permission to control Skydive. Open System Settings > "
-            "Privacy & Security > Accessibility, enable the app you run parachute from (Terminal, "
-            "iTerm, Nimbalyst, ...), then restart that app."
+            "Privacy & Security > Accessibility, enable the app parachute runs in (e.g. "
+            "Terminal), then restart that app."
         )
 
 
@@ -322,10 +322,12 @@ def send_command(text: str) -> None:
 
 
 def stop_task() -> None:
-    """Stop the running task without closing Skydive."""
-    # shortcut: does nothing until a probe shows whether "Stop Skydive" or "Stop and hide composer" stops a
-    # task. Callers follow with end_session(), which stops the listening part of billing anyway.
-    return
+    """If Skydive is working, AXPress "Stop Skydive" (exact label); otherwise do nothing (it did nothing idle)."""
+    # shortcut: unverified during a task (probe g blocked by submit); re-check after the next probe
+    rows = _ax_rows()
+    row = _ax_named(rows, STOP_SKYDIVE) if _busy(rows) else None
+    if row is not None:
+        _ax_press(row[2])  # the only press of "Stop Skydive"; _press_named still refuses it
 
 
 def busy() -> bool:
@@ -359,11 +361,14 @@ def _minimize() -> None:
 
 
 def end_session(end_action: str) -> str:
-    """Stop Skydive from billing. Returns the step that left it not listening.
+    """Stop Skydive from billing. Returns the step that ended it.
 
     minimize: Control+Space if visible -> "minimize".
-    minimize_verified: stop listening (AX needs the panel visible), minimize, check -> "minimize";
-        if it still listens, quit -> "quit".
+    minimize_verified: stop listening (AX needs the panel visible), then Control+Space (twice if the first
+        didn't hide it). Hidden: "minimize" once AX/replayd show it not listening, else quit -> "quit".
+        Still visible: quit -> "quit" if the voice session is open (replayd), else "visible_idle" (an idle
+        Typing composer; usage starts only when you type or it listens).
+        Without Accessibility permission nothing can be pressed -> "no_accessibility".
     quit: terminate com.openai.sky.dive -> "quit".
     """
     if end_action == "quit":
@@ -371,11 +376,23 @@ def end_session(end_action: str) -> str:
         return "quit"
     if end_action not in ("minimize", "minimize_verified"):
         raise ValueError(f"unknown end_action {end_action!r}")
+    if not AXIsProcessTrusted():
+        return "no_accessibility"
     if end_action == "minimize_verified":
         ensure_typing()
     _minimize()
-    if end_action == "minimize" or _wait(lambda: not mic_active(), 1.5):
+    if end_action == "minimize":
         return "minimize"
+    if is_visible():
+        # shortcut: hypothesis that the 1st press only focuses the panel; the planner is testing it
+        time.sleep(0.5)
+        _press(_SPACE, _CTRL)
+        _wait(lambda: not is_visible(), 1)
+    if not is_visible():
+        if _wait(lambda: not mic_active(), 1.5):
+            return "minimize"
+    elif not _replayd_input():
+        return "visible_idle"
     quit()
     return "quit"
 

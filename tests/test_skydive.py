@@ -50,7 +50,9 @@ class FakeSkydive:
     """A panel state machine. `panel` is the current state, or "hidden" with `last` the state Control+Space
     restores (Skydive resumes its last mode). `replayd` models micwatch's com.apple.replayd line."""
 
-    def __init__(self, monkeypatch, panel, expand_to="listening", minimize_stops_listening=True, set_value_err=0):
+    def __init__(self, monkeypatch, panel, expand_to="listening", minimize_stops_listening=True, set_value_err=0,
+                 sticky=False):
+        self.sticky = sticky  # Control+Space doesn't hide the panel (seen after a task)
         self.panel, self.last, self.running, self.replayd = panel, panel, True, False
         self.moves = {("pill", "Expand voice input"): expand_to, ("listening", "Mute microphone"): "muted",
                       ("connecting", "Cancel voice connection"): "typing",
@@ -63,6 +65,8 @@ class FakeSkydive:
         monkeypatch.setattr(skydive, "is_running", lambda: self.running)
         monkeypatch.setattr(skydive, "_replayd_input", self.replayd_input)
         monkeypatch.setattr(skydive, "_check_accessibility", lambda: None)
+        monkeypatch.setattr(skydive, "AXIsProcessTrusted", lambda: True)
+        monkeypatch.setattr(skydive, "NSWorkspace", None)  # a real launch of Skydive would fail loudly
         monkeypatch.setattr(skydive, "_press", self.press)
         monkeypatch.setattr(skydive, "_ax_rows", self.rows)
         monkeypatch.setattr(skydive, "_ax_press", self.ax_press)
@@ -86,6 +90,8 @@ class FakeSkydive:
     def press(self, key, flags=0):
         assert (key, flags) == MIN  # only Control+Space ever goes system-wide
         self.keys.append(MIN)
+        if self.sticky:
+            return
         if self.panel == "hidden":
             self.panel, self.replayd = self.last, False
         else:
@@ -273,16 +279,55 @@ def test_send_command_errors_submit_nothing(monkeypatch, fast_clock):
         assert f.keys == []
 
 
-def test_stop_task_is_a_no_op(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, "working_listening")
+@pytest.mark.parametrize("panel", list(PANELS) + ["hidden"])
+def test_stop_task_presses_stop_skydive_only_when_busy(monkeypatch, fast_clock, panel):
+    f = FakeSkydive(monkeypatch, panel)
     skydive.stop_task()
+    assert f.keys == (["Stop Skydive"] if panel.startswith("working") else [])
+
+
+def test_only_stop_task_may_press_stop_skydive(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "working_listening")
+    with pytest.raises(RuntimeError, match="refusing"):
+        skydive._press_named(f.rows(), "stop skydive")
+    skydive.ensure_typing()
+    skydive.ensure_voice()
+    assert "Stop Skydive" not in f.keys
+
+
+def test_end_session_visible_after_two_presses(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "muted", sticky=True)
+    assert skydive.end_session("minimize_verified") == "visible_idle"
+    assert f.keys == [MIN, MIN]
+    f.keys, f.replayd = [], True  # muted voice session still open
+    assert skydive.end_session("minimize_verified") == "quit"
+    assert f.keys == [MIN, MIN, "quit"]
+
+
+def test_end_session_hidden_but_replayd_quits(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "muted")
+    real = f.press
+
+    def press(key, flags=0):
+        real(key, flags)
+        f.replayd = True  # hidden, yet the voice session stays open
+    monkeypatch.setattr(skydive, "_press", press)
+    assert skydive.end_session("minimize_verified") == "quit"
+    assert f.keys == [MIN, "quit"]
+
+
+def test_end_session_without_accessibility_does_nothing(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "listening")
+    monkeypatch.setattr(skydive, "AXIsProcessTrusted", lambda: False)
+    assert skydive.end_session("minimize_verified") == "no_accessibility"
+    assert skydive.end_session("minimize") == "no_accessibility"
     assert f.keys == []
 
 
 @pytest.mark.parametrize("panel", list(PANELS) + ["hidden"])
 def test_forbidden_buttons_are_never_pressed(monkeypatch, fast_clock, panel):
     f = FakeSkydive(monkeypatch, panel)
-    calls = [skydive.state, skydive.busy, skydive.mic_active, skydive.ensure_typing, skydive.stop_task,
+    calls = [skydive.state, skydive.busy, skydive.mic_active, skydive.ensure_typing,
              skydive.open, lambda: skydive.end_session("minimize_verified"), skydive.open, skydive.ensure_typing]
     for call in calls:
         call()

@@ -2,6 +2,7 @@
 import argparse
 import json
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -13,6 +14,8 @@ from parachute.ledger import Ledger, report
 from parachute.wake import WakeSpotter, parse_command
 
 POLL_S = 1.0
+AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessibility, "
+           "for the app parachute runs in (e.g. Terminal).")
 
 
 def _chime() -> None:
@@ -20,9 +23,12 @@ def _chime() -> None:
 
 
 class Controller:
-    """IDLE until a command opens Skydive (ACTIVE); ends it on stop, idle timeout or shutdown.
+    """IDLE until a command opens Skydive (ACTIVE). The session ends on "Computah, stop", on shutdown, when
+    Skydive is done ('Working' gone for done_grace_s), or when it never showed 'Working' for idle_timeout_s
+    after the command (trivial answers never do). While Skydive works, time never ends the session.
 
-    Every POLL_S it also polls Skydive's mic: counts listening seconds and runs the guard.
+    Every POLL_S it also polls Skydive's mic: counts listening seconds and runs the guard. Skydive errors are
+    logged and never stop the daemon.
     """
 
     def __init__(self, cfg, mic, spotter, vad, transcriber, sky, ledger, clock=time.monotonic, chime=_chime):
@@ -30,7 +36,8 @@ class Controller:
         self.stt, self.sky, self.ledger, self.clock, self.chime = transcriber, sky, ledger, clock, chime
         now = clock()
         self.active = False
-        self.session_start = self.last_command = 0.0
+        self.session_start = self.last_command = self.last_busy = 0.0
+        self.busy_seen = False  # 'Working' seen since the last command
         self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
         self.mic_s_session = self.mic_s_outside = 0.0
@@ -42,8 +49,6 @@ class Controller:
         if self.spotter.feed(block):
             self._on_wake()
         now = self.clock()
-        if self.active and now - self.last_command > self.cfg.skydive.idle_timeout_s:
-            self._end("idle")
         if now - self.last_poll >= POLL_S:
             self._poll(now)
 
@@ -71,31 +76,43 @@ class Controller:
             self.chime()
             text = self._listen()
             parsed = parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
-        if warm:
-            warm.result()  # re-raises a prewarm error here
-        if parsed is None or parsed[0] == "wake":
-            self.ledger.log("false_trigger", text=text)
-            return self._waste(warm_at)
-        kind, cmd = parsed
-        if kind == "stop" and warm:  # nothing was open before the prewarm: no task to stop
-            return self._waste(warm_at)
-        if kind == "stop":
-            if not self.active and not self.sky.is_visible():  # nothing to stop; Esc would hit the front app
-                self.ledger.log("stop_ignored")
+        step = "prewarm"
+        try:
+            if warm:
+                warm.result()  # re-raises a prewarm error here
+            if parsed is None or parsed[0] == "wake":
+                self.ledger.log("false_trigger", text=text)
+                return self._waste(warm_at)
+            kind, cmd = parsed
+            if kind == "stop" and warm:  # nothing was open before the prewarm: no task to stop
+                return self._waste(warm_at)
+            if kind == "stop":
+                if not self.active and not self.sky.is_visible():  # nothing to stop
+                    self.ledger.log("stop_ignored")
+                    return
+                try:
+                    self.sky.stop_task()
+                except (RuntimeError, PermissionError) as e:
+                    self._error("stop_task", e)  # still end the session: that's what "stop" asks for
+                self._end("stop")
                 return
-            self.sky.stop_task()
-            self._end("stop")
+            if not self.active:
+                self.active, self.session_start = True, warm_at or self.clock()
+                if not warm:
+                    self._flush_mic()
+                    step = "open"
+                    self.sky.open()
+            step = "ensure_typing"
+            if warm or self.sky.ensure_typing():  # the prewarm already ran ensure_typing
+                self.we_muted = True
+            step = "send_command"
+            self.sky.send_command(cmd)
+        except (RuntimeError, PermissionError) as e:
+            self._error(step, e)
+            if self.active or warm:
+                self._end("error")
             return
-        if not self.active:
-            if not warm:
-                self._flush_mic()
-                self.sky.open()
-            self.active, self.session_start = True, warm_at or self.clock()
-        if not warm:
-            self.sky.ensure_typing()
-        self.we_muted = True
-        self.sky.send_command(cmd)
-        self.last_command = self.clock()
+        self.last_command, self.busy_seen = self.clock(), False
         self.ledger.log("command", text=cmd, latency_s=round(self.last_command - self.heard_at, 2))
 
     def _prewarm(self) -> None:
@@ -105,11 +122,23 @@ class Controller:
     def _waste(self, warm_at: float | None) -> None:
         """Close a prewarmed Skydive that got no command; log what the false trigger cost."""
         if warm_at is not None:
-            step = self.sky.end_session(self.cfg.skydive.end_action)
+            step = self._end_session()
             self.ledger.log("prewarm_wasted", open_s=round(self.clock() - warm_at, 1), end_step=step)
 
+    def _error(self, step: str, e: Exception) -> None:
+        self.ledger.log("skydive_error", step=step, error=str(e))
+        hint = f" {AX_HINT}" if isinstance(e, PermissionError) and "Accessibility" not in str(e) else ""
+        print(f"parachute: Skydive {step} failed: {e}{hint}", file=sys.stderr, flush=True)
+
+    def _end_session(self) -> str:
+        try:
+            return self.sky.end_session(self.cfg.skydive.end_action)
+        except (RuntimeError, PermissionError) as e:
+            self._error("end_session", e)
+            return "error"
+
     def _end(self, reason: str) -> None:
-        step = self.sky.end_session(self.cfg.skydive.end_action)
+        step = self._end_session()
         open_s = self.clock() - self.session_start if self.active else 0.0
         self.ledger.log("session_end", open_s=round(open_s, 1), skydive_mic_s=round(self.mic_s_session, 1),
                         end_reason=reason, end_step=step)
@@ -137,11 +166,27 @@ class Controller:
             if self.active and not self.we_muted:  # Skydive muted itself ("stop listening"): never undo it
                 self.ledger.log("self_mute")
         self.mic_on, self.we_muted = on, False
+        busy = (self.active or on) and self.sky.busy()  # skip the AX walk when nothing can be happening
+        if busy:
+            self.busy_seen, self.last_busy = True, now
+        sd = self.cfg.skydive
+        if self.active and not busy:
+            if self.busy_seen and now - self.last_busy >= sd.done_grace_s:
+                return self._end("done")
+            if not self.busy_seen and now - self.last_command >= sd.idle_timeout_s:
+                return self._end("idle")
         g = self.cfg.guard
-        # max(.., last_guard): wait a full silent period between presses so Command+D can't flip-flop
-        if on and g.enabled and now - max(self.last_speech, self.last_guard) >= g.silent_listen_s:
-            self.sky.ensure_typing()
-            self.last_guard, self.we_muted = now, True
+        # Listening while Skydive works costs nothing extra and keeps voice redirects, so never mute then.
+        # max(.., last_guard): wait a full silent period between presses so the guard can't flip-flop.
+        if on and not busy and g.enabled and now - max(self.last_speech, self.last_guard) >= g.silent_listen_s:
+            try:
+                ok = self.sky.ensure_typing()
+            except (RuntimeError, PermissionError) as e:
+                self._error("ensure_typing", e)
+                ok = False
+            self.last_guard = now
+            if ok:
+                self.we_muted = True
             self.ledger.log("guard", mic_on_s=round(now - self.mic_on_since, 1))
 
 
@@ -161,7 +206,7 @@ def _prewarm_wasted(path: str, now: float | None = None) -> dict[str, int]:
 class DryRun:
     """Wraps the skydive module: reads pass through, actions are printed instead of performed."""
 
-    READS = {"is_running", "is_visible", "mic_active"}
+    READS = {"is_running", "is_visible", "mic_active", "busy", "state"}
     RESULTS = {"ensure_typing": True, "ensure_voice": True, "end_session": "dry-run"}
 
     def __getattr__(self, name):

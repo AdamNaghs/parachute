@@ -21,10 +21,14 @@ class Clock:
 
 class Sky:
     def __init__(self):
-        self.calls, self.mic, self.visible = [], False, False
+        self.calls, self.mic, self.visible, self.working, self.busy_reads = [], False, False, False, 0
 
     def mic_active(self):
         return self.mic
+
+    def busy(self):
+        self.busy_reads += 1
+        return self.working
 
     def is_visible(self):
         return self.visible
@@ -138,15 +142,116 @@ def test_stop_while_idle_ends_hand_opened_skydive(env):
     assert end["event"] == "session_end" and end["open_s"] == 0.0 and end["end_reason"] == "stop"
 
 
-def test_idle_timeout_ends_session(env):
-    env.say("Computah, open Safari")
-    env.clock.t += env.cfg.skydive.idle_timeout_s
-    env.ctl.on_block(BLOCK)
+def test_idle_end_when_working_never_shows(env):
+    env.say("Computah, what is 2 plus 2")  # trivial answers never show 'Working'
+    poll(env, int(env.cfg.skydive.idle_timeout_s) - 1)
     assert env.ctl.active
-    env.clock.t += 0.1
-    env.ctl.on_block(BLOCK)
+    poll(env)
     assert not env.ctl.active and names(env.sky)[-1] == "end_session"
     assert env.events()[-1]["end_reason"] == "idle"
+
+
+def test_done_after_grace_once_working_disappears(env):
+    env.say("Computah, open Calculator")
+    env.sky.working = True
+    poll(env, 30)  # a long task: never ended for time
+    assert env.ctl.active
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s) - 1)
+    assert env.ctl.active
+    poll(env)
+    assert not env.ctl.active and env.events()[-1]["end_reason"] == "done"
+
+
+def test_new_command_resets_busy_seen(env):
+    env.say("Computah, open Calculator")
+    env.sky.working = True
+    poll(env, 2)
+    env.sky.working = False
+    env.say("Computah, what is 2 plus 2")  # this one never shows 'Working': idle rule, not done rule
+    poll(env, int(env.cfg.skydive.done_grace_s) + 1)
+    assert env.ctl.active
+    poll(env, int(env.cfg.skydive.idle_timeout_s))
+    assert env.events()[-1]["end_reason"] == "idle"
+
+
+def test_busy_not_read_when_idle_and_mic_off(env):
+    poll(env, 5)
+    assert env.sky.busy_reads == 0
+    env.sky.mic = True
+    poll(env)
+    assert env.sky.busy_reads == 1
+
+
+def test_guard_skipped_while_busy(env):
+    env.sky.mic = env.sky.working = True
+    poll(env, int(env.cfg.guard.silent_listen_s) + 5)
+    assert "ensure_typing" not in names(env.sky)
+    env.sky.working = False
+    poll(env)
+    assert names(env.sky) == ["ensure_typing"]
+
+
+def test_we_muted_only_when_ensure_typing_succeeds(env):
+    env.sky.ensure_typing = lambda: env.sky.calls.append(("ensure_typing",)) or False
+    env.sky.mic = True
+    poll(env, int(env.cfg.guard.silent_listen_s) + 1)
+    assert "guard" in [e["event"] for e in env.events()] and not env.ctl.we_muted
+    env.say("Computah, open Safari")
+    assert not env.ctl.we_muted
+
+
+def boom(exc):
+    def fail(*a):
+        raise exc
+    return fail
+
+
+@pytest.mark.parametrize("step", ["open", "ensure_typing", "send_command", "stop_task"])
+def test_skydive_errors_are_logged_and_end_the_session(env, capsys, step):
+    setattr(env.sky, step, boom(RuntimeError(f"{step} broke")))
+    env.sky.visible = True
+    env.say("Computah stop" if step == "stop_task" else "Computah, open Safari")
+    ev = env.events()
+    err = next(e for e in ev if e["event"] == "skydive_error")
+    assert err["step"] == step and err["error"] == f"{step} broke"
+    assert ev[-1]["event"] == "session_end" and ev[-1]["end_reason"] == ("stop" if step == "stop_task" else "error")
+    assert not env.ctl.active and f"Skydive {step} failed" in capsys.readouterr().err
+
+
+def test_permission_error_prints_the_fix(env, capsys):
+    env.sky.open = boom(PermissionError("not trusted"))
+    env.say("Computah, open Safari")
+    err = capsys.readouterr().err
+    assert "Privacy & Security > Accessibility" in err and "e.g. Terminal" in err
+
+
+def test_end_survives_end_session_error(env):
+    env.sky.end_session = boom(RuntimeError("stuck"))
+    env.say("Computah, open Safari")
+    env.say("Computah stop")
+    ev = env.events()
+    assert {"event": "skydive_error", "step": "end_session", "error": "stuck"}.items() <= ev[-2].items()
+    assert ev[-1]["event"] == "session_end" and ev[-1]["end_step"] == "error" and not env.ctl.active
+
+
+def test_guard_error_is_logged(env):
+    env.sky.ensure_typing = boom(PermissionError("not trusted"))
+    env.sky.mic = True
+    poll(env, int(env.cfg.guard.silent_listen_s) + 1)
+    ev = [e["event"] for e in env.events()]
+    assert "skydive_error" in ev and "guard" in ev and not env.ctl.we_muted
+
+
+def test_dry_run_reads_busy_and_state_but_never_acts(monkeypatch, capsys):
+    calls = []
+    fake = type("Sky", (), {"busy": staticmethod(lambda: True), "state": staticmethod(lambda: "working"),
+                            "stop_task": staticmethod(lambda: calls.append("stop_task"))})
+    monkeypatch.setattr(m, "skydive", fake)
+    dry = m.DryRun()
+    assert dry.busy() is True and dry.state() == "working"
+    assert dry.stop_task() is None and calls == []
+    assert "[dry-run] skydive.stop_task()" in capsys.readouterr().out
 
 
 def test_false_trigger_does_nothing(env):
@@ -243,9 +348,10 @@ def test_self_mute_is_logged_and_not_undone(env):
 
 
 def test_own_mute_is_not_self_mute(env):
-    def ensure_typing():  # like the real one: returns once the mic is off
+    def ensure_typing():  # like the real one: returns True once the mic is off
         env.sky.calls.append(("ensure_typing",))
         env.sky.mic = False
+        return True
     env.sky.ensure_typing = ensure_typing
     env.sky.mic = True
     poll(env, 2)
@@ -305,15 +411,14 @@ def test_prewarm_skipped_when_session_open(warm):
     assert names(warm.sky)[3:] == ["ensure_typing", "send_command"]
 
 
-def test_prewarm_error_propagates(env):
+def test_prewarm_error_is_logged_not_raised(env):
     env.cfg.skydive.prewarm = True
-
-    def boom():
-        raise RuntimeError("no accessibility")
-    env.sky.open = boom
-    with pytest.raises(RuntimeError, match="no accessibility"):
-        env.say("Computah, open Safari")
+    env.sky.open = boom(RuntimeError("no accessibility"))
+    env.say("Computah, open Safari")
     assert "send_command" not in names(env.sky)
+    ev = env.events()
+    assert {"event": "skydive_error", "step": "prewarm"}.items() <= ev[-2].items()
+    assert ev[-1]["end_reason"] == "error" and not env.ctl.active
 
 
 def test_cli_report_counts_prewarm_wasted(tmp_path, capsys):
