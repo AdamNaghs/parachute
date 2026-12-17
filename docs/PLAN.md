@@ -74,6 +74,11 @@ Every design choice is judged by one question: **does it reduce the seconds Skyd
     - **System-wide AXFocusedUIElement stays the front app's control (Terminal's shell) even right after a synthetic Control+Space opens Skydive.**
     - A system-wide HID Return sent then **landed in Terminal** (an extra shell prompt), not in Skydive.
     - The user says that after a *physical* Control+Space, their typing goes straight into Skydive's box and Enter sends it. So either Skydive takes key focus only for a real keypress, or it reads only real (non-synthetic) keyboard input. A computer-use agent that tells its own input apart from the user's would plausibly filter by event source.
+  - **Diagnostic (01:55):** the user pressed a *physical* Control+Space with Terminal in front.
+    - Skydive opened. System-wide AXFocusedUIElement **stayed on Terminal's shell**, and the front app stayed Terminal.
+    - A synthetic HID Return after AX-inserting "What is 12 plus 12?" **landed in Terminal** (an extra prompt), and Skydive did not submit.
+    - So Skydive never takes keyboard focus. It must read the user's real keystrokes through an event tap that swallows them and ignores synthetic events.
+    - **Text delivery is impossible without spoofing hardware input.** Decision: deliver commands by voice.
   - **A second Control+Space hides the panel.** When the panel is visible but unfocused, the first press focuses it (or does nothing visible) and the second hides it. End sessions with up to two presses.
   - `micwatch` timed out after 5 s once (binary on the SMB share). `_replayd_input()` raised `subprocess.TimeoutExpired`, which crashed the caller. It must return False on SubprocessError/OSError.
   - Focus-free routes still untested. The field's settable AX attributes are `AXFocused`, `AXSelectedText`, `AXSelectedTextRange` and `AXValue`; its parameterized ones include `AXReplaceRangeWithText`. Actions: AXPress, AXShowMenu. The Launcher window allows only AXRaise, and its `AXFocused`/`AXMain` aren't settable.
