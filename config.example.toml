@@ -11,7 +11,7 @@ threshold = 0.2                         # sherpa-onnx trigger threshold: lower t
 model = "mlx-community/whisper-large-v3-turbo"
 language = "en"                         # "" = auto-detect (adds ~0.85 s per command)
 initial_prompt = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."  # names Whisper should spell right
-app_vocab = true                        # also add your installed app names to that prompt
+app_vocab = false                       # also add your installed app names to that prompt (raised WER in tests)
 
 [capture]
 lookback_s = 2.0                        # audio kept from before the trigger (contains the wake word)

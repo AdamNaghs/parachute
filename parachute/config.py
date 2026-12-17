@@ -18,7 +18,7 @@ class Stt:
     model: str = "mlx-community/whisper-large-v3-turbo"
     language: str = "en"  # auto-detect costs a second encoder pass (~0.85 s)
     initial_prompt: str = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."
-    app_vocab: bool = True  # append installed app names to initial_prompt
+    app_vocab: bool = False  # append installed app names to initial_prompt; off: T8 measured WER 1.5% -> 4.1% with it on
 
 
 @dataclass

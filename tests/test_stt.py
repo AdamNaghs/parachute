@@ -41,7 +41,7 @@ def test_prompt_appends_app_names(tmp_path, monkeypatch):
     (a / "Sub").mkdir()
     (a / "Sub" / "Nested.app").mkdir()  # only apps directly in the folder count
     monkeypatch.setattr(stt, "APP_DIRS", (str(a), str(b)))
-    cfg = Stt(initial_prompt="Computah.")
+    cfg = Stt(initial_prompt="Computah.", app_vocab=True)
     assert stt.build_prompt(cfg) == "Computah. Brave Browser, Safari, Zed"
     assert stt.build_prompt(Stt(initial_prompt="Computah.", app_vocab=False)) == "Computah."
     monkeypatch.setattr(stt, "PROMPT_CAP_TOKENS", stt._tokens("Computah. Brave Browser, Safari"))
