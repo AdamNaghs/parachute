@@ -2,15 +2,16 @@
 # Installs parachute's virtual-keyboard helper: Karabiner's DriverKit virtual HID keyboard (pinned v9.0.0)
 # plus the helper (helpers/keyboard.cpp) as a root LaunchDaemon serving one user. Safe to re-run (e.g. after updating
 # the helper). Never prompts, so parachute.app can run it via `do shell script ... with administrator privileges`.
-#   sudo scripts/setup_keyboard.sh [--key-delay-ms 1-20]          from a checkout: builds the helper from source
 #   setup_keyboard.sh --binary PATH --team TEAMID --user NAME [--key-delay-ms 1-20]
-#       as root, e.g. from parachute.app: installs a prebuilt release helper, only after codesign verifies that it is
-#       parachute's keyboard helper signed by Developer ID team TEAMID. --user defaults to $SUDO_USER.
-#   setup_keyboard.sh --check-only [--binary PATH --team TEAMID]
-#       changes nothing and needs no root: checks the arguments, verifies the binary and reads the driver state.
+#       as root, from parachute.app's Setup menu: installs the app's helper, only after codesign verifies that it is
+#       parachute's keyboard helper, notarized and signed by Developer ID team TEAMID. --user defaults to $SUDO_USER.
+#       It never builds from source, and an installed helper that isn't such a strict build is replaced.
+#   setup_keyboard.sh --check-only --binary PATH --team TEAMID
+#       changes nothing and needs no root: checks the arguments and the binary, the driver state, and whether the
+#       installed helper is a strict build ("old helper, replace it" if not).
 # --key-delay-ms sets the helper's pause after each key report; without it a re-run keeps the installed value,
 # and a fresh install uses the helper's built-in default.
-# Exit codes: 0 done (or, with --check-only, all checks pass); 2 the driver extension waits for the user's approval
+# Exit codes: 0 done (with --check-only: all checks pass); 2 the driver extension waits for the user's approval
 # in System Settings (run setup again once approved); anything else is 1 with a one-line reason on stderr.
 # All other output goes to stdout.   Undo: sudo scripts/uninstall_keyboard.sh
 set -eu
@@ -32,7 +33,8 @@ KBTYPE=/Library/Preferences/com.apple.keyboardtype
 LABEL=io.github.adamnaghs.parachute
 HELPER_PLIST="/Library/LaunchDaemons/$LABEL.keyboard.plist"
 HELPER_ID=io.github.adamnaghs.parachute.keyboard # the release helper's signing identifier
-USAGE="usage: $0 [--key-delay-ms 1-20] [--binary PATH --team TEAMID] [--user NAME] [--check-only]"
+USAGE="usage: $0 --binary PATH --team TEAMID [--user NAME] [--key-delay-ms 1-20] [--check-only]"
+FROM_APP="parachute's keyboard helper installs from parachute.app (Setup menu). From source, build and sign the app first: scripts/build_app.sh --team <your team>."
 
 STEP="checking the arguments" # named in the one-line reason if a command fails unexpectedly
 EXITING=                      # set by fail and pending; any other non-zero exit is unexpected
@@ -71,6 +73,15 @@ requirement() {
 }
 verify_helper() { # $1 is parachute's keyboard helper, signed by our team (strict: no unsealed extras)
   codesign --verify --strict --test-requirement="=$(requirement "$HELPER_ID" "$TEAM")" -- "$1"
+}
+installed_helper() { # prints the state of the installed helper $1: strict | old (any other build) | missing
+  if [ ! -e "$1" ]; then
+    echo missing
+  elif verify_helper "$1" >/dev/null 2>&1; then
+    echo strict
+  else
+    echo old
+  fi
 }
 read_driver_state() { # sets DRIVER: enabled | waiting | inactive
   sysext=$(systemextensionsctl list) || fail "can't read the driver extension state (systemextensionsctl list failed)"
@@ -113,24 +124,25 @@ while [ $# -gt 0 ]; do
   shift 2
 done
 if [ -n "$KEY_DELAY_MS" ] && ! valid_delay "$KEY_DELAY_MS"; then fail "--key-delay-ms must be 1-20"; fi
-if [ -n "$BINARY$TEAM" ]; then
-  [ -n "$BINARY" ] && [ -n "$TEAM" ] || fail "--binary and --team go together; $USAGE"
-  valid_team "$TEAM" || fail "--team must be a 10-character Apple Developer team ID (A-Z, 0-9)"
-  case $BINARY in /*) ;; *) fail "--binary must be an absolute path" ;; esac # so it can never be read as an option
-  [ -f "$BINARY" ] || fail "no helper binary at $BINARY"
-fi
+[ -n "$BINARY" ] && [ -n "$TEAM" ] || fail "$FROM_APP"
+valid_team "$TEAM" || fail "--team must be a 10-character Apple Developer team ID (A-Z, 0-9)"
+case $BINARY in /*) ;; *) fail "--binary must be an absolute path" ;; esac # so it can never be read as an option
+[ -f "$BINARY" ] || fail "no helper binary at $BINARY"
 
 if [ -n "$CHECK_ONLY" ]; then
   STEP="checking"
-  if [ -n "$BINARY" ]; then
-    verify_helper "$BINARY" || fail "$BINARY is not parachute's keyboard helper signed by team $TEAM"
-    echo "helper signature: ok"
-  fi
+  verify_helper "$BINARY" || fail "$BINARY is not parachute's keyboard helper signed by team $TEAM"
+  echo "helper signature: ok"
   read_driver_state
   case $DRIVER in
   enabled) echo "driver extension: enabled" ;;
   waiting) pending ;;
   *) fail "the Karabiner driver extension is not active; run setup" ;;
+  esac
+  case $(installed_helper "$DIR/parachute-keyboard") in
+  strict) echo "installed helper: strict build" ;;
+  old) fail "old helper, replace it: the installed keyboard helper is not a strict build; run setup" ;;
+  *) fail "parachute's keyboard helper is not installed; run setup" ;;
   esac
   exit 0
 fi
@@ -142,7 +154,7 @@ case $USER_NAME in "" | root | -*) fail "say which user the helper serves: --use
 USER_ID=$(id -u "$USER_NAME" 2>/dev/null) || fail "unknown user '$USER_NAME'"
 [ "$USER_ID" != 0 ] || fail "the helper serves one ordinary user account, never root"
 # Refuse a bad binary before changing anything; step 3 verifies the root-owned copy again.
-if [ -n "$BINARY" ] && ! verify_helper "$BINARY"; then
+if ! verify_helper "$BINARY"; then
   fail "$BINARY is not parachute's keyboard helper signed by team $TEAM; not installing it"
 fi
 install -d -o root -g wheel -m 0755 "$DIR"
@@ -191,21 +203,16 @@ esac
 
 # --- 3. helper binary: a root daemon must never run a user-writable file, so it runs a root-owned copy ---
 NEW="$DIR/.parachute-keyboard.new"
-if [ -n "$BINARY" ]; then
-  STEP="installing the helper"
-  echo "3/6 Verifying the prebuilt helper and installing it to $DIR ..."
-  install -o root -g wheel -m 0755 -- "$BINARY" "$NEW"
-  # Verify the root-owned copy, not $BINARY, so the file can't be swapped between the check and the install.
-  if ! verify_helper "$NEW"; then
-    rm -f "$NEW"
-    fail "$BINARY is not parachute's keyboard helper signed by team $TEAM; not installing it"
-  fi
-else
-  STEP="building the helper"
-  echo "3/6 Building the helper as $USER_NAME and installing it to $DIR ..."
-  cd "$(dirname "$0")/.."
-  sudo -H -u "$USER_NAME" scripts/build_keyboard.sh
-  install -o root -g wheel -m 0755 -- helpers/bin/parachute-keyboard "$NEW"
+STEP="installing the helper"
+if [ "$(installed_helper "$DIR/parachute-keyboard")" = old ]; then
+  echo "3/6 Old helper, replace it: the installed helper is not a strict build; replacing it"
+fi
+echo "3/6 Verifying the app's helper and installing it to $DIR ..."
+install -o root -g wheel -m 0755 -- "$BINARY" "$NEW"
+# Verify the root-owned copy, not $BINARY, so the file can't be swapped between the check and the install.
+if ! verify_helper "$NEW"; then
+  rm -f "$NEW"
+  fail "$BINARY is not parachute's keyboard helper signed by team $TEAM; not installing it"
 fi
 mv -f "$NEW" "$DIR/parachute-keyboard" # atomic swap
 
@@ -320,27 +327,12 @@ until [ -S "$SOCK" ]; do
   [ "$i" -le 20 ] || fail "the helper made no socket at $SOCK within 10 s; see $LOG"
   sleep 0.5
 done
+# The helper answers only parachute.app, so refusing this PING means it is up and enforcing; the app checks readiness.
 ping_helper() { printf 'PING\n' | sudo -u "$USER_NAME" nc -U -w 3 "$SOCK" 2>&1 | tail -n 1; }
 i=0
-while :; do # the helper needs a moment to reach Karabiner's daemon and set up the keyboard
-  reply=$(ping_helper)
-  case $reply in "ERR not_ready" | "ERR daemon_not_connected") ;; *) break ;; esac
+until reply=$(ping_helper) && [ "$reply" = "ERR peer_not_parachute" ]; do # it may still be starting to listen
   i=$((i + 1))
-  [ "$i" -lt 20 ] || break
+  [ "$i" -lt 10 ] || fail "the helper is installed but did not answer as expected (PING -> $reply); see $LOG"
   sleep 0.5
 done
-echo "PING -> $reply"
-case $reply in
-"OK ready")
-  echo "Done. If macOS shows Keyboard Setup Assistant (\"pqrs.org device cannot be identified\"), click Quit."
-  ;;
-"ERR peer_not_parachute")
-  # A release helper answers only parachute.app, so this reply means it is up and enforcing; the app checks readiness.
-  [ -n "$BINARY" ] || fail "the helper refused setup's PING as not parachute.app; see $LOG"
-  echo "Done. The helper is running and serves only parachute.app."
-  ;;
-*driver_version_mismatched*)
-  fail "Karabiner-Elements' VirtualHIDDevice driver differs from v9.0.0, which the helper is built for; update (or uninstall) Karabiner-Elements, then run setup again"
-  ;;
-*) fail "the helper is installed but can't type yet (PING -> $reply); see $LOG" ;;
-esac
+echo "Done. The helper is running and serves only parachute.app. If macOS shows Keyboard Setup Assistant (\"pqrs.org device cannot be identified\"), click Quit."

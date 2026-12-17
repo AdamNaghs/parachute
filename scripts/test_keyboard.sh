@@ -1,8 +1,9 @@
 #!/bin/sh
 # Tests the keyboard helper's peer check and the decision logic of setup/uninstall_keyboard.sh, as you, without root.
-# Never installs or loads anything and never talks to an installed helper: test servers listen on temp sockets
-# (test-only builds with -DPARACHUTE_TEST, made here and never by build_keyboard.sh), and setup runs --check-only
-# with stub systemextensionsctl/codesign on PATH. Team ABCDE12345 is a placeholder.
+# Never installs or loads anything and never looks at an installed helper: test servers listen on temp sockets
+# (test-only builds with -DPARACHUTE_TEST, made here in a temp dir and never by build_keyboard.sh), setup runs
+# --check-only with stub systemextensionsctl/codesign on PATH, and setup's helper and driver checks are called
+# directly on fixtures. Team ABCDE12345 is a placeholder. Needs the pinned headers: run build_keyboard.sh once first.
 #   scripts/test_keyboard.sh [APP_BUNDLE]
 # APP_BUNDLE (read-only, optional): time the static check on that bundle, and check that a modified APFS clone fails it.
 set -eu
@@ -30,18 +31,26 @@ TEAM=ABCDE12345
 APP_ID=io.github.adamnaghs.parachute
 TEST_REQ="identifier \"$APP_ID\"" # the test clients are ad hoc signed, so no anchor or team
 
-# --- builds: build_keyboard.sh fetches the pinned headers and makes the pool object; the variants go to $T ---
-scripts/build_keyboard.sh >/dev/null
+# --- builds, all into $T (nothing here can reach parachute/bin or an install location) ---
 SRC="$HOME/Library/Caches/parachute/vhid-v9.0.0"
+[ -d "$SRC" ] || { echo "run scripts/build_keyboard.sh --team <TEAM> once first: it fetches the pinned headers"; exit 1; }
+clang -c -O2 -fno-objc-arc -isystem "$SRC/vendor/vendor/include" \
+  "$SRC/vendor/vendor/src/pqrs/osx/autorelease_pool/PQRSOSXAutoreleasePoolImpl.m" -o "$T/pool.o"
 variant() { # name, extra flags
   out=$1
   shift
   clang++ -std=c++23 -O2 -Wall -Werror "$@" -isystem "$SRC/include" -isystem "$SRC/vendor/vendor/include" \
-    helpers/keyboard.cpp helpers/bin/autorelease_pool.o -framework Foundation -framework Security -lbsm -o "$T/$out"
+    helpers/keyboard.cpp "$T/pool.o" -framework Foundation -framework Security -lbsm -o "$T/$out"
 }
-variant kb-test -DPARACHUTE_TEST                                             # source build + test switches
-variant kb-release-test -DPARACHUTE_TEST "-DPARACHUTE_TEAM_ID=\"$TEAM\""     # release + test switches
-variant kb-release "-DPARACHUTE_TEAM_ID=\"$TEAM\""                           # release, as build_keyboard.sh makes it
+variant kb-release-test -DPARACHUTE_TEST "-DPARACHUTE_TEAM_ID=\"$TEAM\"" # test switches
+variant kb-release "-DPARACHUTE_TEAM_ID=\"$TEAM\""                       # as build_keyboard.sh makes it
+for flags in "" -DPARACHUTE_TEST; do # without a team, nothing compiles, test builds included
+  # shellcheck disable=SC2086 # $flags is one word or none
+  out=$(clang++ -std=c++23 -fsyntax-only $flags -isystem "$SRC/include" -isystem "$SRC/vendor/vendor/include" \
+    helpers/keyboard.cpp 2>&1 || true)
+  expect "no team (${flags:-plain}): fails to compile with the #error" yes \
+    "$(echo "$out" | grep -q 'error: "build with -DPARACHUTE_TEAM_ID' && echo yes || echo no)"
+done
 mkdir "$T/bin"
 clang -O2 -Wall -Werror helpers/test_client.c -o "$T/bin/$APP_ID" # linker-signed: identifier = file name
 clang -O2 -Wall -Werror helpers/test_client.c -o "$T/bin/other-client"
@@ -62,13 +71,16 @@ serve() { # name, variant, [requirement app_path]: a test server on $T/name.sock
   done
 }
 
-# --- peer checks ---
-serve u kb-test
-expect "uid-only build serves any same-uid client" "ERR daemon_not_connected" "$("$OTHER" "$T/u.sock" 1)"
-
+# --- no uid-only path: a same-uid client is never served on its uid alone ---
 serve r kb-release-test
-expect "release requirement refuses an unsigned client" "ERR peer_not_parachute" "$("$CLIENT" "$T/r.sock" 1)"
+expect "no uid-only path: the built-in requirement refuses a same-uid unsigned client" "ERR peer_not_parachute" \
+  "$("$CLIENT" "$T/r.sock" 1)"
 expect "... logged as dynamic_check_failed" 1 "$(count 'rejected peer: dynamic_check_failed' "$T/r.log")"
+expect "no uid-only path: the only build conditionals are the no-team #error and the test switches" \
+  "#ifndef PARACHUTE_TEAM_ID
+#ifdef PARACHUTE_TEST" "$(grep -E '^[[:space:]]*#[[:space:]]*(if|ifdef|ifndef|elif|else)' helpers/keyboard.cpp | awk '{print $1, $2}')"
+expect "no uid-only path: serve() has one call, right after the signature check" "after_check" \
+  "$(awk '/peer_rejection\(cfd\); !reason.empty\(\)/ { p = NR } /[^_a-z]serve\(cfd\);/ { print (p && NR - p <= 5) ? "after_check" : "UNCHECKED" }' helpers/keyboard.cpp)"
 
 serve p kb-release-test "$TEST_REQ" "$CLIENT"
 expect "matching identifier and path is served, twice" "ERR daemon_not_connected
@@ -99,12 +111,8 @@ expect "a non-canonical configured path never matches" "ERR peer_not_parachute" 
 expect "no log line contains typed text or the request" 0 "$(cat "$T"/*.log | count PING -)"
 
 # --- what each build contains ---
-for v in kb-test kb-release-test; do
-  expect "$v has the test switches" yes "$(strings "$T/$v" | grep -q -e --test-serve && echo yes || echo no)"
-done
-for v in "$T/kb-release" helpers/bin/parachute-keyboard; do
-  expect "$v has no test switch" no "$(strings "$v" | grep -q -e '--test-' && echo yes || echo no)"
-done
+expect "kb-release-test has the test switches" yes "$(strings "$T/kb-release-test" | grep -q -e --test-serve && echo yes || echo no)"
+expect "kb-release has no test switch" no "$(strings "$T/kb-release" | grep -q -e '--test-' && echo yes || echo no)"
 unknown_flag() { # "yes" if the binary rejects a test-only flag with the usage line and exit 2, as build_keyboard.sh requires
   rc=0
   out=$("$@" 2>&1) || rc=$?
@@ -117,7 +125,6 @@ expect "release build rejects --test-static as an unknown flag" yes \
 expect "... and that check catches a test build" no \
   "$(unknown_flag "$T/kb-release-test" --test-serve /nonexistent-parachute/s.sock)"
 expect "build_keyboard.sh never defines PARACHUTE_TEST" 0 "$(count PARACHUTE_TEST scripts/build_keyboard.sh)"
-expect "source build has no --peer-requirement" 2 "$(helpers/bin/parachute-keyboard --peer-requirement >/dev/null 2>&1 || echo $?)"
 REQ_WANT="anchor apple generic and identifier \"$APP_ID\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized"
 expect "release peer requirement" "$REQ_WANT" "$("$T/kb-release" --peer-requirement)"
 
@@ -155,36 +162,47 @@ setup() { # expected exit code, name, then setup's arguments; also checks stderr
 # sh keeps a "VAR=x function" assignment after the call.
 stubs() { STUB_STATES=$1 STUB_RC=${2:-} STUB_CODESIGN_RC=${3:-}; }
 export STUB_STATES STUB_RC STUB_CODESIGN_RC
-stubs activated_enabled
-setup 0 "--check-only, driver enabled" --check-only
-stubs activated_waiting_for_user
-setup 2 "--check-only, waiting for approval" --check-only
-stubs "terminated_waiting_to_uninstall_on_reboot activated_enabled"
-setup 0 "--check-only, old + enabled" --check-only
-stubs terminated_waiting_to_uninstall_on_reboot
-setup 1 "--check-only, not active" --check-only
-stubs ""
-setup 1 "--check-only, no driver" --check-only
-stubs activated_enabled 2
-setup 1 "--check-only, systemextensionsctl exits 2 (never passed through as 2)" --check-only
-stubs activated_enabled
-setup 0 "--check-only --binary, signature ok" --check-only --binary "$T/helper" --team "$TEAM"
+# End to end only up to the driver decision: with the driver enabled, --check-only goes on to inspect the installed
+# helper, which these tests never touch (installed_helper is tested on fixtures below).
+B="--binary $T/helper --team $TEAM" # $T has no spaces (mktemp)
+# shellcheck disable=SC2086 # $B is the --binary and --team options
+{
+  stubs activated_waiting_for_user
+  setup 2 "--check-only, waiting for approval" --check-only $B
+  stubs terminated_waiting_to_uninstall_on_reboot
+  setup 1 "--check-only, not active" --check-only $B
+  stubs ""
+  setup 1 "--check-only, no driver" --check-only $B
+  stubs activated_enabled 2
+  setup 1 "--check-only, systemextensionsctl exits 2 (never passed through as 2)" --check-only $B
+  stubs activated_waiting_for_user
+  setup 2 "--check-only, signature ok (stub)" --check-only $B
+}
+REQ_HELPER="anchor apple generic and identifier \"$APP_ID.keyboard\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized"
 expect "setup verifies the helper's Developer ID requirement" "--verify
 --strict
---test-requirement==anchor apple generic and identifier \"$APP_ID.keyboard\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized
+--test-requirement==$REQ_HELPER
 --
 $T/helper" "$(cat "$T/codesign.args")"
 expect "setup's requirement text = the helper's, identifier aside" "$REQ_WANT" \
   "$(sed -n 's/^--test-requirement==//p' "$T/codesign.args" | sed "s/\"$APP_ID.keyboard\"/\"$APP_ID\"/")"
 expect "setup's requirement compiles" 0 "$(csreq -r="$(sed -n 's/^--test-requirement==//p' "$T/codesign.args")" -t >/dev/null 2>&1 && echo 0 || echo 1)"
-stubs activated_enabled "" 3
-setup 1 "--check-only --binary, signature fails" --check-only --binary "$T/helper" --team "$TEAM"
+stubs activated_waiting_for_user "" 3
+setup 1 "--check-only, signature fails" --check-only --binary "$T/helper" --team "$TEAM"
 expect "... and says why in one line" "$T/helper is not parachute's keyboard helper signed by team $TEAM" "$(cat "$T/err")"
 stubs activated_waiting_for_user
-setup 2 "--binary ok, waiting" --check-only --binary "$T/helper" --team "$TEAM"
-stubs activated_enabled
+for f in kb-release-test kb-release; do # the real codesign: test and unsigned builds never pass as --binary
+  rc=0
+  scripts/setup_keyboard.sh --check-only --binary "$T/$f" --team "$TEAM" >"$T/out" 2>"$T/err" || rc=$?
+  expect "real codesign refuses $f as --binary" "1 $T/$f is not parachute's keyboard helper signed by team $TEAM" "$rc $(cat "$T/err")"
+done
+FROM_APP="parachute's keyboard helper installs from parachute.app (Setup menu). From source, build and sign the app first: scripts/build_app.sh --team <your team>."
+setup 1 "no arguments (never builds from source)"
+expect "... says to install from the app" "$FROM_APP" "$(cat "$T/err")"
 setup 1 "--binary without --team" --check-only --binary "$T/helper"
+expect "... says to install from the app" "$FROM_APP" "$(cat "$T/err")"
 setup 1 "--team without --binary" --check-only --team "$TEAM"
+setup 1 "--check-only alone" --check-only
 setup 1 "lowercase team" --check-only --binary "$T/helper" --team abcde12345
 setup 1 "9-character team" --check-only --binary "$T/helper" --team ABCDE1234
 setup 1 "missing binary" --check-only --binary "$T/nope" --team "$TEAM"
@@ -194,11 +212,39 @@ setup 1 "--binary -x" --check-only --binary -x --team "$TEAM"
 expect "... says so" "--binary must be an absolute path" "$(cat "$T/err")"
 setup 1 "unknown option" --check-only --bogus
 setup 1 "option without value" --check-only --team
-setup 1 "--key-delay-ms 21" --check-only --key-delay-ms 21
-setup 1 "--key-delay-ms 0" --check-only --key-delay-ms 0
-setup 0 "--key-delay-ms 20" --check-only --key-delay-ms 20
+# shellcheck disable=SC2086 # $B is the --binary and --team options
+{
+  setup 1 "--key-delay-ms 21" --check-only --key-delay-ms 21 $B
+  setup 1 "--key-delay-ms 0" --check-only --key-delay-ms 0 $B
+  setup 2 "--key-delay-ms 20 accepted (then waiting)" --check-only --key-delay-ms 20 $B
+}
 setup 1 "not root, not --check-only" --binary "$T/helper" --team "$TEAM" --user nobody
 expect "... says so" "run as root: sudo scripts/setup_keyboard.sh (or use --check-only)" "$(cat "$T/err")"
+
+# --- setup's helper and driver checks, called directly on fixtures (never the installed helper) ---
+fns="$T/setup_functions.sh" # extracted, so setup itself needs no test hook a root run could reach
+for f in fail requirement verify_helper installed_helper read_driver_state; do
+  sed -n "/^$f() {/,/^}/p" scripts/setup_keyboard.sh
+done >"$fns"
+grep '^HELPER_ID=' scripts/setup_keyboard.sh >>"$fns"
+expect "setup's functions extracted" 5 "$(count '^[a-z_]*() {' "$fns")"
+# shellcheck source=/dev/null # the functions extracted above
+state() { (. "$fns" && installed_helper "$1"); } # real codesign unless PATH has the stub
+expect "installed_helper: no file -> missing" missing "$(state "$T/nope")"
+expect "installed_helper: ad hoc build (the old kind) -> old" old "$(state "$T/kb-release")"
+expect "installed_helper: unsigned file -> old" old "$(state "$T/helper")"
+expect "installed_helper: test build -> old" old "$(state "$T/kb-release-test")"
+stubs "" "" 0
+expect "installed_helper: passes the requirement (stub) -> strict" strict "$(PATH="$T/stub:$PATH" state "$T/kb-release")"
+expect "... checked against the --binary requirement" "--test-requirement==$REQ_HELPER
+$T/kb-release" "$(sed -n '3p;5p' "$T/codesign.args")"
+stubs "" "" 3
+expect "installed_helper: fails the requirement (stub) -> old" old "$(PATH="$T/stub:$PATH" state "$T/kb-release")"
+# shellcheck source=/dev/null # the functions extracted above
+driver() { (STUB_STATES=$1 && PATH="$T/stub:$PATH" && . "$fns" && read_driver_state && echo "$DRIVER"); }
+expect "read_driver_state: enabled" enabled "$(driver activated_enabled)"
+expect "read_driver_state: old version + enabled" enabled "$(driver "terminated_waiting_to_uninstall_on_reboot activated_enabled")"
+expect "read_driver_state: waiting" waiting "$(driver activated_waiting_for_user)"
 
 rc=0
 scripts/uninstall_keyboard.sh --user nobody >"$T/out" 2>"$T/err" || rc=$?

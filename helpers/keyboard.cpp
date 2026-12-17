@@ -5,15 +5,15 @@
 //   parachute-keyboard --map TEXT [--key-delay-ms N]   print the reports TEXT would send; no root
 //   parachute-keyboard --map-key NAME           print the reports KEY NAME would send; no root
 //   parachute-keyboard --keyboard-type-key       print our keyboard's com.apple.keyboardtype key; no root
-//   parachute-keyboard --peer-requirement        release builds: print the peer code requirement; no root
+//   parachute-keyboard --peer-requirement        print the peer code requirement; no root
 //
-// Peers: the socket is 0600 for uid N, and every connection's uid is checked. Release builds (compiled with
-// -DPARACHUTE_TEAM_ID="\"TEAMID\"", scripts/build_keyboard.sh --release) also require the peer process to be
-// /Applications/parachute.app signed by that Developer ID team; source builds keep the uid check only.
+// Peers: only /Applications/parachute.app, notarized and Developer ID-signed by the team compiled in with
+// -DPARACHUTE_TEAM_ID="\"TEAMID\"" (scripts/build_keyboard.sh --team), which every build must define; there is no
+// uid-only mode. On top of that the socket is 0600 for uid N, and every connection's uid is checked.
 // Protocol, one request line -> one reply line:
 //   PING -> OK ready | ERR <reason>;  TYPE <printable ASCII, max 500> -> OK;  KEY return|backspace|paste -> OK
 // Privacy: typed text is the user's voice command; it is never logged or echoed.
-// Build: scripts/build_keyboard.sh. Install: sudo scripts/setup_keyboard.sh.
+// Build: scripts/build_keyboard.sh --team ID. Install: parachute.app's Setup menu (scripts/setup_keyboard.sh --binary).
 #include <pqrs/karabiner/driverkit/virtual_hid_device_driver.hpp>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
@@ -35,12 +35,14 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
-#ifdef PARACHUTE_TEAM_ID
 #include <Security/Security.h>
 #include <bsm/libbsm.h>
 #include <cerrno>
 #include <climits>
 #include <string_view>
+
+#ifndef PARACHUTE_TEAM_ID  // also for test builds: no build may accept a peer on its uid alone
+#error "build with -DPARACHUTE_TEAM_ID (scripts/build_keyboard.sh --team ID): the peer signature check is not optional"
 #endif
 
 namespace hr = pqrs::karabiner::driverkit::virtual_hid_device_driver::hid_report;
@@ -255,8 +257,7 @@ static std::string handle(const std::string& line) {
   return reason.empty() ? "OK" : "ERR " + reason;
 }
 
-#ifdef PARACHUTE_TEAM_ID
-// ---- release builds only: the peer must be parachute.app, Developer ID-signed by our team ----
+// ---- the peer must be parachute.app, notarized and Developer ID-signed by our team ----
 
 consteval bool valid_team(std::string_view team) {
   if (team.size() != 10) return false;
@@ -358,7 +359,6 @@ static int peer_requirement_mode() {
   std::printf("%s\n", peer_requirement.c_str());
   return compile_requirement() ? 0 : 1;
 }
-#endif
 
 // Waits for the listening socket to be readable; false on stop request. Signals interrupt poll(), the timeout bounds the race.
 static bool wait_readable(int fd) {
@@ -440,8 +440,8 @@ static int listen_on(const char* path, uid_t uid) {
   return fd;
 }
 
-// Serves one connection at a time until a stop signal. Each peer must have our uid and, in release builds, be
-// parachute.app from our team; a refused peer gets one ERR line and is closed.
+// Serves one connection at a time until a stop signal. Each peer must have our uid and be parachute.app from our
+// team; a refused peer gets one ERR line and is closed.
 static void accept_loop(int lfd, uid_t uid) {
   while (wait_readable(lfd)) {
     int cfd = accept(lfd, nullptr, nullptr);
@@ -450,19 +450,15 @@ static void accept_loop(int lfd, uid_t uid) {
     gid_t egid;
     if (getpeereid(cfd, &euid, &egid) != 0 || euid != uid) {
       note("rejected peer uid %u", unsigned(euid));
-#ifdef PARACHUTE_TEAM_ID
     } else if (auto reason = peer_rejection(cfd); !reason.empty()) {
       note("rejected peer: %s", reason.c_str());
       const char err[] = "ERR peer_not_parachute\n";
       (void)!write(cfd, err, sizeof err - 1);
-#endif
     } else {
-      serve(cfd);
+      serve(cfd);  // the only call: reached only after both the uid and the signature check
     }
     close(cfd);
-#ifdef PARACHUTE_TEAM_ID
     prune_passes();
-#endif
   }
 }
 
@@ -480,12 +476,10 @@ static int daemon_mode(const char* path, uid_t uid) {
     return 2;
   }
   if (!socket_path_safe(path)) return 2;
-#ifdef PARACHUTE_TEAM_ID
   if (!compile_requirement()) {
     note("peer requirement does not compile");
     return 2;
   }
-#endif
   int lfd = listen_on(path, uid);
   if (lfd < 0) return 1;
 
@@ -539,23 +533,19 @@ static int daemon_mode(const char* path, uid_t uid) {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--keyboard-type-key") return keyboard_type_key_mode();
-#ifdef PARACHUTE_TEAM_ID
   if (argc == 2 && std::string(argv[1]) == "--peer-requirement") return peer_requirement_mode();
-#endif
 #ifdef PARACHUTE_TEST
   // Test-only switches, compiled only with -DPARACHUTE_TEST (scripts/test_keyboard.sh); build_keyboard.sh never sets
   // it and refuses to ship a binary containing them. --test-serve listens as the current user on a temp socket, with
-  // no root, socket-dir check or Karabiner (requests answer ERR daemon_not_connected), and in release test builds may
-  // replace the peer requirement and app path. --test-static times the static check on a bundle.
+  // no root, socket-dir check or Karabiner (requests answer ERR daemon_not_connected), and may replace the peer
+  // requirement and app path (the signature check itself always runs). --test-static times the static check.
   std::string test_mode = argc > 1 ? argv[1] : "";
   if (test_mode == "--test-serve" && (argc == 3 || argc == 5)) {
-#ifdef PARACHUTE_TEAM_ID
     if (argc == 5) {
       peer_requirement = argv[3];
       peer_app_path = argv[4];
     }
     if (!compile_requirement()) return 2;
-#endif
     install_signal_handlers();
     int lfd = listen_on(argv[2], getuid());
     if (lfd < 0) return 1;
@@ -564,7 +554,6 @@ int main(int argc, char** argv) {
     unlink(argv[2]);
     return 0;
   }
-#ifdef PARACHUTE_TEAM_ID
   if (test_mode == "--test-static" && argc == 4) {
     cf<CFURLRef> url{CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8*>(argv[2]),
                                                              CFIndex(std::strlen(argv[2])), true)};
@@ -579,7 +568,6 @@ int main(int argc, char** argv) {
                 int(status));
     return status == errSecSuccess ? 0 : 1;
   }
-#endif
 #endif
   std::optional<std::string> map_text, map_key;
   const char* path = "/var/run/parachute-keyboard.sock";
