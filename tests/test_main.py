@@ -488,6 +488,52 @@ def test_bare_wake_then_silence_is_no_followup(env, stream):
     assert env.sky.calls == [] and not env.ctl.active
 
 
+def _two_wakes(env, stream, monkeypatch, capsys):
+    """A false trigger, then a bare wake with no follow-up, through the real parse_command; stdout, ts masked."""
+    import re
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    wait_blocks = int(env.cfg.capture.followup_wait_s * 10)
+    stream.run("My computer is slow")
+    stream.run("Computah.", after=blocks(0, wait_blocks + 50))
+    return re.sub(r'"ts": [0-9.]+', '"ts": T', capsys.readouterr().out).splitlines()
+
+
+def test_debug_off_leaves_todays_log_lines_unchanged(env, stream, monkeypatch, capsys):
+    off = _two_wakes(env, stream, monkeypatch, capsys)
+    env.cfg.log.debug = True  # the controller registered env.cfg: the menu's apply_settings mutates it in place
+    on = _two_wakes(env, stream, monkeypatch, capsys)
+    assert not any(x.startswith("debug:") or "alias" in x or "similarity" in x for x in off)
+    assert '"event": "false_trigger", "text": "My computer is slow"' in off[1]  # today's event, unchanged
+    assert [x for x in on if not x.startswith("debug:")] == off  # byte for byte, bar the timestamps
+
+
+def test_debug_on_explains_a_false_trigger_a_silent_bare_wake_and_a_command(env, stream, monkeypatch, capsys):
+    env.cfg.log.debug = True
+    lines = [x for x in _two_wakes(env, stream, monkeypatch, capsys) if x.startswith("debug:")]
+    stream.run("Commuter, open Finder")
+    lines += [x for x in capsys.readouterr().out.splitlines() if x.startswith("debug:")]
+    assert lines == [
+        "debug: capture: 1.30 s with 0.5 s lookback; speech none after the lookback; ended by silence",
+        "debug: wake check: first words 'my computer is', best alias 'compute' similarity 0.22 (needs 0.80): rejected",
+        "debug: capture: 1.30 s with 0.5 s lookback; speech none after the lookback; ended by silence",
+        "debug: wake check: first words 'computah', best alias 'computah' similarity 1.00 (needs 0.80): accepted",
+        "debug: wake check: nothing after the wake word: bare wake",
+        "debug: followup: no speech in 5.0 s",
+        "debug: capture: 1.30 s with 0.5 s lookback; speech none after the lookback; ended by silence",
+        "debug: wake check: first words 'commuter', best alias 'computer' similarity 0.88 (needs 0.80): accepted",
+        "debug: stop phrases: 'open finder' matched none: a command",
+    ]
+    assert env.sky.calls[-1] == ("send_command", "open Finder")
+
+
+def test_debug_turned_off_mid_run_stops_at_once(env, stream, monkeypatch, capsys):
+    env.cfg.log.debug = True
+    assert any(x.startswith("debug:") for x in _two_wakes(env, stream, monkeypatch, capsys))
+    env.cfg.log.debug = False  # the menu's apply_settings sets it on this same live object
+    assert not any(x.startswith("debug:") for x in _two_wakes(env, stream, monkeypatch, capsys))
+
+
 def test_bare_wake_while_visible_regrabs_focus_at_the_chime(env):
     env.ctl.chime = lambda: env.sky.calls.append(("chime",))
     env.sky.visible = True  # e.g. the reply linger: the panel is up, focus may be elsewhere

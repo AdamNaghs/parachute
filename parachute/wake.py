@@ -7,7 +7,7 @@ import numpy as np
 import sentencepiece as spm
 import sherpa_onnx
 
-from parachute.config import Wake, models_dir
+from parachute.config import Wake, debug, models_dir
 
 KWS_MODEL = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
 _STEM = "epoch-12-avg-2-chunk-16-left-64"
@@ -51,6 +51,7 @@ class WakeSpotter:
             keywords_threshold=cfg.threshold,
         )
         self._stream = self._kws.create_stream(keyword_lines(cfg, model_dir))
+        self._tuning = f"boost {cfg.boost}, threshold {cfg.threshold}"  # sherpa's Python API gives no score
 
     def feed(self, block: np.ndarray) -> bool:
         """Feed one audio block. True when the wake word just fired (then the stream is reset)."""
@@ -58,8 +59,9 @@ class WakeSpotter:
         hit = False
         while self._kws.is_ready(self._stream):
             self._kws.decode_stream(self._stream)
-            if self._kws.get_result(self._stream):
+            if keyword := self._kws.get_result(self._stream):
                 self._kws.reset_stream(self._stream)
+                debug(lambda k=keyword: f"spotter: fired {k!r} ({self._tuning}; score not exposed)")
                 hit = True
         return hit
 
@@ -92,7 +94,7 @@ def parse_command(text: str, cfg: Wake) -> tuple[str, str] | None:
         if not (w in FILLERS or (lead and w in AFTER_ON and _norm(words[lead - 1].group()) == "on")):
             break
         lead += 1
-    best = (0.0, 0)  # (ratio, index after the matched words); ties go to the longer match
+    best = (0.0, 0, "")  # (ratio, index after the matched words, name); ties go to the longer match
     for k in range(lead + 1):
         for n in (1, 2):
             if len(words) < k + n:
@@ -102,13 +104,18 @@ def parse_command(text: str, cfg: Wake) -> tuple[str, str] | None:
             for name in names:
                 # Two words only for split names ("compute ah"), so "my computer ..." doesn't match.
                 if n == 1 or ratio(first, name[:len(first)]) >= 0.8:
-                    best = max(best, (ratio(head, name), k + n))
+                    best = max(best, (ratio(head, name), k + n, name))
+    debug(lambda: f"wake check: first words {' '.join(_norm(m.group()) for m in words[:best[1] if best[0] >= 0.8 else 3])!r}, best alias "
+                  f"{best[2]!r} similarity {best[0]:.2f} (needs 0.80): {'accepted' if best[0] >= 0.8 else 'rejected'}")
     if best[0] < 0.8:
         return None
     rest = text[words[best[1] - 1].end():].lstrip(" \t\n,.!?;:-")
     norm_rest = " ".join(_norm(rest).split())
     if not norm_rest:
+        debug("wake check: nothing after the wake word: bare wake")
         return ("wake", "")
     if norm_rest in {" ".join(_norm(p).split()) for p in cfg.stop_phrases}:
+        debug(lambda: f"stop phrases: {norm_rest!r} matched")
         return ("stop", "")
+    debug(lambda: f"stop phrases: {norm_rest!r} matched none: a command")
     return ("command", rest)

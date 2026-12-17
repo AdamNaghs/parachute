@@ -84,3 +84,20 @@ def no_real_skydive(monkeypatch):
     def real_lookup(*a):
         pytest.fail("a test reached the real Skydive (skydive._apps); fake _windows/_ax_rows/is_running instead")
     monkeypatch.setattr(skydive, "_apps", real_lookup)
+
+
+@pytest.fixture(autouse=True)
+def no_live_config(monkeypatch):
+    """config.debug() reads the config the last Controller registered: start each test with none (debug off)."""
+    from parachute import config
+    monkeypatch.setattr(config, "_live", None)
+
+
+@pytest.fixture
+def debug_on(monkeypatch):
+    """A live config with log.debug on, as the menu item sets it; returns it so a test can turn it off mid-run."""
+    from parachute import config
+    cfg = config.Config()
+    cfg.log.debug = True
+    monkeypatch.setattr(config, "_live", cfg)
+    return cfg

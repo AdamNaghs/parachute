@@ -58,6 +58,7 @@ class Guard:
 @dataclass
 class Log:
     ledger: str = "~/.parachute/ledger.jsonl"
+    debug: bool = False  # true: the log also records what Whisper heard and why each wake was accepted or rejected
 
 
 @dataclass
@@ -68,6 +69,21 @@ class Config:
     skydive: Skydive = field(default_factory=Skydive)
     guard: Guard = field(default_factory=Guard)
     log: Log = field(default_factory=Log)
+
+
+_live: "Config | None" = None  # the running config, mutated live by the menu: debug() reads it at every call
+
+
+def set_live(cfg: "Config") -> None:
+    global _live
+    _live = cfg
+
+
+def debug(msg) -> None:
+    """One "debug: ..." log line, only while log.debug is on (the user's opt-in: it may hold what they said).
+    msg may be a callable, so a disabled line costs one attribute check and builds no string."""
+    if _live is not None and _live.log.debug:
+        print("debug: " + (msg() if callable(msg) else msg), flush=True)
 
 
 def load(path: str | Path = "config.toml") -> Config:

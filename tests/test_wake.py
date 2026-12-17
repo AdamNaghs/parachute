@@ -7,6 +7,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from parachute.config import Wake, models_dir
@@ -125,3 +126,47 @@ def test_keyword_lines_logs_each_skipped_alias(tmp_path, monkeypatch, capsys):
     lines = wake.keyword_lines(Wake(word="computah", aliases=["jarvis", "zzx"]), str(tmp_path))
     assert [x.rsplit("@", 1)[1] for x in lines.splitlines()] == ["computah", "jarvis"]
     assert capsys.readouterr().out == "wake: 'zzx' doesn't tokenize for the KWS model, skipped\n"
+
+
+def test_parse_command_debug_lines_say_why(capsys, debug_on):
+    assert parse_command("My computer is slow", Wake()) is None
+    assert parse_command("Computah.", Wake()) == ("wake", "")
+    assert parse_command("Computah, never mind!", Wake()) == ("stop", "")
+    assert parse_command("Compute ah, open Brave", Wake()) == ("command", "open Brave")
+    assert capsys.readouterr().out.splitlines() == [
+        "debug: wake check: first words 'my computer is', best alias 'compute' similarity 0.22 (needs 0.80): rejected",
+        "debug: wake check: first words 'computah', best alias 'computah' similarity 1.00 (needs 0.80): accepted",
+        "debug: wake check: nothing after the wake word: bare wake",
+        "debug: wake check: first words 'computah', best alias 'computah' similarity 1.00 (needs 0.80): accepted",
+        "debug: stop phrases: 'never mind' matched",
+        "debug: wake check: first words 'compute ah', best alias 'computeah' similarity 1.00 (needs 0.80): accepted",
+        "debug: stop phrases: 'open brave' matched none: a command",
+    ]
+
+
+def test_parse_command_logs_nothing_with_debug_off(capsys):
+    parse_command("My computer is slow", Wake())
+    parse_command("Computah, open Safari", Wake())
+    assert capsys.readouterr().out == ""
+
+
+def test_spotter_debug_line_names_the_keyword(capsys, debug_on):
+    import parachute.wake as wake
+
+    class Kws:
+        ready = [True, False]
+
+        def is_ready(self, s):
+            return self.ready.pop(0)
+
+        def decode_stream(self, s): pass
+
+        def reset_stream(self, s): pass
+
+        def get_result(self, s):
+            return "computah"
+    sp = object.__new__(wake.WakeSpotter)
+    stream = type("S", (), {"accept_waveform": lambda *a: None})()
+    sp._kws, sp._stream, sp._tuning = Kws(), stream, "boost 2.0, threshold 0.25"
+    assert sp.feed(np.zeros(1600, np.float32))
+    assert capsys.readouterr().out == "debug: spotter: fired 'computah' (boost 2.0, threshold 0.25; score not exposed)\n"

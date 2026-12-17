@@ -80,3 +80,18 @@ def test_load_message_says_downloading_only_when_the_weights_are_missing(tmp_pat
     (repo / "refs" / "main").write_text("abc")
     (repo / "snapshots" / "abc").mkdir(parents=True)
     assert load_message("org/name", cache_dir=str(tmp_path)) == "Loading speech model…"
+
+
+def test_transcribe_debug_line_has_text_language_and_time(monkeypatch, capsys, debug_on):
+    import parachute.stt as stt
+
+    monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda audio, **kw: {"text": " Commuter, open Safari. ",
+                                                                            "language": "en"})
+    t = stt.Transcriber(Stt(app_vocab=False), "computah")
+    assert t.transcribe(np.zeros(32000, np.float32)) == "Commuter, open Safari."
+    out = capsys.readouterr().out
+    assert out.startswith("debug: whisper: 'Commuter, open Safari.' (language en, ") and out.endswith(
+        " s, 2.00 s of audio)\n")
+    debug_on.log.debug = False
+    t.transcribe(np.zeros(160, np.float32))
+    assert capsys.readouterr().out == ""
