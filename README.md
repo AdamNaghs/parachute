@@ -90,9 +90,28 @@ In System Settings > Privacy & Security, give the terminal app you run parachute
 uv run parachute --dry-run                 # listen on the mic, print Skydive actions instead of doing them
 uv run parachute --dry-run --wav clip.wav  # same, from a 16 kHz WAV file
 uv run parachute                           # live (see the warning above)
+uv run parachute app                       # live, with a menu bar item
 ```
 
 Say "Computah, open Safari and go to apple.com". To end the session, say "Computah, stop" (or "cancel", "never mind", "that's all", "done"). Saying "Computah" alone plays a chime, and your next sentence is the command.
+
+## Menu bar
+
+`parachute app` adds a parachute icon to the menu bar; `parachute` (or `parachute run`) is the same without it. The icon dims while parachute is paused or stopped. The menu shows:
+
+- what parachute is doing: listening for the wake word, Skydive session open, Skydive working, paused, or the last error. If its listener stops (for example after a microphone error), the menu says "Stopped" until you choose **Restart parachute**;
+- for today and the last 7 days: commands sent, minutes of Skydive usage parachute saved, and minutes Skydive was billed (including listening outside parachute, for example when you open Skydive by hand).
+
+What you can change there:
+
+- **Pause listening**: parachute ignores the wake word, including "Computah, stop", until you resume. A session that's already open still closes when Skydive is done, and the guard still mutes a forgotten Skydive mic. The pause is remembered across restarts.
+- **Wake word**: the wake word and its aliases (other spellings that also wake parachute), and the stop phrases. If you change the word but leave the aliases as they were, the old aliases are cleared. parachute checks that it can listen for every word before it saves. A new wake word or aliases restart parachute; stop phrases apply at once.
+- **While Skydive works**: `mic_while_busy` and `busy_wake` (see below).
+- **Timing**: the pause that ends a command, how long to wait for a command after the wake word alone, how soon Skydive hides after a task, and how long answers stay on screen.
+- **Speech recognition**: English or automatic language detection, words Whisper should spell right (parachute adds the wake word to these by itself), and `app_vocab`.
+- Prewarm, the listening guard, **Edit config.toml…** for everything else, **Restart parachute** and **Quit parachute**. Quit and Restart first end an open session the usual way (mute, then hide, unless Skydive is busy).
+
+Menu changes are saved to `~/.parachute/settings.json` and applied over `config.toml`, which parachute never rewrites. A setting in settings.json wins over the same setting in config.toml; delete its key (or the whole file) to go back to config.toml. Everything except the wake word and aliases applies at once. A bad value is ignored with a log line; a wake word that parachute can't listen for falls back to the one in config.toml.
 
 ## Usage report
 
@@ -114,7 +133,7 @@ In Skydive's settings:
 
   > When you've finished a task, stop listening. I'll wake you when I need you again.
 
-Four parachute options in `config.toml`:
+Four parachute options in `config.toml` (all four are also in the menu bar):
 
 - `mic_while_busy` (`[skydive]`): whether Skydive's microphone is on while it works on a task.
   - `"off"` (default): Skydive can't hear you while it works. Say "Computah" to add to the task; `busy_wake` decides what happens next.
@@ -127,7 +146,7 @@ Four parachute options in `config.toml`:
 
 ## Changing the wake word
 
-In `config.toml`, set `word` under `[wake]` and restart. No training is needed:
+In the menu bar (**Wake word ▸**), or in `config.toml`: set `word` under `[wake]` and restart. No training is needed:
 
 ```toml
 [wake]
