@@ -1,13 +1,25 @@
 """Setup from inside Parachute.app: Accessibility, Microphone and the keyboard helper, plus Open at login.
 Setup polls what's missing in a background thread and runs the admin install/uninstall in another; the menu's
-timer (main thread) reads its fields, shows the alert a finished job leaves in `done`, and runs the first-run guide
-one step() at a time (signed app only). Every macOS call goes through `System`; tests pass a fake.
-OWNER: tasks R2b, R6."""
+timer (main thread) reads its fields, shows the alert a finished job leaves in `done`, and does what step() returns:
+open the setup window (first run, signed app only) or relaunch after Accessibility. The window (SetupWindow, main
+thread) re-reads Accessibility and Microphone every second and ticks its rows off. Every macOS call goes through
+`System`; tests pass a fake, and a fake window.
+OWNER: tasks R2b, R6, G3."""
 import ctypes
 import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
+
+import objc
+from AppKit import (NSApplication, NSAttributedString, NSBackingStoreBuffered, NSBox, NSBoxCustom, NSButton, NSColor,
+                    NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightMedium, NSFontWeightSemibold,
+                    NSForegroundColorAttributeName, NSImage, NSImageView,
+                    NSMakeRect, NSMutableAttributedString, NSNoTitle, NSSwitch, NSTextAlignmentCenter,
+                    NSTextAlignmentRight, NSTextField, NSView, NSWindow, NSWindowStyleMaskClosable,
+                    NSWindowStyleMaskFullSizeContentView, NSWindowStyleMaskTitled, NSWindowTitleHidden)
+from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
 from parachute import config, keyboard
 
@@ -73,7 +85,7 @@ WELCOME_ITEMS = {
     "keyboard helper": f"Keyboard helper: {HELPER_WHY} This installs:\n{HELPER_BULLETS}\n{HELPER_ASKS}",
 }
 WELCOME_END = "Set Up asks for each in turn. You'll also find them in Parachute's menu."
-LOGIN_BOX = "Open Parachute when you log in"
+LOGIN_BOX = "Open Parachute when you log in"  # LOGIN_BOX, ASK_LOGIN, welcome_text, ready_text: menubar's R6 alerts
 ASK_LOGIN = ("Open Parachute when you log in?", "You can change this later with Open at login in Parachute's menu.")
 
 
@@ -84,6 +96,38 @@ def welcome_text(items: list[str]) -> str:
 
 def ready_text(word: str) -> tuple[str, str]:
     return "Parachute is ready", f'Say "{word}" and your command, e.g. "{word[:1].upper() + word[1:]}, open Safari".'
+
+
+# The setup window (G3), word for word from the approved mockup
+TITLE = "Welcome to Parachute"
+ROW_TEXT = {"mic": "Hears the wake word. Audio never leaves your Mac.",
+            "ax": "Opens Skydive and presses its buttons. Parachute restarts itself once you allow it.",
+            "helper": "Lets Parachute type commands you say in one breath. Asks for your admin password."}
+
+
+class Row(NamedTuple):
+    """One row of the setup window. mark: "✓" done, a step number (required) or "+" (optional)."""
+    key: str  # "mic", "ax", "helper" or "login" (the toggle)
+    mark: str
+    title: str
+    badge: str | None  # "Optional"
+    text: str
+    status: str | None  # shown instead of the button: "Allowed", "Installed", "Installing…", …
+    button: str | None
+    enabled: bool = True
+
+
+def subtitle(word: str) -> str:
+    return f"Parachute keeps Skydive off until you say “{word[:1].upper() + word[1:]}”.\nTwo permissions and you're done."
+
+
+def tip(word: str) -> tuple[str, str]:
+    """The how-to-talk tip: its bold start, then the rest."""
+    return "How to talk to it:", f" say “{word[:1].upper() + word[1:]}”, wait for the chime, then say your command."
+
+
+def wake_word() -> str:
+    return (config._live or config.Config()).wake.word  # the running config: the menu may have renamed it
 
 
 def admin_argv(prompt: str, cmd: list) -> list[str]:
@@ -234,27 +278,25 @@ class Setup:
         self.armed = False  # waiting: an approval re-runs setup by itself, once (then the menu item)
         self.done = None  # (job, exit code, reason, guided) for the main thread's alert
         self.pinged, self.logged = 0.0, None
-        # the first-run guide (signed app, not a dry run): offered once after the first poll
-        self.marker = config.HOME_CONFIG.parent / "login-asked"  # Open at login asked: once ever
+        # the setup window: offered once after the first poll (signed app, not a dry run), or from the menu
+        self.marker = config.HOME_CONFIG.parent / "login-asked"  # Open at login answered (Done): once ever
         self.polled = False
-        self.offer = None  # "welcome" or "ask_login" until the main thread shows it
-        self.guiding = self.guided = False  # Set Up chosen: steps run now; it ran this launch (for "ready")
-        self.did = set()  # guide steps started this launch
-        self.ready_shown = False
+        self.offer = None  # "window" until the main thread opens it
+        self.did = set()  # step() actions done this launch ("window", "relaunch")
+        self.win = None  # the open window (main thread), else None
+        self.make_window = lambda setup: SetupWindow.alloc().init().build(setup)  # tests pass a fake
+        self.word = wake_word
         self.typed = typed  # () -> bool, read live: delivery is "text", so the keyboard helper is needed
         self.typed_wanted = self.switch_typed = False  # Typed chosen: its install runs; it succeeded: switch now
         # relaunch: the signed app, not a dry run (open -n starts it with no arguments, so live)
         self.can_relaunch, self.relaunch_due, self.restart_hint = relaunch, False, False
-        self.guide_marker = config.HOME_CONFIG.parent / "guide-running"  # a relaunch mid-guide: continue it
+        self.guide_marker = config.HOME_CONFIG.parent / "guide-running"  # relaunched with the window open: reopen it
         self.spawn = lambda fn, *args: threading.Thread(target=fn, args=args, daemon=True).start()
 
     def poll(self, now: float) -> None:
         """One round. The first ping is the warm-up: the helper's first signature check of us takes ~1.3 s, and
         this way it doesn't land on a command."""
-        trusted = self.sys.trusted()
-        if self.polled and trusted and not self.trusted and self.can_relaunch:
-            self.relaunch_due = True  # this process stays blind to other apps' AX until it's relaunched
-        self.trusted, self.mic = trusted, self.sys.mic()
+        self.tick()
         if self.check_login:
             self.login = self.sys.login()
         if (self.check_helper and self.job is None and (self.typed() or self.helper is None)  # voice: once, for the menu
@@ -275,6 +317,13 @@ class Setup:
             self.logged = needs
             print(f"setup: needs {', '.join(needs) or 'nothing'}", flush=True)
 
+    def tick(self) -> None:
+        """Accessibility and Microphone, no prompts: each poll, and every second while the window is open."""
+        trusted = self.sys.trusted()
+        if self.polled and trusted and not self.trusted and self.can_relaunch:
+            self.relaunch_due = True  # this process stays blind to other apps' AX until it's relaunched
+        self.trusted, self.mic = trusted, self.sys.mic()
+
     def start(self) -> None:
         def loop():
             while True:
@@ -290,18 +339,78 @@ class Setup:
                                            (APPROVE_NEEDED if self.waiting and not self.approved else
                                             "keyboard helper", self.helper is False and self.typed())) if missing]
 
-    def welcome_items(self) -> list[str]:
-        """What the welcome lists: a Microphone that's never been asked isn't (the guide's step, or the first
-        listen, asks)."""
-        return [name for name, missing in (("Accessibility", not self.trusted),
-                                           ("Microphone", self.mic not in (AUTHORIZED, NOT_DETERMINED)),
-                                           ("keyboard helper", self.helper is False and self.typed())) if missing]
+    def steps_left(self) -> int:
+        """Required rows not done: Microphone, Accessibility, and the keyboard helper only in Typed. No UI."""
+        return len(self.needs())
 
     def login_question(self) -> bool:
         return self.check_login and self.login != LOGIN_ENABLED and not self.marker.exists()
 
+    def login_on(self) -> bool:
+        return self.login in (LOGIN_ENABLED, LOGIN_APPROVAL)
+
+    def login_default(self) -> bool:
+        """The window's Open at login toggle: on by default, else as it is now once Done has recorded an answer."""
+        return self.login_on() or not self.marker.exists()
+
+    def rows(self) -> list[Row]:
+        mic, ax, typed = self.mic == AUTHORIZED, self.trusted, self.typed()
+        helper = ("Installed" if self.helper else "Installing…" if self.job == "install" else
+                  "Waiting for approval" if self.waiting and not self.approved else None)
+        return [Row("mic", "✓" if mic else "1", "Microphone", None, ROW_TEXT["mic"], "Allowed" if mic else None,
+                    None if mic else "Allow…"),
+                Row("ax", "✓" if ax else "2", "Accessibility", None, ROW_TEXT["ax"], "Allowed" if ax else None,
+                    None if ax else "Allow…"),
+                Row("helper", "✓" if self.helper else "3" if typed else "+", "Keyboard helper",
+                    None if typed else "Optional", ROW_TEXT["helper"], helper, None if helper else "Install…",
+                    bool(self.team) and self.check_helper and self.job is None),  # as the menu: never in a dry run
+                *([Row("login", "+", "Open at login", None, "", None, None)] if self.check_login else [])]
+
+    def can_finish(self) -> bool:
+        """Done: once Microphone and Accessibility are allowed (in Typed too; the menu keeps Finish Setup…)."""
+        return self.mic == AUTHORIZED and self.trusted
+
+    def default_button(self) -> str | None:
+        """What Return presses: Done once it's enabled, else the first required row's button."""
+        if self.can_finish():
+            return "done"
+        return next((r.key for r in self.rows() if r.button), None)  # Microphone or Accessibility: always enabled
+
+    def press(self, key: str) -> None:
+        """A row's button: the menu's own Allow…/Install paths (Accessibility: its prompt and its pane)."""
+        {"mic": self.allow_microphone, "ax": self.allow_accessibility, "helper": self.install}[key]()
+
+    def show_window(self) -> None:
+        """Open the setup window, or bring it to the front (main thread): the first run, a relaunch mid-setup and the
+        menu's Finish Setup…"""
+        if self.win is None:
+            print("setup: showing the setup window", flush=True)
+            self.win = self.make_window(self)
+        self.win.show()
+
+    def finish(self, login_on: bool | None) -> None:
+        """Done: apply and record the Open at login toggle (None: no toggle), then close. Later only closes."""
+        if not self.can_finish():
+            return
+        if login_on is not None:
+            self.answer_login(login_on)
+        if self.win is not None:
+            self.win.close()
+
+    def later(self) -> None:
+        """Later: only closes the window. It records and applies nothing, not even the login toggle."""
+        if self.win is not None:
+            self.win.close()
+
+    def closed(self) -> None:
+        """The window closed (Later, Done or its close button): the relaunch marker goes too, unless it's for the
+        relaunch under way."""
+        self.win = None
+        if "relaunch" not in self.did:
+            self.guide_marker.unlink(missing_ok=True)
+
     def resuming(self) -> bool:
-        """A relaunch mid-guide left a fresh marker. A stale or unreadable one is deleted: the welcome asks again."""
+        """A relaunch with the window open left a fresh marker. A stale or unreadable one is deleted."""
         try:
             age = time.time() - float(self.guide_marker.read_text())
         except FileNotFoundError:
@@ -314,9 +423,9 @@ class Setup:
         return False
 
     def relaunch_now(self) -> bool:
-        """The "relaunch" step (main thread, no alert up): mark a running guide so the new process continues it,
+        """The "relaunch" step (main thread, no alert up): with the window open, mark it so the new process reopens it,
         then start that process; the caller quits. If it can't, the status line asks for a restart instead."""
-        if self.guiding:
+        if self.win is not None:
             self.guide_marker.parent.mkdir(parents=True, exist_ok=True)
             self.guide_marker.write_text(f"{time.time()}\n")
         print("setup: relaunching to apply Accessibility", flush=True)
@@ -327,74 +436,40 @@ class Setup:
         return False
 
     def first_offer(self) -> str | None:
-        """After the first poll: the welcome if anything's missing, else maybe just the login question. Only in the
-        signed app (a team) and not in a dry run (it never checks the helper)."""
+        """After the first poll: the window if a required step or the login question is open, or if a relaunch left
+        it open. Only in the signed app (a team) and not in a dry run (it never checks the helper)."""
         if not (self.team and self.check_helper):
             return None
         if self.resuming():
-            print("setup: continuing the guide after the relaunch", flush=True)
-            self.guiding = self.guided = True
-            return None
-        return "welcome" if self.welcome_items() else "ask_login" if self.login_question() else None
+            print("setup: reopening the setup window after the relaunch", flush=True)
+            return "window"
+        return "window" if self.needs() or self.login_question() else None
 
     def step(self) -> str | None:
-        """The guide's next action for the main thread, or None: an alert ("welcome", "ask_login", "ready") or a
-        step ("mic", "ax", "helper"). Each step starts once, and only after the one before it is resolved, so
-        system dialogs never stack."""
+        """The menu timer's next action, or None: "window" (open it, once) or "relaunch" (Accessibility was just
+        granted: once per process, never during an install)."""
         if self.offer:
             return self.offer
-        if self.relaunch_due and "relaunch" not in self.did and self.job is None:  # once per process
+        if self.relaunch_due and "relaunch" not in self.did and self.job is None:
             return "relaunch"
-        if not self.guided:
-            return None
-        if not self.needs():
-            return None if self.ready_shown else "ready"
-        if not self.guiding or self.job:
-            return None
-        if self.mic != AUTHORIZED and "mic" not in self.did:
-            return "mic"
-        if self.mic == NOT_DETERMINED:  # its prompt is up: wait for the answer, granted or not
-            return None
-        if not self.trusted:
-            return None if "ax" in self.did else "ax"  # denied: wait; the menu item still works
-        if self.helper is False and self.typed() and not self.waiting and "helper" not in self.did:
-            return "helper"
         return None
 
     def do(self, action: str) -> None:
-        """Mark `action` done first (the menu's timer keeps ticking while an alert is up), then run a step."""
+        """Mark `action` done, then open the window; the caller does "relaunch" (relaunch_now, then quit)."""
         self.did.add(action)
-        if action in ("welcome", "ask_login"):
+        if action == "window":
             self.offer = None
-        elif action == "ready":
-            self.ready_shown = True
-            self.guide_marker.unlink(missing_ok=True)  # the guide is done
-        elif action == "mic":
-            self.allow_microphone()  # not asked yet: its prompt; denied: its pane, and the guide goes on
-        elif action == "ax":
-            self.sys.ask_trust()  # its prompt has its own "Open System Settings" button
-        elif action == "helper":
-            self.install()  # no second confirm: Set Up was the consent
-
-    def answer_welcome(self, set_up: bool, login: bool | None) -> None:
-        """login: the welcome's checkbox, None if it wasn't shown. Only Set Up applies and records it; Later does
-        nothing, so the welcome comes back next launch, box included."""
-        if set_up and login is not None:
-            self.answer_login(login)
-        self.guiding = self.guided = set_up
-        if not set_up:
-            self.guide_marker.unlink(missing_ok=True)
+            self.show_window()
 
     def answer_login(self, yes: bool) -> None:
+        """Done's Open at login: recorded (once ever), applied if it changes anything. Failures and a pending
+        approval are logged, never a settings window."""
         self.marker.parent.mkdir(parents=True, exist_ok=True)
         self.marker.write_text("yes\n" if yes else "no\n")
-        if yes:
-            self.register_login()
-
-    def register_login(self) -> None:
-        """The guide's Open at login: failures and a pending approval are logged, never a settings window."""
+        if yes == self.login_on():
+            return
         try:
-            self.sys.set_login(True)
+            self.sys.set_login(yes)
             self.login = self.sys.login()
         except ValueError as e:
             print(f"setup: Open at login failed: {e}", flush=True)
@@ -466,7 +541,187 @@ class Setup:
             self.armed = code == 2 and not auto  # an automatic run that exits 2 again leaves it to the menu
         if job == "install":  # Typed waits on this run; exit 2 clears it, so the automatic finish never switches
             self.switch_typed, self.typed_wanted = self.typed_wanted and code == 0 and self.helper is True, False
-        if job == "install" and code not in (0, 2):
-            self.guiding = False  # Cancel or a failure stops the guide; the menu items still work
-            self.guide_marker.unlink(missing_ok=True)
-        self.done, self.job = (job, code, reason, self.guiding and not auto), None
+        self.done, self.job = (job, code, reason, self.win is not None and not auto), None  # the window guides
+
+
+# The setup window's AppKit glue (main thread only; tests use a fake window). Setup decides every text and state.
+
+W = 500  # the mockup's width
+
+
+class _Flipped(NSView):
+    def isFlipped(self):
+        return True  # lay out from the top, like the mockup
+
+
+def _label(parent, text, frame, size=13.0, weight=None, color=None, align=None, wrap=False):
+    field = (NSTextField.wrappingLabelWithString_ if wrap else NSTextField.labelWithString_)(text)
+    field.setFont_(NSFont.systemFontOfSize_(size) if weight is None else NSFont.systemFontOfSize_weight_(size, weight))
+    field.setFrame_(frame)
+    if color is not None:
+        field.setTextColor_(color)
+    if align is not None:
+        field.setAlignment_(align)
+    parent.addSubview_(field)
+    return field
+
+
+def _fill(parent, frame, radius, color, border=None):
+    """A filled rounded rectangle; NSBox's colors follow light and dark mode."""
+    box = NSBox.alloc().initWithFrame_(frame)
+    box.setBoxType_(NSBoxCustom)
+    box.setTitlePosition_(NSNoTitle)
+    box.setCornerRadius_(radius)
+    box.setFillColor_(color)
+    box.setBorderWidth_(1.0 if border else 0.0)
+    if border:
+        box.setBorderColor_(border)
+    parent.addSubview_(box)
+    return box
+
+
+def _text(part: str, weight) -> NSAttributedString:
+    return NSAttributedString.alloc().initWithString_attributes_(part, {
+        NSFontAttributeName: NSFont.systemFontOfSize_weight_(12.5, weight),
+        NSForegroundColorAttributeName: NSColor.labelColor()})
+
+
+class SetupWindow(NSObject):
+    """The setup window. Its buttons and toggle call Setup; a 1 s timer re-reads Accessibility and Microphone (no
+    prompts) and redraws. Closing it, any way, stops the timer and tells Setup (closed)."""
+
+    @objc.python_method
+    def build(self, setup):
+        self.setup, self.actions, self.widgets, self.switch, self.last_err = setup, [], {}, None, None
+        secondary, word = NSColor.secondaryLabelColor(), setup.word()
+        view = _Flipped.alloc().initWithFrame_(NSMakeRect(0, 0, W, 1000))
+        icon = NSImageView.imageViewWithImage_(NSApplication.sharedApplication().applicationIconImage())
+        icon.setFrame_(NSMakeRect((W - 72) / 2, 34, 72, 72))
+        view.addSubview_(icon)
+        _label(view, TITLE, NSMakeRect(20, 116, W - 40, 26), 20, NSFontWeightBold, align=NSTextAlignmentCenter)
+        _label(view, subtitle(word), NSMakeRect(30, 146, W - 60, 36), color=secondary, align=NSTextAlignmentCenter,
+               wrap=True)
+        rows, y = setup.rows(), 196
+        _fill(view, NSMakeRect(22, y, W - 44, sum(62 if r.text else 46 for r in rows)), 10,
+              NSColor.controlBackgroundColor(), NSColor.separatorColor())
+        for i, r in enumerate(rows):
+            h = 62 if r.text else 46
+            if i:
+                _fill(view, NSMakeRect(22, y, W - 44, 1), 0, NSColor.separatorColor())
+            w = self.widgets[r.key] = {"circle": _fill(view, NSMakeRect(36, y + (h - 26) / 2, 26, 26), 13,
+                                                       NSColor.clearColor())}
+            w["mark"] = _label(view, "", NSMakeRect(36, y + (h - 16) / 2, 26, 16), 12, NSFontWeightSemibold,
+                               align=NSTextAlignmentCenter)
+            title = _label(view, r.title, NSMakeRect(74, y + (11 if r.text else 15), 200, 17), 13, NSFontWeightSemibold)
+            title.sizeToFit()
+            if r.key == "helper":  # its "Optional" badge, hidden in Typed
+                x = 74 + title.frame().size.width + 6
+                w["badge"] = (_fill(view, NSMakeRect(x, y + 12, 58, 16), 8, NSColor.quaternaryLabelColor()),
+                              _label(view, "Optional", NSMakeRect(x, y + 13, 58, 14), 10.5, NSFontWeightSemibold,
+                                     secondary, NSTextAlignmentCenter))
+            if r.text:
+                _label(view, r.text, NSMakeRect(74, y + 29, 288, 30), 11.5, color=secondary, wrap=True)
+            if r.key == "login":
+                self.switch = NSSwitch.alloc().initWithFrame_(NSMakeRect(W - 76, y + (h - 22) / 2, 40, 22))
+                self.switch.setState_(int(setup.login_default()))
+                view.addSubview_(self.switch)
+            else:
+                w["status"] = _label(view, "", NSMakeRect(W - 176, y + (h - 17) / 2, 140, 17), 12, NSFontWeightMedium,
+                                     align=NSTextAlignmentRight)
+                w["button"] = self.button(view, NSMakeRect(W - 132, y + (h - 28) / 2, 96, 28),
+                                          lambda key=r.key: setup.press(key))
+            y += h
+        y += 14
+        _fill(view, NSMakeRect(22, y, W - 44, 48), 9, NSColor.systemBlueColor().colorWithAlphaComponent_(0.1))
+        mic = NSImageView.imageViewWithImage_(NSImage.imageWithSystemSymbolName_accessibilityDescription_("mic", None))
+        mic.setContentTintColor_(NSColor.systemBlueColor())
+        mic.setFrame_(NSMakeRect(34, y + 14, 20, 20))
+        view.addSubview_(mic)
+        bold, rest = tip(word)
+        text = NSMutableAttributedString.alloc().initWithAttributedString_(_text(bold, NSFontWeightSemibold))
+        text.appendAttributedString_(_text(rest, 0.0))  # 0.0: NSFontWeightRegular
+        _label(view, "", NSMakeRect(62, y + 7, W - 98, 34), wrap=True).setAttributedStringValue_(text)
+        y += 48 + 18
+        self.button(view, NSMakeRect(W - 198, y, 84, 28), setup.later, "Later").setKeyEquivalent_("\x1b")
+        self.done = self.button(view, NSMakeRect(W - 106, y, 84, 28), lambda: setup.finish(
+            None if self.switch is None else bool(self.switch.state())), "Done")
+        height = y + 28 + 20
+        view.setFrame_(NSMakeRect(0, 0, W, height))
+        style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
+        self.win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(NSMakeRect(0, 0, W, height), style,
+                                                                                 NSBackingStoreBuffered, False)
+        self.win.setTitle_(TITLE)  # hidden, but VoiceOver and Mission Control read it
+        self.win.setTitleVisibility_(NSWindowTitleHidden)
+        self.win.setTitlebarAppearsTransparent_(True)
+        self.win.setReleasedWhenClosed_(False)
+        self.win.setContentView_(view)
+        self.win.setDelegate_(self)
+        self.win.center()
+        self.update()
+        self.timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(1.0, self, "tick:", None, True)
+        NSRunLoop.currentRunLoop().addTimer_forMode_(self.timer, NSRunLoopCommonModes)  # ticks under menus, too
+        return self
+
+    @objc.python_method
+    def button(self, view, frame, action, title=""):
+        b = NSButton.buttonWithTitle_target_action_(title, self, "act:")
+        b.setFrame_(frame)
+        b.setTag_(len(self.actions))
+        self.actions.append(action)
+        view.addSubview_(b)
+        return b
+
+    @objc.python_method
+    def update(self):
+        s, green, blue, secondary = self.setup, NSColor.systemGreenColor(), NSColor.systemBlueColor(), \
+            NSColor.secondaryLabelColor()
+        default = s.default_button()
+        for r in s.rows():
+            w = self.widgets[r.key]
+            done, step = r.mark == "✓", r.mark.isdigit()
+            w["circle"].setFillColor_(green if done else blue.colorWithAlphaComponent_(0.12) if step else
+                                      NSColor.quaternaryLabelColor())
+            w["mark"].setStringValue_(r.mark)
+            w["mark"].setTextColor_(NSColor.whiteColor() if done else blue if step else secondary)
+            for v in w.get("badge", ()):
+                v.setHidden_(r.badge is None)
+            if "button" in w:
+                w["status"].setStringValue_(r.status or "")
+                w["status"].setTextColor_(green if done else secondary)
+                w["button"].setHidden_(r.button is None)
+                w["button"].setTitle_(r.button or "")
+                w["button"].setEnabled_(r.enabled)
+                w["button"].setKeyEquivalent_("\r" if default == r.key else "")  # the blue one
+        self.done.setEnabled_(s.can_finish())
+        self.done.setKeyEquivalent_("\r" if default == "done" else "")
+
+    @objc.python_method
+    def show(self):
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)  # an accessory app's windows open behind
+        self.win.makeKeyAndOrderFront_(None)
+
+    @objc.python_method
+    def close(self):
+        self.win.close()  # windowWillClose_ does the rest
+
+    @objc.python_method
+    def safely(self, fn):
+        """An exception escaping a button or the timer would take the app down: log it (once) instead."""
+        try:
+            fn()
+        except Exception as e:
+            if repr(e) != self.last_err:
+                self.last_err = repr(e)
+                print(f"setup: {type(e).__name__} in the setup window: {e}", flush=True)
+
+    def act_(self, sender):
+        self.safely(self.actions[sender.tag()])
+        self.safely(self.update)
+
+    def tick_(self, timer):
+        self.safely(self.setup.tick)
+        self.safely(self.update)
+
+    def windowWillClose_(self, note):
+        self.timer.invalidate()
+        self.setup.closed()
