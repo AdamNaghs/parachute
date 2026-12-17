@@ -1,5 +1,5 @@
-"""Menu bar item (`parachute app`): what parachute is doing, Skydive time saved and billed, common settings.
-OWNER: task T16. Pure functions build every string, check mark and settings change; run_menubar is thin AppKit glue."""
+"""Menu bar item (`parachute app`): status, usage, the switches people use often; the rest is in Settings (⌘,).
+OWNER: tasks T16, G2. Pure functions build every string and check mark; run_menubar is thin AppKit glue."""
 import re
 import signal
 import subprocess
@@ -7,31 +7,37 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicyAccessory, NSButton,
-                    NSImage, NSMakeRect, NSMenu, NSMenuItem, NSStatusBar, NSTextField, NSVariableStatusItemLength, NSView)
-from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
+from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicyAccessory, NSColor,
+                    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSMenu, NSMenuItem,
+                    NSMutableAttributedString, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStatusBar,
+                    NSTextAlignmentRight, NSTextTab, NSVariableStatusItemLength)
+from Foundation import NSAttributedString, NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
 from parachute import config, ledger, settings, wake
-from parachute.setup import ASK_LOGIN, CONFIRM, LOGIN_BOX, WELCOME_TITLE, outcome, ready_text, welcome_text
+from parachute.setup import CONFIRM, outcome
 
 ERROR_S = 60  # the status line shows an error this long
 RESTART_TO_FINISH = "Restart Parachute to finish setup"
 _modal = 0  # our alerts open right now (the timer keeps ticking under runModal)
 ICON = Path(__file__).parent / "assets" / "parachute.svg"
-TIMING_LABELS = {
-    "capture.end_silence_s": "Pause that ends a command",
-    "capture.followup_wait_s": "Wait for a command after the wake word",
-    "skydive.done_grace_s": "Hide Skydive after a task ends",
-    "skydive.reply_linger_s": "Keep answers on screen",
-}
 DEBUG_LABEL = "Debug logging (records what you say)"
 DEBUG_LOG = {True: "parachute: debug logging on (the log now records what you say)",
              False: "parachute: debug logging off"}  # constants: never any user text
-CHOICES = {"skydive.busy_wake": ("listen", "queue"), "skydive.delivery": ("voice", "text"),
-           "stt.language": ("en", ""), **settings.TIMINGS}
-DELIVERY = {"voice": "Voice: Skydive hears your command (no install)",
-            "text": "Typed: Parachute types it (needs the keyboard helper)",
-            "unsigned": "Typed: Parachute types it (needs a signed build)"}  # disabled, like "Install needs a signed build"
+DELIVERY = {"voice": ("Voice", "Skydive hears your command. No install."),
+            "text": ("Typed", "Parachute types it. Needs the keyboard helper."),
+            "unsigned": ("Typed", "Parachute types it. Needs a signed build.")}  # disabled: no helper to install
+MODELS = {  # stt.model -> its label; the name before " (" is the short one the status row shows
+    "mlx-community/parakeet-tdt-0.6b-v3": "Parakeet v3 (faster)",
+    "mlx-community/whisper-large-v3-turbo": "Whisper large-v3-turbo (more languages)",
+}
+SETUP_WHY = {"Accessibility": "Parachute can't open Skydive yet", "Microphone": "Parachute can't hear you yet",
+             "": "Typed delivery needs the keyboard helper"}  # the setup-needed subtitle, for the first need
+SYMBOLS = {"paused": "pause", "delivery": "paperplane", "model": "waveform", "settings": "gearshape",
+           "log": "doc.text", "restart": "arrow.clockwise", "quit": "power", "setup": "exclamationmark.circle"}
+
+
+def model_name(model: str) -> str:
+    return MODELS[model].split(" (")[0] if model in MODELS else Path(model).name
 
 
 def _get(cfg, key: str):
@@ -58,31 +64,46 @@ def status_line(status: dict, now: float, needs: list[str] = (), restart: bool =
     if err := _error(status, now):
         return f"Error: {err}"[:80]
     return {"paused": "Paused", "busy": "Skydive working…", "session": "Skydive session open"}.get(
-        status["state"], f'Listening for "{status["wake_word"]}"')
+        status["state"], f"Listening for “{status['wake_word']}”")
 
 
-def stats_line(label: str, b: dict) -> str:
-    return f"{label}  {b['commands']} commands · saved {b['saved_min']:.1f} min · billed {b['billed_min']:.1f} min"
+def status_row(status: dict, cfg, now: float, setup=None) -> tuple[str, str, str]:
+    """The menu's first row: (bold title, grey subtitle, dot colour). A stopped listener and a pending restart
+    outrank setup, which outranks everything else (status_line)."""
+    restart = bool(setup and setup.restart_hint)
+    if status["state"] != "stopped" and not restart and setup and setup.steps_left():
+        needs = setup.needs()
+        return "Setup needed", SETUP_WHY.get(needs[0] if needs else "", SETUP_WHY[""]), "orange"
+    title = status_line(status, now, (), restart)
+    colour = ("red" if status["state"] == "stopped" or title.startswith("Error") else "orange" if restart
+              else "grey" if status["state"] in ("paused", "loading") else "green")
+    return title, f"{DELIVERY[cfg.skydive.delivery][0]} delivery · {model_name(cfg.stt.model)}", colour
+
+
+def usage_rows(rep: dict) -> list[str]:
+    """The usage table: a header and Today / 7 days, tab-separated (the glue lines them up with tab stops)."""
+    def row(label, b):
+        return f"{label}\t{b['commands']}\t{b['saved_min']:.0f} min\t{b['billed_min']:.0f} min"
+    return ["\tCommands\tSaved\tBilled", row("Today", rep["today"]), row("7 days", rep["last 7 days"])]
 
 
 def view(status: dict, cfg, rep: dict, now: float, setup=None) -> dict:
-    """Menu item key -> its title (str) or check mark (bool), None hides it; "dimmed" greys out the menu bar icon.
-    Choice items are keyed "<setting>=<value>". setup: a parachute.setup.Setup for the Setup items."""
+    """Menu item key -> its title (str), a (title, right-hand value) pair, or a check mark (bool); None hides it.
+    "status" is status_row; "dimmed" greys out the menu bar icon. setup: a parachute.setup.Setup."""
+    left = 0 if setup is None or status["state"] == "stopped" else setup.steps_left()
+    head, today, week = usage_rows(rep)
     return {
-        "dimmed": status["state"] in ("paused", "stopped", "loading"),
-        "status": status_line(status, now, setup.needs() if setup else (), bool(setup and setup.restart_hint)),
-        "today": stats_line("Today:", rep["today"]),
-        "week": stats_line("7 days:", rep["last 7 days"]),
-        "outside": f"Skydive listening outside Parachute today: {rep['today']['outside_min']:.1f} min",
+        "dimmed": status["state"] in ("paused", "stopped", "loading") or bool(left),
+        "status": status_row(status, cfg, now, setup),
+        "setup": ("Finish Setup…", f"{left} step{'s' * (left != 1)} left") if left else None,
+        "head": None if left else head,
+        "today": None if left else today,
+        "week": None if left else week,
         "paused": status["state"] == "paused",
-        "mic_busy": cfg.skydive.mic_while_busy == "on",
-        "prewarm": cfg.skydive.prewarm,
-        "app_vocab": cfg.stt.app_vocab,
-        "guard": cfg.guard.enabled,
-        "debug": cfg.log.debug,
-        **{f"{key}={v}": _get(cfg, key) == v for key, values in CHOICES.items() for v in values},
-        "wake": f'Wake word: "{cfg.wake.word}"…',
-        **(setup.view() if setup else {}),
+        "delivery": ("Delivery", DELIVERY[cfg.skydive.delivery][0]),
+        **{f"skydive.delivery={v}": cfg.skydive.delivery == v for v in ("voice", "text")},
+        "model": ("Speech Model", model_name(cfg.stt.model)),
+        **{f"stt.model={m}": cfg.stt.model == m for m in MODELS},
     }
 
 
@@ -116,20 +137,23 @@ def set_words(ctl, text: str) -> None:
     change(ctl, "stt.initial_prompt", text)
 
 
-def toggle_app_vocab(ctl) -> bool:
-    on = not ctl.cfg.stt.app_vocab
-    change(ctl, "stt.app_vocab", on)
-    return on
-
-
-def toggle_debug(ctl) -> None:
-    on = not ctl.cfg.log.debug
+def set_debug(ctl, on: bool) -> None:
     change(ctl, "log.debug", on)
     print(DEBUG_LOG[on], flush=True)
 
 
-def toggle_mic_while_busy(ctl) -> None:
-    change(ctl, "skydive.mic_while_busy", "off" if ctl.cfg.skydive.mic_while_busy == "on" else "on")
+def set_model(ctl, model: str) -> None:
+    """The speech model is loaded once, at startup: a new one restarts Parachute, whose status row then shows
+    "Downloading speech model…" or "Loading speech model…". The model already in use does nothing."""
+    if model != ctl.cfg.stt.model:
+        save_and_restart(ctl, {"stt.model": model})
+
+
+def reset_settings(ctl, config_path) -> bool:
+    """Reset all settings: settings.json goes, config.toml's values apply live. True if a restart must finish it."""
+    restart = settings.reset(ctl.cfg, config.load(config_path))
+    ctl.apply_settings()  # "paused" too
+    return restart
 
 
 def parse_list(text: str, key: str) -> list[str]:
@@ -218,24 +242,6 @@ def _alert(text: str, info: str, view=None, buttons=()) -> bool:
         _modal -= 1
 
 
-def _ask(text: str, info: str, *rows, button: str = "Save") -> list[str] | None:
-    """Alert with a labelled text field per (label, value) row: the fields' text, or None on Cancel."""
-    box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 300, 50 * len(rows)))
-    fields = []
-    for i, (label, value) in enumerate(rows):
-        y = 50 * (len(rows) - 1 - i)
-        caption = NSTextField.labelWithString_(label)
-        caption.setFrame_(NSMakeRect(0, y + 28, 300, 18))
-        field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, y + 2, 300, 24))
-        field.setStringValue_(value)
-        box.addSubview_(caption)
-        box.addSubview_(field)
-        fields.append(field)
-    if _alert(text, info, box, (button, "Cancel")):
-        return [str(f.stringValue()) for f in fields]
-    return None
-
-
 def alert_already_running() -> None:
     """A second `parachute app` says so once, then exits."""
     _alert("Parachute is already running", "Find it in the menu bar.")
@@ -267,14 +273,7 @@ def _finished(setup) -> None:
             setup.sys.open(*open_args)
 
 
-def _checkbox(title: str):
-    box = NSButton.checkboxWithTitle_target_action_(title, None, None)
-    box.setState_(1)  # checked by default
-    box.sizeToFit()
-    return box
-
-
-def typed_item(setup) -> tuple[str, bool]:
+def typed_item(setup) -> tuple[tuple[str, str], bool]:
     """The Typed delivery item's label, and whether it's enabled: only a signed build can install the helper."""
     return (DELIVERY["text"], True) if setup.team else (DELIVERY["unsigned"], False)
 
@@ -304,55 +303,67 @@ def _restart(ctl, setup, quit_) -> None:
         ctl.restart()
 
 
-def _guide(setup, word: str, quit_=None) -> None:
-    """The first-run guide's next action (setup.step decides; signed app only). setup.do marks it done before any
-    alert, so a tick while the alert is up never shows it twice. "relaunch" waits until no alert of ours is up."""
+def _guide(setup, quit_=None) -> None:
+    """setup.step()'s next action (G3): "window" opens the setup window (setup.do does it); "relaunch" restarts
+    Parachute for Accessibility, never while one of our alerts is up."""
     action = setup.step()
     if action is None or action == "relaunch" and _modal:
         return
-    setup.do(action)
-    if action == "relaunch":
-        if setup.relaunch_now():
-            quit_()
-        return
-    if action == "welcome":
-        box = _checkbox(LOGIN_BOX) if setup.login_question() else None
-        set_up = _alert(WELCOME_TITLE, welcome_text(setup.welcome_items()), box, ("Set Up", "Later"))
-        setup.answer_welcome(set_up, bool(box.state()) if box is not None else None)
-    elif action == "ask_login":
-        setup.answer_login(_alert(*ASK_LOGIN, buttons=("Open at Login", "Not Now")))
-    elif action == "ready":
-        _alert(*ready_text(word))
+    setup.do(action)  # marked done before anything else: a tick under it never repeats it
+    if action == "relaunch" and setup.relaunch_now():
+        quit_()
 
 
-def _ask_wake_word(ctl) -> None:
-    w = ctl.cfg.wake
-    shown = ", ".join(w.aliases)
-    got = _ask("Wake word", "Letters and spaces, up to 20. Takes effect after Parachute restarts.",
-               ("Wake word", w.word), ("Also accept (comma-separated)", shown), button="Save and restart")
-    if got:
-        _or_alert("Wake word not changed", lambda: set_wake_word(ctl, *got, shown))
+COLOURS = {"green": NSColor.systemGreenColor, "orange": NSColor.systemOrangeColor, "red": NSColor.systemRedColor,
+           "grey": NSColor.tertiaryLabelColor, "blue": NSColor.systemBlueColor}
 
 
-def _ask_stop_phrases(ctl) -> None:
-    got = _ask("Stop phrases", "Say the wake word, then one of these, to stop Skydive.",
-               ("Stop phrases (comma-separated)", ", ".join(ctl.cfg.wake.stop_phrases)))
-    if got:
-        _or_alert("Stop phrases not changed", lambda: set_stop_phrases(ctl, got[0]))
+def _text(s: str, size: float = 13.0, colour=None, bold: bool = False, tabs=()) -> NSMutableAttributedString:
+    """Attributed menu text; tabs: right-aligned tab stops (points) that line up the usage table and right values."""
+    style = NSMutableParagraphStyle.alloc().init()
+    style.setTabStops_([NSTextTab.alloc().initWithTextAlignment_location_options_(NSTextAlignmentRight, x, {})
+                        for x in tabs])
+    font = NSFont.boldSystemFontOfSize_(size) if bold else NSFont.menuFontOfSize_(size)
+    return NSMutableAttributedString.alloc().initWithString_attributes_(s, {
+        NSFontAttributeName: font, NSParagraphStyleAttributeName: style,
+        NSForegroundColorAttributeName: (colour or NSColor.labelColor)()})
 
 
-def _ask_words(ctl) -> None:
-    got = _ask("Words to recognize", "Names and jargon Whisper should spell right, comma-separated.",
-               ("Words", ctl.cfg.stt.initial_prompt))
-    if got:
-        _or_alert("Words not changed", lambda: set_words(ctl, got[0]))
+def _join(*parts) -> NSMutableAttributedString:
+    out = NSMutableAttributedString.alloc().init()
+    for part in parts:
+        out.appendAttributedString_(part)
+    return out
+
+
+def _status_title(title: str, subtitle: str, colour: str) -> NSAttributedString:
+    return _join(_text("● ", colour=COLOURS[colour]), _text(title, bold=True), _text("\n    " + subtitle, 11.5,
+                                                                                    NSColor.secondaryLabelColor))
+
+
+def _right_title(title: str, value: str, colour=None) -> NSAttributedString:
+    return _join(_text(title, colour=colour), _text("\t" + value, 11.5, NSColor.secondaryLabelColor, tabs=(250,)))
+
+
+def _two_line(title: str, note: str) -> NSAttributedString:
+    return _join(_text(title), _text("\n" + note, 11, NSColor.secondaryLabelColor))
+
+
+def _table_row(row: str, header: bool) -> NSAttributedString:
+    tabs = (120, 180, 240)
+    if header:
+        return _text(row.upper(), 9.5, NSColor.tertiaryLabelColor, tabs=tabs)
+    return _text(row, 12, tabs=tabs)
 
 
 def run_menubar(controller, config_path: str, setup) -> None:
     """Take over the main thread with NSApplication; the controller loop and setup's poller must already run in
     other threads."""
+    from parachute import settings_window  # lazy: it imports this module
+
     ctl, app = controller, NSApplication.sharedApplication()
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)  # menu bar only, no Dock icon
+    settings_window.install_edit_menu(app)
     target, items, stats = _Target.alloc().init(), {}, Stats(ctl.cfg.log.ledger)
     target.actions = []
 
@@ -360,89 +371,50 @@ def run_menubar(controller, config_path: str, setup) -> None:
         ctl.shutdown()
         app.terminate_(None)
 
-    def add(menu, key, label, action=None):
-        item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, "act:" if action else None, "")
+    def add(menu, key, label, action=None, shortcut=""):
+        item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, "act:" if action else None, shortcut)
         item.setEnabled_(action is not None)
         if action:
             item.setTarget_(target)
             item.setTag_(len(target.actions))
             target.actions.append(action)
+        if key in SYMBOLS:
+            item.setImage_(NSImage.imageWithSystemSymbolName_accessibilityDescription_(SYMBOLS[key], None))
         menu.addItem_(item)
         items[key] = item
         return item
 
-    def submenu(menu, label):
+    def submenu(menu, key, label):
         sub = NSMenu.alloc().init()
         sub.setAutoenablesItems_(False)
-        add(menu, label, label, None).setEnabled_(True)
-        items[label].setSubmenu_(sub)
+        add(menu, key, label).setEnabled_(True)
+        items[key].setSubmenu_(sub)
         return sub
-
-    def choice(menu, key, value, label):
-        add(menu, f"{key}={value}", label, lambda: change(ctl, key, value))
-
-    def app_vocab():
-        if toggle_app_vocab(ctl):
-            _alert("Learn installed app names", "It can make recognition worse (see README).")
 
     menu = NSMenu.alloc().init()
     menu.setAutoenablesItems_(False)
     sep = NSMenuItem.separatorItem
     add(menu, "status", "")
-    add(menu, "ax", "", setup.allow_accessibility)  # the Setup items: shown only while something is missing
-    add(menu, "mic", "", setup.allow_microphone)
-    add(menu, "install", "", lambda: _confirm("install", setup.install))
-    add(menu, "installing", "")
-    add(menu, "unsigned", "")
-    menu.addItem_(sep())
-    for key in ("today", "week", "outside"):
+    add(menu, "setup", "Finish Setup…", setup.show_window)
+    for key in ("head", "today", "week"):
         add(menu, key, "")
     menu.addItem_(sep())
-    add(menu, "paused", "Pause listening", lambda: change(ctl, "paused", ctl.status()["state"] != "paused"))
-
-    sub = submenu(menu, "Delivery")
-    choice(sub, "skydive.delivery", "voice", DELIVERY["voice"])
-    label, enabled = typed_item(setup)
-    add(sub, "skydive.delivery=text", label, (lambda: choose_typed(ctl, setup)) if enabled else None)
-
-    sub = submenu(menu, "Wake word")
-    add(sub, "wake", "Wake word…", lambda: _ask_wake_word(ctl))
-    add(sub, "stop", "Stop phrases…", lambda: _ask_stop_phrases(ctl))
-
-    sub = submenu(menu, "While Skydive works")
-    add(sub, "mic_busy", "Mic on while Skydive works", lambda: toggle_mic_while_busy(ctl))
-    sub.addItem_(sep())
-    add(sub, "busy_header", "When you say the wake word:")
-    choice(sub, "skydive.busy_wake", "listen", "Turn on its mic (listen)")
-    choice(sub, "skydive.busy_wake", "queue", "Queue my command")
-
-    sub = submenu(menu, "Timing")
-    for key, label in TIMING_LABELS.items():
-        times = submenu(sub, label)
-        for v in settings.TIMINGS[key]:
-            choice(times, key, v, f"{v:g} s")
-
-    sub = submenu(menu, "Speech recognition")
-    choice(sub, "stt.language", "en", "English")
-    choice(sub, "stt.language", "", "Detect automatically")
-    sub.addItem_(sep())
-    add(sub, "words", "Words to recognize…", lambda: _ask_words(ctl))
-    add(sub, "app_vocab", "Learn installed app names", app_vocab)
-
-    add(menu, "prewarm", "Open Skydive early (prewarm)",
-        lambda: change(ctl, "skydive.prewarm", not ctl.cfg.skydive.prewarm))
-    add(menu, "guard", "Mute Skydive if it listens on its own",
-        lambda: change(ctl, "guard.enabled", not ctl.cfg.guard.enabled))
-    add(menu, "login", "Open at login", lambda: _or_alert("Open at login not changed", setup.toggle_login))
-    path = Path(config_path).resolve()
-    add(menu, "edit", "Edit config.toml…", lambda: subprocess.Popen(["open", "-t", str(config.ensure_exists(path))]))
-    add(menu, "log", "Show log", lambda: subprocess.Popen(["open", "-t", str(config.LOG)]))
-    add(menu, "debug", DEBUG_LABEL, lambda: toggle_debug(ctl))
+    add(menu, "paused", "Pause Listening", lambda: change(ctl, "paused", ctl.status()["state"] != "paused"))
+    sub = submenu(menu, "delivery", "Delivery")
+    add(sub, "skydive.delivery=voice", "", lambda: change(ctl, "skydive.delivery", "voice"))
+    items["skydive.delivery=voice"].setAttributedTitle_(_two_line(*DELIVERY["voice"]))
+    typed, enabled = typed_item(setup)
+    add(sub, "skydive.delivery=text", "", (lambda: choose_typed(ctl, setup)) if enabled else None)
+    items["skydive.delivery=text"].setAttributedTitle_(_two_line(*typed))
+    sub = submenu(menu, "model", "Speech Model")
+    for model, label in MODELS.items():
+        add(sub, f"stt.model={model}", label, lambda m=model: set_model(ctl, m))
     menu.addItem_(sep())
-    add(menu, "uninstall", "", lambda: _confirm("uninstall", setup.uninstall))
-    add(menu, "uninstalling", "")
+    add(menu, "settings", "Settings…", lambda: settings_window.show(ctl, setup, config_path), ",")
+    add(menu, "log", "Show Log", lambda: subprocess.Popen(["open", "-t", str(config.LOG)]))
+    menu.addItem_(sep())
     add(menu, "restart", "Restart Parachute", lambda: _restart(ctl, setup, quit_))
-    add(menu, "quit", "Quit Parachute", quit_)
+    add(menu, "quit", "Quit Parachute", quit_, "q")
 
     status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
     status_item.setMenu_(menu)
@@ -454,18 +426,23 @@ def run_menubar(controller, config_path: str, setup) -> None:
 
     def refresh():
         now = time.time()
-        for key, value in view(ctl.status(), ctl.cfg, stats.get(now), now, setup).items():
-            if key == "dimmed":
-                status_item.button().setAppearsDisabled_(value)
-                continue
-            items[key].setHidden_(value is None)
+        v = view(ctl.status(), ctl.cfg, stats.get(now), now, setup)
+        status_item.button().setAppearsDisabled_(v.pop("dimmed"))
+        items["status"].setAttributedTitle_(_status_title(*v.pop("status")))
+        items["paused"].setEnabled_(v["setup"] is None)  # setup needed: nothing to pause yet
+        for key, value in v.items():
+            item = items[key]
+            item.setHidden_(value is None)
             if isinstance(value, bool):
-                items[key].setState_(int(value))
+                item.setState_(int(value))
+            elif isinstance(value, tuple):
+                item.setAttributedTitle_(_right_title(*value, NSColor.systemOrangeColor if key == "setup" else None))
             elif value is not None:
-                items[key].setTitle_(value)
+                item.setAttributedTitle_(_table_row(value, key == "head"))
+        settings_window.refresh()
         _finished(setup)
         _switch_when_installed(ctl, setup)
-        _guide(setup, ctl.cfg.wake.word, quit_)
+        _guide(setup, quit_)
 
     target.refresh = refresh
     _run(refresh)

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from parachute import settings
+from parachute import config, settings
 from parachute.config import STT_MODELS, Config
 
 
@@ -155,3 +155,27 @@ def test_stt_model_takes_exactly_the_two_offered_models(model):
     settings.save("stt.model", model)
     cfg = Config()
     assert settings.apply_overrides(cfg) == {"stt.model": model} and cfg.stt.model == model
+
+
+def test_reset_removes_only_settings_json_and_puts_config_toml_values_back(tmp_path, monkeypatch):
+    home = tmp_path / ".parachute"  # a tmp HOME: the real ~/.parachute is never touched
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(settings, "PATH", home / "settings.json")
+    home.mkdir()
+    (home / "config.toml").write_text("[skydive]\nprewarm = true\n")
+    (home / "ledger.jsonl").write_text("{}\n")
+    settings.save_many({"skydive.prewarm": False, "guard.enabled": False, "paused": True})
+    cfg = config.load(home / "config.toml")
+    settings.apply_overrides(cfg)
+    assert settings.reset(cfg, config.load(home / "config.toml")) is False  # all of them apply live
+    assert sorted(p.name for p in home.iterdir()) == ["config.toml", "ledger.jsonl"]
+    assert (cfg.skydive.prewarm, cfg.guard.enabled) == (True, True)
+    assert settings.reset(cfg, Config()) is False  # no settings.json: nothing to do
+
+
+@pytest.mark.parametrize("key, value", [("wake.word", "jarvis"), ("wake.aliases", ["jarvis"])])
+def test_reset_of_a_startup_only_setting_asks_for_a_restart(key, value):
+    settings.save(key, value)
+    cfg = Config()
+    settings.apply_overrides(cfg)
+    assert settings.reset(cfg, Config()) is True and cfg.wake == Config().wake
