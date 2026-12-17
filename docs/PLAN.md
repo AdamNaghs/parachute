@@ -237,6 +237,22 @@ The natural Skydive experience is talking to it. Keep that, and cut only the lis
 - Auto-extend Whisper's `initial_prompt` with installed app names (`/Applications`, `~/Applications`) at startup.
 - README: recommended Skydive settings (Model speed Default, not Fastest: ~10x the cost per minute; try Action speed Fast) and the recommended Skydive custom instructions text, exactly: "When you've finished a task, stop listening. I'll wake you when I need you again."
 
+### T9: Type commands through a virtual HID keyboard (briefed 2026-12-17)
+Skydive reads only hardware-level keys (§2), so typed delivery goes through Karabiner's DriverKit virtual keyboard.
+- `helpers/keyboard.cpp`: a root LaunchDaemon holding the pqrs client (v9.0.0, commit 361020b). It serves one uid on `/var/run/parachute-keyboard.sock` (0600, getpeereid check) with a line protocol: `PING` / `TYPE <ascii>` / `KEY return|backspace`.
+- `scripts/setup_keyboard.sh` / `uninstall_keyboard.sh` (sudo):
+  - install the pinned driver pkg (sha256 854caad5…) unless Karabiner-Elements or the driver is already present;
+  - activate the driver; the user approves it in System Settings;
+  - copy the helper root-owned to `/Library/Application Support/parachute/`;
+  - bootstrap the daemons.
+  - Uninstall removes the driver only if setup installed it.
+- `send_command`:
+  1. normalize to ASCII and AX-clear the field;
+  2. type the first char and check the field; if it's missing, send Backspace and raise;
+  3. type the rest and require an exact match, otherwise raise without Enter;
+  4. send Return through the helper.
+- Live install and test: the planner with the user. Before setup, stop any manually started Karabiner daemon.
+
 ## 7. Open questions (planner tracks these)
 
 - Is an open/minimized Skydive in Typing mode billed while idle? → user calibration (T5).
