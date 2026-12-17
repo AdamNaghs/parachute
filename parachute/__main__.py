@@ -420,6 +420,16 @@ class DryRun:
 
 
 SOURCE_ONLY = "Typing needs the signed Parachute.app (see README); use --dry-run from source."
+LOCK_WAIT_S = 5.0  # the app: a relaunched Parachute may start before the old one has quit and freed the lock
+
+
+def _take_lock(wait_s: float):
+    """The single-instance lock, retried for up to wait_s; None if another Parachute still holds it."""
+    lock, deadline = config.single_instance(config.LOCK), time.monotonic() + wait_s
+    while lock is None and time.monotonic() < deadline:
+        time.sleep(0.2)
+        lock = config.single_instance(config.LOCK)
+    return lock
 
 
 def _binary() -> str:
@@ -474,7 +484,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.stdout.reconfigure(line_buffering=True)
     if locked and os.environ.pop("PARACHUTE_MODELS", None) is not None:
         print("parachute: ignoring PARACHUTE_MODELS without --dry-run; using the bundled models", flush=True)
-    lock = config.single_instance(config.LOCK)  # held until exit; exec (restart) releases it for the new image
+    lock = _take_lock(LOCK_WAIT_S if cmd == "app" else 0)  # held until exit; exec (restart) releases it too
     if lock is None:
         print("Parachute is already running", file=sys.stderr, flush=True)
         if cmd != "app":
@@ -520,7 +530,7 @@ def main(argv: list[str] | None = None) -> None:
     ctl.thread.start()
     # a dry run never touches the helper's socket or the login item
     setup = Setup(System(), team_id() if bundle else None, NSUserName(), helper=not args.dry_run,
-                  login=bundle and not args.dry_run)
+                  login=bundle and not args.dry_run, relaunch=bundle and not args.dry_run)  # open -n runs it live
     print(f"setup: team {setup.team or 'none (install needs a signed build)'}", flush=True)
     setup.start()
     run_menubar(ctl, cfg_path, setup)  # takes the main thread until Quit

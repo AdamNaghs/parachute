@@ -15,6 +15,8 @@ from parachute import config, ledger, settings, wake
 from parachute.setup import ASK_LOGIN, CONFIRM, LOGIN_BOX, WELCOME_TITLE, outcome, ready_text, welcome_text
 
 ERROR_S = 60  # the status line shows an error this long
+RESTART_TO_FINISH = "Restart Parachute to finish setup"
+_modal = 0  # our alerts open right now (the timer keeps ticking under runModal)
 ICON = Path(__file__).parent / "assets" / "parachute.svg"
 TIMING_LABELS = {
     "capture.end_silence_s": "Pause that ends a command",
@@ -35,9 +37,11 @@ def _error(status: dict, now: float) -> str | None:
     return status["last_error"] if ts is not None and now - ts < ERROR_S else None
 
 
-def status_line(status: dict, now: float, needs: list[str] = ()) -> str:
+def status_line(status: dict, now: float, needs: list[str] = (), restart: bool = False) -> str:
     if status["state"] == "stopped":  # the listener thread died: never expires, never looks like "Listening"
         return f"Stopped: {(status['last_error'] or 'listener stopped')[:60]}. Choose Restart Parachute."
+    if restart:  # Accessibility was granted, but this process couldn't relaunch itself to apply it
+        return RESTART_TO_FINISH
     if needs:
         return f"Setup needed: {', '.join(needs)}"
     if status["state"] == "loading":
@@ -57,7 +61,7 @@ def view(status: dict, cfg, rep: dict, now: float, setup=None) -> dict:
     Choice items are keyed "<setting>=<value>". setup: a parachute.setup.Setup for the Setup items."""
     return {
         "dimmed": status["state"] in ("paused", "stopped", "loading"),
-        "status": status_line(status, now, setup.needs() if setup else ()),
+        "status": status_line(status, now, setup.needs() if setup else (), bool(setup and setup.restart_hint)),
         "today": stats_line("Today:", rep["today"]),
         "week": stats_line("7 days:", rep["last 7 days"]),
         "outside": f"Skydive listening outside Parachute today: {rep['today']['outside_min']:.1f} min",
@@ -190,7 +194,12 @@ def _alert(text: str, info: str, view=None, buttons=()) -> bool:
     for b in buttons:
         alert.addButtonWithTitle_(b)
     NSApplication.sharedApplication().activateIgnoringOtherApps_(True)  # accessory apps' alerts open behind
-    return alert.runModal() == NSAlertFirstButtonReturn
+    global _modal
+    _modal += 1
+    try:
+        return alert.runModal() == NSAlertFirstButtonReturn
+    finally:
+        _modal -= 1
 
 
 def _ask(text: str, info: str, *rows, button: str = "Save") -> list[str] | None:
@@ -249,13 +258,26 @@ def _checkbox(title: str):
     return box
 
 
-def _guide(setup, word: str) -> None:
+def _restart(ctl, setup, quit_) -> None:
+    """Restart Parachute: in the app (not a dry run) a new process via open -n, so it also picks up permissions
+    granted since launch; otherwise, or if that can't start, the same command again via exec."""
+    if setup.can_relaunch and setup.sys.relaunch():
+        quit_()
+    else:
+        ctl.restart()
+
+
+def _guide(setup, word: str, quit_=None) -> None:
     """The first-run guide's next action (setup.step decides; signed app only). setup.do marks it done before any
-    alert, so a tick while the alert is up never shows it twice."""
+    alert, so a tick while the alert is up never shows it twice. "relaunch" waits until no alert of ours is up."""
     action = setup.step()
-    if action is None:
+    if action is None or action == "relaunch" and _modal:
         return
     setup.do(action)
+    if action == "relaunch":
+        if setup.relaunch_now():
+            quit_()
+        return
     if action == "welcome":
         box = _checkbox(LOGIN_BOX) if setup.login_question() else None
         set_up = _alert(WELCOME_TITLE, welcome_text(setup.welcome_items()), box, ("Set Up", "Later"))
@@ -376,7 +398,7 @@ def run_menubar(controller, config_path: str, setup) -> None:
     menu.addItem_(sep())
     add(menu, "uninstall", "", lambda: _confirm("uninstall", setup.uninstall))
     add(menu, "uninstalling", "")
-    add(menu, "restart", "Restart Parachute", ctl.restart)
+    add(menu, "restart", "Restart Parachute", lambda: _restart(ctl, setup, quit_))
     add(menu, "quit", "Quit Parachute", quit_)
 
     status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
@@ -399,7 +421,7 @@ def run_menubar(controller, config_path: str, setup) -> None:
             elif value is not None:
                 items[key].setTitle_(value)
         _finished(setup)
-        _guide(setup, ctl.cfg.wake.word)
+        _guide(setup, ctl.cfg.wake.word, quit_)
 
     target.refresh = refresh
     _run(refresh)

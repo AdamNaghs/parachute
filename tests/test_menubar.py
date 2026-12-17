@@ -256,6 +256,8 @@ def test_menu_actions_and_timer_errors_are_logged_not_raised(capsys):
 class FakeSetup:
     """Stands in for parachute.setup.Setup (its own tests cover it): what's missing, a finished job, `open`."""
 
+    restart_hint = False
+
     def __init__(self, needs=(), done=None):
         self._needs, self.done, self.opened = list(needs), done, []
         self.sys = SimpleNamespace(open=lambda *args: self.opened.append(args))
@@ -411,3 +413,66 @@ def test_guide_steps_run_without_an_alert(monkeypatch):
     for _ in range(4):
         menubar._guide(g, "computah")
     assert g.calls == [("do", "mic"), ("do", "ax"), ("do", "helper")]
+
+
+
+def test_couldnt_relaunch_asks_for_a_restart_below_stopped_only(tmp_path):
+    s = FakeSetup(["keyboard helper"])
+    s.restart_hint = True
+    rep = ledger.report(str(tmp_path / "none.jsonl"), NOW)
+    assert menubar.view(FakeController().status(), FakeController().cfg, rep, NOW, s)["status"] == (
+        "Restart Parachute to finish setup")
+    stopped = FakeController(state="stopped", last_error="mic error")
+    assert menubar.view(stopped.status(), stopped.cfg, rep, NOW, s)["status"].startswith("Stopped:")
+
+
+@pytest.mark.parametrize("can, spawned, calls", [
+    (True, True, ["relaunch", "quit"]),  # the app: a new process, then a normal quit
+    (True, False, ["relaunch", "execv"]),  # no .app bundle after all: exec as before
+    (False, None, ["execv"]),  # source run or dry run: never open -n
+])
+def test_restart_relaunches_only_the_app_and_otherwise_execs(can, spawned, calls):
+    got = []
+    s = SimpleNamespace(can_relaunch=can, sys=SimpleNamespace(relaunch=lambda: got.append("relaunch") or spawned))
+    menubar._restart(SimpleNamespace(restart=lambda: got.append("execv")), s, lambda: got.append("quit"))
+    assert got == calls
+
+
+class FakeRelaunch(FakeGuide):
+    def __init__(self, spawned=True):
+        super().__init__(["relaunch"])
+        self.spawned = spawned
+
+    def relaunch_now(self):
+        self.calls.append("relaunch_now")
+        return self.spawned
+
+
+@pytest.mark.parametrize("spawned", [True, False])
+def test_relaunch_quits_only_once_started_and_never_under_an_alert(spawned, monkeypatch):
+    quits = []
+    g = FakeRelaunch(spawned)
+    monkeypatch.setattr(menubar, "_modal", 1)  # one of our alerts is up: wait
+    menubar._guide(g, "computah", lambda: quits.append(1))
+    assert g.calls == [] and quits == []
+    monkeypatch.setattr(menubar, "_modal", 0)
+    menubar._guide(g, "computah", lambda: quits.append(1))
+    assert g.calls == [("do", "relaunch"), "relaunch_now"] and quits == ([1] if spawned else [])
+
+
+def test_the_alert_counter_drops_back_when_the_alert_closes(monkeypatch):
+    seen = []
+
+    class Alert:
+        def __getattr__(self, name):
+            return lambda *a: None
+
+        def runModal(self):
+            seen.append(menubar._modal)
+            raise RuntimeError("closed oddly")
+
+    monkeypatch.setattr(menubar, "NSAlert", SimpleNamespace(alloc=lambda: SimpleNamespace(init=lambda: Alert())))
+    monkeypatch.setattr(menubar, "NSApplication", SimpleNamespace(sharedApplication=lambda: Alert()))
+    with pytest.raises(RuntimeError):
+        menubar._alert("t", "i")
+    assert seen == [1] and menubar._modal == 0

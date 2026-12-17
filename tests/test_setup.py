@@ -23,7 +23,7 @@ class FakeSystem:
     def __init__(self, trusted=True, mic=AUTHORIZED, helper=True, login=0, out="EXIT:0", err=""):
         self.is_trusted, self.mic_status, self.helper, self.status = trusted, mic, helper, login
         self.out, self.err, self.calls = out, err, []
-        self.after_register, self.driver = LOGIN_ENABLED, False
+        self.after_register, self.driver, self.spawns = LOGIN_ENABLED, False, True
 
     def trusted(self):
         return self.is_trusted
@@ -62,9 +62,13 @@ class FakeSystem:
     def open(self, *args):
         self.calls.append(("open", *args))
 
+    def relaunch(self):
+        self.calls.append("relaunch")
+        return self.spawns
 
-def make(team=TEAM, ping=True, login=False, **system):
-    s = setup.Setup(FakeSystem(**system), team, USER, helper=ping, login=login)
+
+def make(team=TEAM, ping=True, login=False, relaunch=False, **system):
+    s = setup.Setup(FakeSystem(**system), team, USER, helper=ping, login=login, relaunch=relaunch)
     s.spawn = lambda fn, *args: fn(*args)  # jobs run inline
     return s
 
@@ -497,3 +501,150 @@ def test_open_at_login_failing_or_waiting_logs_and_never_opens_settings(capsys):
     t.poll(0)
     tick(t, (True, True))
     assert "Open at login failed: Operation not permitted" in capsys.readouterr().out and tick(t) == "ax"
+
+
+# P1c: a process that gains Accessibility stays blind to other apps until relaunched
+
+
+def app(**system):
+    """The signed app, not a dry run: it may relaunch."""
+    return make(relaunch=True, **system)
+
+
+def test_gaining_accessibility_relaunches_once_and_never_again_in_this_process(capsys):
+    s = app(trusted=False)
+    s.poll(0)
+    assert s.step() == "welcome"
+    s.do("welcome")
+    s.answer_welcome(False, None)  # Later: the menu's Allow Accessibility… counts the same
+    s.sys.is_trusted = True
+    s.poll(3)
+    assert tick(s) == "relaunch" and s.relaunch_now() and s.sys.calls.count("relaunch") == 1
+    assert "setup: relaunching to apply Accessibility" in capsys.readouterr().out
+    for now in (6, 9):
+        s.poll(now)
+        assert s.step() is None
+    s.sys.is_trusted = False  # revoked and granted again: still never a second relaunch in this process
+    s.poll(12)
+    s.sys.is_trusted = True
+    s.poll(15)
+    assert s.step() is None and s.sys.calls.count("relaunch") == 1
+
+
+def test_a_process_that_starts_trusted_never_relaunches():
+    s = app(helper=False)
+    for now in (0, 3, 6):
+        s.poll(now)
+    tick(s, (False, None))
+    assert s.step() is None and "relaunch" not in s.sys.calls
+
+
+@pytest.mark.parametrize("team, ping, relaunch", [(TEAM, False, False), (None, True, False), (TEAM, True, False)])
+def test_a_dry_run_or_source_run_never_relaunches(team, ping, relaunch):
+    s = make(team=team, ping=ping, relaunch=relaunch, trusted=False)
+    s.poll(0)
+    s.offer = None
+    s.sys.is_trusted = True
+    s.poll(3)
+    assert s.step() is None and not s.relaunch_due
+
+
+def test_relaunch_waits_for_a_running_install():
+    s = app(trusted=False)
+    s.poll(0)
+    s.offer = None
+    s.job = "install"
+    s.sys.is_trusted = True
+    s.poll(3)
+    assert s.step() is None
+    s.job = None
+    assert s.step() == "relaunch"
+
+
+def guide_at_ax(**system):
+    s = app(trusted=False, helper=False, **system)
+    s.poll(0)
+    tick(s, (True, None))  # Set Up
+    assert tick(s) == "ax"
+    s.sys.is_trusted = True
+    s.poll(3)
+    assert tick(s) == "relaunch"
+    return s
+
+
+def test_a_relaunch_mid_guide_continues_it_without_the_welcome():
+    s = guide_at_ax(out="Done.\nEXIT:0")
+    assert s.relaunch_now() and float(s.guide_marker.read_text()) > 0
+    new = app(helper=False, out="Done.\nEXIT:0")  # the new process: same HOME, trusted from the start
+    new.poll(0)
+    assert new.offer is None and new.guiding and tick(new) == "helper"  # no welcome, no second relaunch
+    new.sys.helper = True
+    new.poll(3)
+    assert tick(new) == "ready" and not new.guide_marker.exists()  # the guide's end deletes the marker
+
+
+def test_a_relaunch_outside_the_guide_leaves_no_marker():
+    s = app(trusted=False, helper=False)
+    s.poll(0)
+    tick(s, (False, None))  # Later
+    s.sys.is_trusted = True
+    s.poll(3)
+    assert tick(s) == "relaunch" and s.relaunch_now() and not s.guide_marker.exists()
+    new = app(helper=False)
+    new.poll(0)
+    assert new.step() == "welcome"
+
+
+@pytest.mark.parametrize("content", ["{old}\n", "not a time\n", "{future}\n"])
+def test_a_stale_or_unreadable_marker_is_deleted_and_the_welcome_asks_again(content):
+    s = app(helper=False)
+    s.guide_marker.parent.mkdir(parents=True, exist_ok=True)
+    now = setup.time.time()
+    s.guide_marker.write_text(content.format(old=now - setup.RESUME_S - 1, future=now + 3600))
+    s.poll(0)
+    assert s.step() == "welcome" and not s.guiding and not s.guide_marker.exists()
+
+
+def resumed(**system):
+    s = app(helper=False, **system)
+    s.guide_marker.parent.mkdir(parents=True, exist_ok=True)
+    s.guide_marker.write_text(f"{setup.time.time()}\n")
+    s.poll(0)
+    assert s.guiding and s.offer is None
+    return s
+
+
+@pytest.mark.parametrize("out", ["User canceled.\nEXIT:-128", "no network\nEXIT:1"])
+def test_cancel_or_a_failure_in_a_resumed_guide_deletes_the_marker(out):
+    s = resumed(out=out)
+    assert tick(s) == "helper" and not s.guiding and not s.guide_marker.exists()
+
+
+def test_later_deletes_the_marker():
+    s = app(trusted=False)
+    s.poll(0)
+    s.guide_marker.parent.mkdir(parents=True, exist_ok=True)
+    s.guide_marker.write_text(f"{setup.time.time()}\n")
+    tick(s, (False, None))  # Later
+    assert not s.guide_marker.exists()
+
+
+def test_when_the_relaunch_cant_start_the_status_line_asks_for_a_restart():
+    s = guide_at_ax()
+    s.sys.spawns = False
+    assert not s.relaunch_now() and s.restart_hint and not s.guide_marker.exists()
+    assert s.step() == "helper"  # the guide goes on here; still at most one relaunch per process
+
+
+def test_relaunch_passes_the_bundle_as_an_argument_and_detaches(monkeypatch, capsys):
+    spawned = []
+    monkeypatch.setattr(setup.subprocess, "Popen", lambda argv, **kw: spawned.append((argv, kw)))
+    bundle = "/Applications/Parachute.app"
+    assert setup.relaunch(bundle)
+    (argv, kw), = spawned
+    assert argv == ["/bin/sh", "-c", 'sleep 1; exec /usr/bin/open -n "$0"', bundle]
+    assert kw["start_new_session"] and kw["close_fds"]
+    assert kw["stdin"] == kw["stdout"] == kw["stderr"] == subprocess.DEVNULL
+    for odd in ("/usr/local/bin", "/Applications/Parachute.app/Contents/MacOS", ""):
+        assert not setup.relaunch(odd)
+    assert len(spawned) == 1 and "not relaunching" in capsys.readouterr().out
