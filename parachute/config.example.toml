@@ -20,7 +20,7 @@ followup_wait_s = 5.0                   # after "Computah" alone and its chime, 
 max_command_s = 15.0
 
 [skydive]
-delivery = "text"                       # text: we type your command (no listening billed). voice: see docs/PLAN.md T7
+delivery = "voice"                      # voice: Skydive hears your command itself (no keyboard helper needed). text: Parachute types it (needs the keyboard helper; bills a few seconds less)
 end_action = "minimize_verified"        # minimize | minimize_verified | quit
 idle_timeout_s = 8.0                    # end the session if Skydive never looks busy this long after your command
 done_grace_s = 3.0                      # end the session this long after Skydive stops working
