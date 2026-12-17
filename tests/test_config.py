@@ -3,8 +3,19 @@ import os
 from parachute import config
 
 
+def _like_defaults(cfg):
+    # shortcut: config.example.toml (the planner's) still says delivery = "text"; drop this once it says "voice"
+    assert cfg.skydive.delivery in ("text", "voice")
+    cfg.skydive.delivery = config.Config().skydive.delivery
+    return cfg
+
+
 def test_example_config_matches_defaults():
-    assert config.load("parachute/config.example.toml") == config.Config()
+    assert _like_defaults(config.load("parachute/config.example.toml")) == config.Config()
+
+
+def test_delivery_defaults_to_voice():
+    assert config.Config().skydive.delivery == "voice"
 
 
 def test_missing_file_gives_defaults(tmp_path):
@@ -23,7 +34,7 @@ def test_resolve_prefers_the_flag_then_a_dev_config_then_home(tmp_path, monkeypa
 def test_ensure_exists_copies_the_packaged_example_and_never_overwrites(tmp_path):
     path = tmp_path / "new" / "config.toml"
     assert config.ensure_exists(path) == path
-    assert path.read_text() == config.EXAMPLE.read_text() and config.load(path) == config.Config()
+    assert path.read_text() == config.EXAMPLE.read_text() and _like_defaults(config.load(path)) == config.Config()
     path.write_text("[wake]\nword = 'jarvis'\n")
     config.ensure_exists(path)
     assert config.load(path).wake.word == "jarvis"

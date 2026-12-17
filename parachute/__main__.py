@@ -12,8 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
+import numpy as np
+
 from parachute import config, keyboard, settings, skydive
-from parachute.audio import Mic, Vad, record_utterance, wait_for_speech
+from parachute.audio import SAMPLE_RATE, Mic, Vad, record_utterance, wait_for_speech
 from parachute.ledger import Ledger, report
 from parachute.wake import WakeSpotter, parse_command
 
@@ -34,6 +36,9 @@ class Controller:
     If an answer or question is drawn on screen when it's done, the panel stays up until reply_linger_s after the
     task ended (so max(done_grace_s, reply_linger_s) in all; less if the overlay goes; a wake word cancels it). If end_session reports "busy" (Skydive ignores Control+Space
     while busy), that counts as busy just now: the session stays ACTIVE and the done rule ends it later.
+
+    delivery = "voice" (the default): after the wake word Skydive opens with its mic on, a chime says "talk", and
+    Skydive is muted the moment the local VAD hears the end of speech; nothing is typed.
 
     Every POLL_S it also polls Skydive's mic: counts listening seconds and runs the guard. Skydive errors are
     logged and never stop the daemon.
@@ -57,6 +62,7 @@ class Controller:
         self.held = None  # busy_wake "queue": the command to send when Skydive is done (memory only, never logged)
         self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
+        self.voice_window = False  # delivery=voice: from our ensure_voice to our mute, Skydive listening is ours
         self.voiced = False  # we turned Skydive's mic on in this session: the guard leaves it, _end turns it off
         self.bad_mode_logged = False
         self.mic_s_session = self.mic_s_outside = 0.0
@@ -159,6 +165,11 @@ class Controller:
         self.linger_until = None  # never hide the reply while the user may be answering it
         sky_busy = self.sky.busy()  # in our session or not: a busy Skydive is never opened, focused or typed into
         busy = sky_busy and self.cfg.skydive.busy_wake  # "listen" | "queue" | falsy
+        voice = self._voice()
+        if busy == "queue" and voice:  # audio can't be queued: Skydive hears the follow-up now, as with "listen"
+            busy = "listen"
+        if voice and not sky_busy:
+            return self._voice_wake(w)
         if busy == "listen":  # open Skydive's mic now, while the user is still talking
             was_on = False
             try:  # ensure_voice would Control+Space a hidden panel: never while busy
@@ -213,11 +224,99 @@ class Controller:
             return self._end("stop")
         if busy == "listen":  # Skydive heard it by voice: typing it too would deliver it twice
             return
+        if busy == "queue" and voice:  # Skydive couldn't listen and a spoken command can't be typed: dropped
+            self.ledger.log("busy_dropped", **self._adopt())
+            return
         if busy == "queue":  # sent when the done rule fires; a newer command replaces it
             self.held = cmd
             self.ledger.log("queued", **self._adopt())
             return
         self._command(cmd, times, warm, warm_at)
+
+    def _voice(self) -> bool:
+        return getattr(self.cfg.skydive, "delivery", "voice") != "text"
+
+    def _voice_wake(self, w) -> None:
+        """delivery=voice, Skydive not busy: open it, turn its mic on, chime, let the user talk to Skydive itself, and
+        mute it the moment the local VAD hears the end of speech. Whisper still reads the audio, for stop phrases."""
+        t_wake, step = self.clock(), "open"
+        try:
+            if not self.active:
+                self.active, self.session_start = True, t_wake
+                self._flush_mic()
+            if not self.sky.is_visible():
+                self.sky.open()
+            step = "ensure_composer"
+            if not self.sky.ensure_composer():  # the voice pill that won't expand: no controls to press
+                raise skydive.NoComposer()
+            step = "ensure_voice"
+            if not self.sky.ensure_voice():
+                raise RuntimeError("Skydive didn't start listening")
+        except (RuntimeError, PermissionError) as e:
+            self._error(step, e)
+            return self._end("error")  # the fail-safe checks Skydive isn't left listening
+        t_listen, self.voice_window = self.clock(), True
+        self.chime()
+        audio, overlap_s, heard = self._voice_capture(t_listen - t_wake)
+        self._voice_mute()
+        listen_s = round(self.clock() - t_listen, 2)
+        self.billed_s += listen_s  # no poll runs inside the window: count Skydive's listening here
+        self.mic_s_session += listen_s
+        self.last_poll = self.clock()
+        if not heard:
+            self.ledger.log("voice_no_speech", voice_listen_s=listen_s, voice_overlap_s=overlap_s)
+            if not overlap_s:  # nothing said at all: back to listening for the wake word
+                return self._end("no_speech")
+        self.last_speech = self.heard_at = self.clock()
+        text = self.stt.transcribe(audio)
+        self.stt_s = self.clock() - self.heard_at
+        parsed = parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
+        if parsed and parsed[0] == "stop":
+            try:
+                self.sky.stop_task()
+            except (RuntimeError, PermissionError) as e:
+                self._error("stop_task", e)
+            return self._end("stop")
+        if not heard:  # said in one breath before Skydive listened: it missed it
+            return self._end("no_speech")
+        self.last_command, self.busy_seen = self.clock(), False
+        if parsed and parsed[0] == "command":
+            self.ledger.log("command", text=parsed[1], delivery="voice", voice_listen_s=listen_s,
+                            voice_overlap_s=overlap_s, stt_s=round(self.stt_s, 2))
+        else:  # Skydive heard it and decides; the done/idle rule ends the session
+            self.ledger.log("voice_unparsed", voice_listen_s=listen_s, voice_overlap_s=overlap_s)
+
+    def _voice_capture(self, listen_at: float):
+        """Read the mic from the wake word on (blocks queue up while Skydive opens). listen_at: seconds of audio after
+        the wake word when Skydive started listening. Ends at end_silence_s after speech Skydive heard, or
+        followup_wait_s after it started listening with none. Returns (audio, overlap_s, heard): overlap_s is the
+        speech that came before Skydive listened (a one-breath command), heard is speech after it did."""
+        c = self.cfg.capture
+        out, t, overlap, silent, heard = [self.mic.lookback()], 0.0, 0.0, 0.0, False
+        for block in self.mic.blocks():
+            out.append(block)
+            dt = len(block) / SAMPLE_RATE
+            t += dt
+            speech = self.vad.is_speech(block)
+            if speech and t <= listen_at:
+                overlap += dt
+            heard = heard or (speech and t > listen_at)
+            silent = 0.0 if speech else silent + dt
+            waited = t - listen_at + 1e-6  # 1e-6: summed block lengths fall just short of round numbers
+            if (heard and silent + 1e-6 >= c.end_silence_s) or (not heard and waited >= c.followup_wait_s) \
+                    or waited >= c.max_command_s:
+                break
+        return np.concatenate(out), round(overlap, 2), heard
+
+    def _voice_mute(self) -> None:
+        """AXPress Mute right away (probe C: Skydive still answers when muted at the end of speech)."""
+        try:
+            if self.sky.ensure_typing():
+                self.we_muted = True
+        except (RuntimeError, PermissionError) as e:
+            self._error("mute", e)
+        finally:
+            self.voice_window = False
 
     def _adopt(self) -> dict:
         """A busy Skydive outside our session (a task the user started by hand) that we just turned the mic on for,
@@ -378,7 +477,7 @@ class Controller:
         # Listening while Skydive works costs nothing extra and keeps voice redirects, so never mute then.
         # max(.., last_guard): wait a full silent period between presses so the guard can't flip-flop.
         # Never mute a mic we turned on in this session (mic_while_busy / busy_wake listen): _end turns it off.
-        if (on and not busy and not (self.active and self.voiced) and g.enabled
+        if (on and not busy and not (self.active and self.voiced) and not self.voice_window and g.enabled
                 and now - max(self.last_speech, self.last_guard) >= g.silent_listen_s):
             try:
                 ok = self.sky.ensure_typing()
@@ -408,7 +507,7 @@ class DryRun:
     """Wraps the skydive module: reads pass through, actions are printed instead of performed."""
 
     READS = {"is_running", "is_visible", "mic_active", "busy", "state", "reply_on_screen", "last_send"}
-    RESULTS = {"ensure_typing": True, "ensure_voice": True, "end_session": "dry-run"}
+    RESULTS = {"ensure_typing": True, "ensure_voice": True, "ensure_composer": True, "end_session": "dry-run"}
 
     def __getattr__(self, name):
         if name in self.READS:
@@ -492,7 +591,10 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(1)  # an int code: Briefcase's stub shows its crash dialog for a SystemExit message, not for this
         from parachute.menubar import alert_already_running
         return alert_already_running()  # then a normal exit 0: no crash dialog
-    if not bundle and not args.dry_run:  # UX only, the helper enforces: it refuses all but /Applications/Parachute.app
+    toml_wake = copy.deepcopy(cfg.wake)
+    overrides = settings.apply_overrides(cfg)  # menu bar settings.json over config.toml, before anything uses cfg
+    typed = cfg.skydive.delivery == "text"  # voice (the default) never uses the keyboard helper
+    if typed and not bundle and not args.dry_run:  # UX only, the helper enforces: it refuses all but Parachute.app
         try:
             keyboard.ping()
         except RuntimeError:  # refused or not installed: say it once, before anything opens Skydive
@@ -501,8 +603,6 @@ def main(argv: list[str] | None = None) -> None:
 
     from parachute.stt import Transcriber, load_message  # lazy: loads MLX, not needed for `report`
 
-    toml_wake = copy.deepcopy(cfg.wake)
-    overrides = settings.apply_overrides(cfg)  # menu bar settings.json over config.toml, before anything uses cfg
     try:  # built first: one tokenization (and one "skipped" line per bad alias) per startup
         spotter = WakeSpotter(cfg.wake)
     except ValueError:  # keyword_lines: nothing tokenizes
@@ -530,7 +630,7 @@ def main(argv: list[str] | None = None) -> None:
     ctl.thread = threading.Thread(target=ctl.warm_then_run, args=(banner,), name="parachute-loop", daemon=True)
     ctl.thread.start()
     # a dry run never touches the helper's socket or the login item
-    setup = Setup(System(), team_id() if bundle else None, NSUserName(), helper=not args.dry_run,
+    setup = Setup(System(), team_id() if bundle else None, NSUserName(), helper=typed and not args.dry_run,
                   login=bundle and not args.dry_run, relaunch=bundle and not args.dry_run)  # open -n runs it live
     print(f"setup: team {setup.team or 'none (install needs a signed build)'}", flush=True)
     setup.start()

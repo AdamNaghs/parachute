@@ -39,7 +39,7 @@ class Capture:
 
 @dataclass
 class Skydive:
-    delivery: str = "text"
+    delivery: str = "voice"  # voice: Skydive hears your command (no keyboard helper); text: typed via the helper
     end_action: str = "minimize_verified"
     idle_timeout_s: float = 8.0  # end if Skydive never looks busy this long after the command (trivial answers never do)
     done_grace_s: float = 3.0  # end this long after Skydive stops looking busy ('Working' or its on-screen agent cursor)

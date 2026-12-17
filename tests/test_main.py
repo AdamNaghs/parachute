@@ -103,6 +103,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "parse_command", fake_parse)
     cfg = Config()
     cfg.skydive.prewarm = False  # tests below the prewarm section cover the plain flow
+    cfg.skydive.delivery = "text"  # the typed flow; the voice tests (delivery = "voice", the default) set it back
     clock, sky, spotter, stt = Clock(), Sky(), Spotter(), Stt()
     stt.sky = sky
     path = tmp_path / "ledger.jsonl"
@@ -1044,9 +1045,11 @@ def test_restart_reexecs_the_same_command(env, monkeypatch):
     assert execs == [(m.sys.executable, [m.sys.executable, "-m", "parachute", "app", "--config", "c.toml"])]
 
 
+@pytest.mark.parametrize("delivery", ["text", "voice"])
 @pytest.mark.parametrize("cmd, extra, bundle", [("run", [], False), ("app", [], False), ("app", ["--dry-run"], False),
                                                  ("app", [], True), ("app", ["--dry-run"], True)])
-def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, monkeypatch, cmd, extra, bundle):
+def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, monkeypatch, cmd, extra, bundle,
+                                                                     delivery):
     import types
 
     import parachute.menubar as menubar
@@ -1072,7 +1075,8 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
         def is_alive(self):
             return True
     monkeypatch.setattr(m.threading, "Thread", Thread)
-    monkeypatch.setattr(keyboard, "ping", lambda: "OK ready")  # a helper that serves this source run
+    monkeypatch.setattr(keyboard, "ping", (lambda: "OK ready") if delivery == "text" else (
+        lambda: pytest.fail("voice delivery never needs the keyboard helper")))  # a helper serving this source run
 
     class Setup:  # fake: no AX, microphone or helper socket calls
         def __init__(self, system, team, user, helper, login, relaunch):
@@ -1088,14 +1092,14 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
     monkeypatch.setattr(menubar, "run_menubar", lambda ctl, path, setup: calls.append(("menubar", ctl, path)))
     settings.save("wake.word", "Jarvis")
     settings.save("paused", True)
-    (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
+    (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n[skydive]\ndelivery = "{delivery}"\n')
     m.main([cmd, *extra, *(["--config", str(tmp_path / "c.toml")] if extra else [])])  # else HOME_CONFIG
     assert words == ["Jarvis"]  # settings.json applied before the spotter is built
     if cmd == "run":  # headless, as before
         assert calls == [("run", threading.main_thread())]
         return
     ctl = calls[4][1]
-    helper = not extra  # a dry run never pings the helper; outside Parachute.app no team and no login item
+    helper = not extra and delivery == "text"  # a dry run or voice never pings the helper; outside the app no team
     live_app = bundle and not extra  # only it may relaunch: open -n starts the app with no arguments, so live
     assert calls == [("thread", True), "start", ("setup", "ABCDE12345" if bundle else None, helper, live_app, live_app),
                      "setup.start", ("menubar", ctl, tmp_path / "c.toml")]
@@ -1377,6 +1381,13 @@ def test_a_dry_run_never_reaches_the_keyboard_helper(env, monkeypatch, capsys):
 
 # --- source runs: the strict helper serves only the signed /Applications/Parachute.app ---
 
+def test_a_voice_source_run_never_pings_the_helper(monkeypatch):
+    monkeypatch.setattr(keyboard, "ping", lambda *a: pytest.fail("voice delivery pinged the keyboard helper"))
+    monkeypatch.setitem(sys.modules, "parachute.stt", None)  # main went on past the helper check to load Whisper
+    with pytest.raises(ImportError):
+        m.main(["run"])  # HOME_CONFIG doesn't exist: defaults, delivery = "voice"
+
+
 @pytest.mark.parametrize("refusal", ["ERR peer_not_parachute", "no socket"])
 def test_a_source_run_the_helper_refuses_says_so_once_and_stops(refusal, tmp_path, monkeypatch, capsys):
     pings = []
@@ -1387,6 +1398,7 @@ def test_a_source_run_the_helper_refuses_says_so_once_and_stops(refusal, tmp_pat
     if refusal != "no socket":  # else the real client, against conftest's missing socket path
         monkeypatch.setattr(keyboard, "ping", refuse)
     monkeypatch.setitem(sys.modules, "parachute.stt", None)  # importing it would mean main went on
+    (tmp_path / "c.toml").write_text('[skydive]\ndelivery = "text"\n')  # HOME_CONFIG: typed delivery needs it
     with pytest.raises(SystemExit) as exit_:
         m.main(["run"])
     assert exit_.value.code == 1 and len(pings) == (refusal != "no socket")  # one ping, no retry
@@ -1432,3 +1444,134 @@ def test_idle_reply_lingers_from_when_the_idle_rule_fires(env):
     while env.ctl.active and env.clock.t < start + 40:
         poll(env)
     assert ended(env)[-1]["end_reason"] == "idle" and env.clock.t == start + 8 + 10
+
+
+# --- delivery = "voice" (N2a): Skydive hears the command; the keyboard helper is never used
+
+
+class ScriptMic:
+    """0.1 s blocks after the wake word, loud (speech) or silent; reading one advances the clock by its length."""
+
+    def __init__(self, env, script):
+        self.env, self.script, self.read = env, list(script), 0
+
+    def lookback(self):
+        return np.zeros(1600, np.float32)
+
+    def drain(self):
+        pass
+
+    def blocks(self):
+        for v in self.script:
+            self.env.clock.t += 0.1
+            self.read += 1
+            yield np.full(1600, v, np.float32)
+
+
+@pytest.fixture
+def voice(env, monkeypatch):
+    env.cfg.skydive.delivery = "voice"
+    env.ctl.vad = LoudVad()
+    env.ctl.chime = lambda: env.sky.calls.append(("chime",))
+    for name in ("ping", "type_text", "key"):
+        monkeypatch.setattr(keyboard, name, lambda *a, name=name: pytest.fail(f"voice mode called keyboard.{name}"))
+
+    def ensure_voice():
+        env.sky.calls.append(("ensure_voice",))
+        env.sky.mic = True
+        return True
+
+    def ensure_typing():  # our mute: records how much audio had been read when it came
+        env.sky.calls.append(("ensure_typing", getattr(env.ctl.mic, "read", None)))
+        env.sky.mic = False
+        return True
+    env.sky.ensure_voice, env.sky.ensure_typing = ensure_voice, ensure_typing
+
+    def run(text, script):
+        env.ctl.mic = ScriptMic(env, script)
+        env.say(*([text] if text else []))
+        return env.ctl.mic
+    env.run = run
+    return env
+
+
+VOICE_SPEECH = [0] * 5 + [1] * 10 + [0] * 10  # 0.5 s pause after the chime, 1 s of speech, then silence
+
+
+def test_voice_opens_listens_chimes_then_mutes_at_the_end_of_speech(voice):
+    voice.run("Computah, open Safari", VOICE_SPEECH)
+    end = 5 + 10 + int(voice.cfg.capture.end_silence_s * 10)  # muted the moment the VAD heard end_silence_s
+    assert voice.sky.calls == [("open",), ("ensure_composer",), ("ensure_voice",), ("chime",), ("ensure_typing", end)]
+    cmd = voice.events()[-1]
+    assert cmd["event"] == "command" and cmd["text"] == "open Safari" and cmd["delivery"] == "voice"
+    assert cmd["voice_listen_s"] == pytest.approx(end / 10) and cmd["voice_overlap_s"] == 0.0
+    assert voice.ctl.active and not voice.sky.mic and not voice.ctl.voice_window
+    assert voice.ctl.billed_s == voice.ctl.mic_s_session == pytest.approx(end / 10)  # billed: Skydive listened
+
+
+def test_voice_no_speech_mutes_and_ends(voice):
+    voice.run(None, [0] * 80)
+    wait = int(voice.cfg.capture.followup_wait_s * 10)
+    assert voice.sky.calls[-3:] == [("chime",), ("ensure_typing", wait), ("end_session", "minimize_verified")]
+    ev = voice.events()
+    assert {"event": "voice_no_speech", "voice_overlap_s": 0.0}.items() <= ev[-2].items()
+    assert ev[-1]["end_reason"] == "no_speech" and not voice.ctl.active and not voice.sky.mic
+
+
+def test_voice_stop_phrase_still_stops(voice):
+    voice.ctl.active = True
+    voice.run("Computah stop", VOICE_SPEECH)
+    assert names(voice.sky)[-3:] == ["ensure_typing", "stop_task", "end_session"]
+    assert ended(voice)[-1]["end_reason"] == "stop"
+
+
+def test_voice_one_breath_logs_the_overlap(voice):
+    def ensure_voice():  # Skydive's mic opens 0.5 s after the wake word, mid-sentence
+        voice.sky.calls.append(("ensure_voice",))
+        voice.clock.t += 0.5
+        return True
+    voice.sky.ensure_voice = ensure_voice
+    voice.run("Computah, open Safari", [1] * 12 + [0] * 10)
+    cmd = voice.events()[-1]
+    assert cmd["event"] == "command" and cmd["voice_overlap_s"] == pytest.approx(0.5)
+    assert voice.sky.calls[-1] == ("ensure_typing", 12 + int(voice.cfg.capture.end_silence_s * 10))
+
+
+def test_voice_never_types_focuses_or_sends(voice):
+    voice.run("Computah, open Safari", VOICE_SPEECH)
+    assert not {"send_command", "focus_composer"} & set(names(voice.sky))  # keyboard.* fail in the fixture
+
+
+def test_guard_leaves_our_own_listen_window_alone(voice):
+    voice.sky.mic, voice.ctl.voice_window = True, True
+    poll(voice, int(voice.cfg.guard.silent_listen_s) + 2)
+    assert "guard" not in [e["event"] for e in voice.events()]
+    voice.ctl.voice_window = False  # outside the window the guard mutes as always
+    poll(voice, int(voice.cfg.guard.silent_listen_s) + 1)
+    assert "guard" in [e["event"] for e in voice.events()]
+
+
+def test_voice_busy_queue_listens_instead(voice):
+    voice.cfg.skydive.busy_wake = "queue"
+    voice.sky.working = voice.sky.visible = True
+    voice.run("Computah, also delete its models", [])
+    assert names(voice.sky) == ["ensure_voice", "chime"] and voice.ctl.held is None
+    assert voice.events()[-1]["event"] == "busy_listen"
+
+
+def test_voice_busy_without_skydive_listening_drops_the_command(voice):
+    voice.sky.working, voice.sky.visible = True, False  # hidden: ensure_voice would need Control+Space
+    voice.run("Computah, also delete its models", [])
+    assert voice.sky.calls == [] and voice.ctl.held is None and voice.events()[-1]["event"] == "busy_dropped"
+
+
+def test_voice_dry_run_presses_nothing(voice, monkeypatch, capsys):
+    reads = {"busy": False, "is_visible": False, "mic_active": False, "reply_on_screen": False, "state": "hidden"}
+    fake = SimpleNamespace(**{k: (lambda v=v: v) for k, v in reads.items()})  # no action exists: any would fail
+    monkeypatch.setattr(m, "skydive", fake)
+    voice.ctl.sky = m.DryRun()
+    voice.run("Computah, open Safari", VOICE_SPEECH)
+    out = capsys.readouterr().out
+    for action in ("open()", "ensure_composer()", "ensure_voice()", "ensure_typing()"):
+        assert f"[dry-run] skydive.{action}" in out
+    assert voice.events()[-1]["event"] == "command"
