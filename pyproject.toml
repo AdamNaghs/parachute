@@ -30,3 +30,17 @@ parachute = "parachute.__main__:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+# Briefcase (R1 spike): `briefcase create/build/package macOS` builds parachute.app (menu bar only, arm64).
+# requires comes from [project].dependencies (Briefcase maps it); version/description/license too.
+[tool.briefcase]
+project_name = "parachute"
+bundle = "io.github.adamnaghs"
+
+[tool.briefcase.app.parachute]
+formal_name = "parachute"
+sources = ["parachute"]
+universal_build = false                  # arm64 only: MLX needs Apple Silicon
+min_os_version = "14.0"
+permission.microphone = "parachute listens on this Mac for its wake word, then turns what you say into text for Skydive. Audio never leaves the Mac."
+info."LSUIElement" = true                # menu bar only, no Dock icon

@@ -28,3 +28,6 @@ helpers/bin/
 models/
 testdata/clips/
 *.wav
+logs/
+parachute/models/
+parachute/bin/
