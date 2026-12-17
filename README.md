@@ -75,7 +75,9 @@ How parachute uses it:
 - If anything lands elsewhere, parachute deletes the stray character and doesn't submit.
 - Keep the **ABC / U.S.** input source. On other layouts the typed text won't match, so nothing is submitted.
 
-**Trade-off to know about.** Only your account can use the helper: its socket is `/var/run/parachute-keyboard.sock`, mode 0600, and it checks the caller's user id. But any program running as you can ask it to type, which normally needs Accessibility permission. Karabiner-Elements has the same property. The helper only types printable characters, Return and Backspace, and never logs what it types; its log is `/Library/Logs/parachute-keyboard.log`. If that trade-off isn't right for you, don't install it, or remove it with the uninstall script.
+**Trade-off to know about.** Only your account can use the helper: its socket is `/var/run/parachute-keyboard.sock`, mode 0600, and it checks the caller's user id. But any program running as you can ask it to type, which normally needs Accessibility permission. Karabiner-Elements has the same property. The helper only types printable characters, Return, Backspace and Command-V (paste), and never logs what it types; its log is `/Library/Logs/parachute-keyboard.log`. Because of Command-V, such a program could also paste whatever it puts on the clipboard, including line breaks, into the app in front. If that trade-off isn't right for you, don't install it, or remove it with the uninstall script.
+
+The signed parachute.app (see Releases) installs a stricter helper, which only accepts parachute.app signed by its developer and installed in `/Applications`. It doesn't close every gap: a program running as you can still try to steer what parachute hears, for example through a fake microphone or by swapping its speech model. Steered text still goes only to Skydive. It is flattened to one line, and Enter is pressed only if Skydive's text box holds exactly that text. That's about the same reach such a program would have by playing audio to Skydive directly.
 
 ## Permissions
 
