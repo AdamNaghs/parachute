@@ -1,16 +1,21 @@
 """Probe v3: Skydive's listening states, the voice pill, task end, and minimize. THE USER RUNS THIS
 (about 70 s of Skydive time, worst case ~116 s).
 
-    uv run python scripts/skydive_probe.py
+    uv run python scripts/skydive_probe.py                 # interactive: Enter runs a step, s skips it
+    uv run python scripts/skydive_probe.py --auto          # unattended: no prompts, step f skipped
+    uv run python scripts/skydive_probe.py --steps abch    # only these steps (works with --auto too)
 
 Uses only Control+Space and Accessibility (AX) actions on Skydive's own elements, plus Return sent to Skydive's
 own process to submit a command. Nothing depends on Skydive having keyboard focus. Steps wait for Enter (s skips).
 Ctrl+C at any point still stops Skydive listening and minimizes it (or quits it). Every sample shows
 listening=<from AX> and replayd=<micwatch input of com.apple.replayd> so the two can be compared.
-The full log, with AX tree dumps, goes to ~/.parachute/probe-<timestamp>.txt. Paste the SUMMARY block back.
+The full log, with AX tree dumps, goes to ~/.parachute/probe-<timestamp>.txt; ~/.parachute/probe-latest.txt
+holds its path, and its last line is "PROBE DONE exit=<code>" (2 = no Accessibility permission).
 """
+import argparse
 import sys
 import time
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -21,6 +26,10 @@ STOP_TASK = "Open Calculator and compute 12345 times 678"
 # Estimated Skydive seconds (listening or acting) per prompt; worst case adds ~46 s if the task timeline hits 60 s.
 COST = {"a": 3, "bc": 16, "de": 22, "f": 9, "g": 14, "h": 6}
 
+STEPS = "abcdefgh"
+OUT_DIR = Path.home() / ".parachute"
+AUTO = False  # --auto: never call input()
+SELECTED = set(STEPS)  # --steps
 summary: dict[str, object] = {}
 ready = False  # only clean up once we are allowed to drive Skydive
 spent = 0
@@ -69,12 +78,22 @@ def ax_dump(label: str) -> list:
     return rows
 
 
+def runnable(keys: str) -> bool:
+    """A step group runs if any of its letters was selected; --auto can't run the voice step f."""
+    return bool(set(keys) & SELECTED) and not (AUTO and keys == "f")
+
+
 def step(keys: str, prompt: str) -> bool:
-    """Show the cost, wait for Enter. Typing s skips the step."""
+    """Show the cost, wait for Enter (not in --auto). Typing s skips the step."""
     global spent
-    log(f"\n{keys}. {prompt}\n  cost: ~{COST[keys]}s of Skydive time "
-        f"(running total ~{spent + COST[keys]}s of ~{sum(COST.values())}s)")
-    run = input("  Enter to run, s to skip: ").strip().lower() != "s"
+    if not runnable(keys):
+        if AUTO and keys == "f" and "f" in SELECTED:
+            summary["f"] = "skipped (needs voice)"
+            log("\nf: skipped (needs voice)")
+        return False
+    total = sum(c for k, c in COST.items() if runnable(k))
+    log(f"\n{keys}. {prompt}\n  cost: ~{COST[keys]}s of Skydive time (running total ~{spent + COST[keys]}s of ~{total}s)")
+    run = AUTO or input("  Enter to run, s to skip: ").strip().lower() != "s"
     log(f"  -> {'run' if run else 'skipped'}", console=False)
     spent += COST[keys] if run else 0
     return run
@@ -115,16 +134,20 @@ def submit(text: str) -> float | str | None:
     return round(time.monotonic() - t0, 1) if skydive._wait(skydive.busy, 8, 0.25) else None
 
 
-def main() -> None:
+def main() -> int:
     global ready
     try:
         skydive._check_accessibility()
     except PermissionError as e:
-        sys.exit(str(e))
+        log(str(e))
+        return 2
     ready = True
     pressed: list[str] = []
     skydive.on_press = pressed.append
     log("Stay in this Terminal window the whole time; don't click Skydive.")
+    if AUTO:
+        log("Hands off mouse and keyboard until PROBE DONE")
+        time.sleep(5)
     log(f"Accessibility: OK. running={skydive.is_running()} visible={skydive.is_visible()} {fmt(sample())}")
 
     if step("a", "Open Skydive, snapshot, report the state it opened in, then stop it listening if it is."):
@@ -212,6 +235,7 @@ def main() -> None:
         summary["h_timeline"] = watch("minimized", 3)
         summary["h_replayd_any"] = any(" replayd=1 " in s for s in summary["h_timeline"])
         summary["h_ax_windows_while_minimized"] = any(" windows=0 " not in s for s in summary["h_timeline"])
+    return 0
 
 
 def cleanup() -> None:
@@ -237,15 +261,28 @@ def cleanup() -> None:
     summary["cleanup"] = "quit"
 
 
-if __name__ == "__main__":
-    out_dir = Path.home() / ".parachute"
-    out_dir.mkdir(exist_ok=True)
-    log_path = out_dir / f"probe-{time.strftime('%Y%m%d-%H%M%S')}.txt"
+def run(argv: list[str] | None = None) -> int:
+    """Parse flags, run the probe, clean up, and always finish the log and probe-latest.txt. Returns the exit code."""
+    global AUTO, SELECTED, ready, spent, log_file
+    p = argparse.ArgumentParser(description="Probe how Skydive reacts to parachute (the user runs this).")
+    p.add_argument("--auto", action="store_true", help="no prompts; skip the voice step f")
+    p.add_argument("--steps", default=STEPS, help=f"letters of the steps to run (default {STEPS})")
+    args = p.parse_args(argv)
+    if set(args.steps) - set(STEPS):
+        p.error(f"--steps takes letters from {STEPS}")
+    AUTO, SELECTED, ready, spent = args.auto, set(args.steps), False, 0
+    summary.clear()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = OUT_DIR / f"probe-{time.strftime('%Y%m%d-%H%M%S')}.txt"
     log_file = log_path.open("w", buffering=1)  # line-buffered: Ctrl+C still leaves a usable file
+    code = 1
     try:
-        main()
+        code = main()
     except KeyboardInterrupt:
         log("\ninterrupted")
+        code = 130
+    except Exception:
+        log(traceback.format_exc())
     finally:
         try:
             if ready:
@@ -255,5 +292,12 @@ if __name__ == "__main__":
                 for k, v in summary.items():
                     log(f"{k}: {v}")
         finally:
+            log(f"PROBE DONE exit={code}")
             log_file.close()
+            (OUT_DIR / "probe-latest.txt").write_text(f"{log_path}\n")
             print(f"\nFull log: {log_path}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(run())

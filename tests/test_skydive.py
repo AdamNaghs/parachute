@@ -1,4 +1,6 @@
 """Pure-logic tests for parachute.skydive. Nothing here sends keys or touches Skydive: AX is faked."""
+from pathlib import Path
+
 import pytest
 
 from parachute import skydive
@@ -358,3 +360,71 @@ def test_probe_ax_line(fake_ax):
     _, node_, _ = skydive._ax_walk([PANEL])[3]
     assert _probe().ax_line(2, node_) == (
         "    AXButton description='Mute microphone' value='Listening' enabled=True actions=AXPress")
+
+
+# --- probe run(): flags, --auto, --steps, exit codes, probe-latest.txt. All on fakes and tmp_path.
+@pytest.fixture
+def probe(monkeypatch, tmp_path):
+    mod = _probe()
+    monkeypatch.setattr(mod, "OUT_DIR", tmp_path)  # never the user's real ~/.parachute
+    return mod
+
+
+def _done(tmp_path):
+    log = (tmp_path / "probe-latest.txt").read_text().strip()
+    lines = Path(log).read_text().splitlines()
+    return lines, lines[-1]
+
+
+def test_probe_rejects_bad_steps(probe):
+    with pytest.raises(SystemExit):
+        probe.run(["--steps", "az"])
+
+
+def test_probe_without_accessibility_exits_2_and_touches_nothing(probe, monkeypatch, tmp_path):
+    class NoTrust:  # any other attribute access raises AttributeError -> exit 1, failing the test
+        @staticmethod
+        def _check_accessibility():
+            raise PermissionError("grant Accessibility")
+    monkeypatch.setattr(probe, "skydive", NoTrust)
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("input() called"))
+    assert probe.run(["--auto"]) == 2
+    lines, last = _done(tmp_path)
+    assert "grant Accessibility" in lines and last == "PROBE DONE exit=2"
+
+
+def test_probe_auto_never_prompts_and_skips_voice_step(probe, monkeypatch, fast_clock, tmp_path):
+    f = FakeSkydive(monkeypatch, "typing")
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("input() called"))
+    assert probe.run(["--auto"]) == 0
+    assert probe.summary["f"] == "skipped (needs voice)"
+    assert {"a_state", "c_stopped", "d_busy_after_s", "g_busy_after_s", "h_voice_on"} <= set(probe.summary)
+    assert not any(k.startswith("f_") for k in probe.summary)
+    lines, last = _done(tmp_path)
+    assert last == "PROBE DONE exit=0" and "Hands off mouse and keyboard until PROBE DONE" in lines
+    assert not {k for k in f.keys if isinstance(k, str)} & {"Stop Skydive", "Dismiss usage notice"}
+
+
+def test_probe_steps_filter_and_cost(probe, monkeypatch, fast_clock, tmp_path):
+    FakeSkydive(monkeypatch, "typing")
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("input() called"))
+    assert probe.run(["--auto", "--steps", "ah"]) == 0
+    assert {k[0] for k in probe.summary if k != "cleanup"} == {"a", "h"}
+    lines, _ = _done(tmp_path)
+    assert any("running total ~9s of ~9s" in line for line in lines)  # a 3 + h 6
+
+
+def test_probe_interactive_prompts_and_skips(probe, monkeypatch, fast_clock, tmp_path):
+    f = FakeSkydive(monkeypatch, "typing")
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "s")
+    assert probe.run([]) == 0
+    assert len(asked) == len(probe.COST) and f.keys == [MIN]  # every step offered and skipped; cleanup minimizes
+
+
+def test_probe_finishes_log_on_ctrl_c(probe, monkeypatch, tmp_path):
+    def interrupt():
+        raise KeyboardInterrupt
+    monkeypatch.setattr(probe.skydive, "_check_accessibility", interrupt)
+    assert probe.run(["--auto"]) == 130
+    assert _done(tmp_path)[1] == "PROBE DONE exit=130"
