@@ -71,6 +71,7 @@ def make(team=TEAM, ping=True, login=False, relaunch=False, typed=True, **system
     s = setup.Setup(FakeSystem(**system), team, USER, helper=ping, login=login, relaunch=relaunch,
                     typed=lambda: typed)  # tests switch delivery by replacing s.typed
     s.spawn = lambda fn, *args: fn(*args)  # jobs run inline
+    s.make_window = FakeWindow  # never AppKit
     return s
 
 
@@ -335,173 +336,259 @@ def test_cancel_keeps_waiting_for_approval():
 # the first-run guide: the menubar's timer calls step() and do(); these drive them the same way
 
 
-def tick(s, answer=None):
-    """One main-thread tick: the action step() returned, after doing it. answer: what the alert returns."""
+class FakeWindow:
+    """Stands in for setup.SetupWindow, never AppKit. Closing it tells Setup, as windowWillClose_ does."""
+
+    def __init__(self, s):
+        self.s, self.shown, self.open = s, 0, True
+
+    def show(self):
+        self.shown += 1
+
+    def close(self):
+        self.open = False
+        self.s.closed()
+
+
+def tick(s):
+    """One menu timer tick: the action step() returned, after doing it (the menu itself does "relaunch")."""
     action = s.step()
     if action:
         s.do(action)
-        if action == "welcome":
-            s.answer_welcome(*answer)
-        elif action == "ask_login":
-            s.answer_login(answer)
     return action
 
 
-@pytest.mark.parametrize("system, items", [
-    (dict(trusted=False, mic=NOT_DETERMINED, helper=False), ["Accessibility", "keyboard helper"]),
-    (dict(mic=DENIED), ["Microphone"]),
-    (dict(mic=RESTRICTED, helper=False), ["Microphone", "keyboard helper"]),
-    (dict(trusted=False), ["Accessibility"]),
-])
-def test_the_welcome_lists_only_whats_missing(system, items):
+def set_logins(s):
+    return [c for c in s.sys.calls if c[0] == "set_login"]
+
+
+@pytest.mark.parametrize("system", [dict(trusted=False), dict(mic=NOT_DETERMINED), dict(mic=DENIED),
+                                    dict(helper=False)])
+def test_the_first_run_opens_the_window_once_after_the_first_poll(system):
     s = make(**system)
     assert s.step() is None  # nothing before the first poll
     s.poll(0)
-    assert s.step() == "welcome" and s.welcome_items() == items
-    text = setup.welcome_text(items)
-    assert all((line in text) is (name in items) for name, line in setup.WELCOME_ITEMS.items())
+    assert tick(s) == "window" and s.win.shown == 1 and tick(s) is None
+    s.poll(3)
+    assert tick(s) is None and s.win.shown == 1
+
+
+def test_nothing_missing_opens_no_window_unless_open_at_login_was_never_answered():
+    s = make()
+    s.poll(0)
+    assert s.step() is None
+    t = make(login=True)
+    t.poll(0)
+    assert tick(t) == "window" and t.login_default()  # the toggle: on by default
+    u = make(login=True)
+    u.sys.status = LOGIN_ENABLED
+    u.poll(0)
+    assert u.step() is None
 
 
 @pytest.mark.parametrize("team, ping", [(None, True), (TEAM, False)])
-def test_an_unsigned_build_or_a_dry_run_never_offers_or_guides(team, ping):
+def test_an_unsigned_build_or_a_dry_run_never_opens_the_window_by_itself(team, ping):
     s = make(team=team, ping=ping, login=ping, trusted=False, mic=DENIED, helper=False)
     for now in (0, 3, 6):
         s.poll(now)
         assert s.step() is None
-    assert runs(s) == [] and not {"ask_trust", "ask_mic"} & set(s.sys.calls) and not s.marker.exists()
+    assert s.win is None and runs(s) == [] and not {"ask_trust", "ask_mic"} & set(s.sys.calls)
+    install = s.rows()[2]
+    assert (install.button, install.enabled) == ("Install…", False)  # from the menu too: as the menu, never
 
 
-@pytest.mark.parametrize("box", [True, False])
-def test_later_neither_registers_nor_records_and_the_welcome_with_its_box_returns_next_launch(box):
+def test_the_window_texts_are_the_mockups_with_the_wake_word(monkeypatch):
+    assert setup.subtitle("jarvis") == ("Parachute keeps Skydive off until you say “Jarvis”.\n"
+                                        "Two permissions and you're done.")
+    assert setup.tip("jarvis") == ("How to talk to it:", " say “Jarvis”, wait for the chime, then say your command.")
+    s = make(login=True)
+    assert [(r.title, r.text) for r in s.rows()] == [
+        ("Microphone", "Hears the wake word. Audio never leaves your Mac."),
+        ("Accessibility", "Opens Skydive and presses its buttons. Parachute restarts itself once you allow it."),
+        ("Keyboard helper", "Lets Parachute type commands you say in one breath. Asks for your admin password."),
+        ("Open at login", "")]
+    cfg = config.Config()
+    cfg.wake.word = "hey jarvis"
+    monkeypatch.setattr(config, "_live", cfg)  # the running config, renamed from the menu
+    assert s.word() == "hey jarvis"
+
+
+def marks(s):
+    return [(r.key, r.mark, r.status, r.button) for r in s.rows()]
+
+
+def test_rows_tick_off_as_permissions_come_in_and_done_needs_microphone_and_accessibility():
+    s = make(login=True, trusted=False, mic=NOT_DETERMINED, helper=False)
+    s.poll(0)
+    assert marks(s) == [("mic", "1", None, "Allow…"), ("ax", "2", None, "Allow…"),
+                        ("helper", "3", None, "Install…"), ("login", "+", None, None)]
+    assert not s.can_finish() and s.default_button() == "mic" and s.steps_left() == 3
+    s.sys.mic_status = AUTHORIZED
+    s.tick()  # the window's 1 s timer
+    assert marks(s)[0] == ("mic", "✓", "Allowed", None) and not s.can_finish() and s.default_button() == "ax"
+    s.sys.is_trusted = True
+    s.tick()
+    assert marks(s)[1] == ("ax", "✓", "Allowed", None) and s.can_finish() and s.default_button() == "done"
+    assert s.steps_left() == 1  # Typed: the helper is still a step left, but Done works
+    s.helper = True
+    assert marks(s)[2] == ("helper", "✓", "Installed", None) and s.steps_left() == 0
+
+
+def test_the_keyboard_helper_row_is_optional_in_voice_and_a_required_step_in_typed():
+    s = voice(trusted=False, mic=DENIED, helper=False)
+    s.poll(0)
+    helper = s.rows()[2]
+    assert (helper.mark, helper.badge, helper.button) == ("+", "Optional", "Install…") and s.steps_left() == 2
+    s.typed = lambda: True
+    helper = s.rows()[2]
+    assert (helper.mark, helper.badge) == ("3", None) and s.steps_left() == 3
+    s.typed = lambda: False
+    s.sys.mic_status, s.sys.is_trusted = AUTHORIZED, True
+    s.tick()
+    assert s.steps_left() == 0 and s.can_finish() and s.default_button() == "done"  # never the optional Install…
+
+
+def test_the_window_timer_reads_accessibility_and_microphone_without_prompting():
+    s = make(trusted=False, mic=DENIED, helper=False)
+    s.poll(0)
+    before = list(s.sys.calls)
+    for _ in range(5):
+        s.tick()
+    assert s.sys.calls == before  # no prompt, pane, ping, driver check or osascript
+
+
+@pytest.mark.parametrize("key, mic, calls", [
+    ("mic", NOT_DETERMINED, ["ask_mic"]), ("mic", DENIED, [("open", setup.PRIVACY + "Microphone")]),
+    ("ax", AUTHORIZED, ["ask_trust", ("open", setup.PRIVACY + "Accessibility")])])
+def test_allow_runs_todays_prompt_and_pane(key, mic, calls):
+    s = make(trusted=False, mic=mic)
+    s.poll(0)
+    n = len(s.sys.calls)
+    s.press(key)
+    assert s.sys.calls[n:] == calls
+
+
+def test_install_runs_todays_install_and_its_row_follows_it_to_the_approval_and_back():
+    s = make(helper=False, out="2/6 driver\nApprove it, then run setup again\nEXIT:2")
+    s.poll(0)
+    tick(s)  # the window
+    s.press("helper")
+    assert runs(s) == [("run", setup.admin_argv(setup.PROMPTS["install"], [
+        setup.SETUP_SH, "--binary", setup.HELPER, "--team", TEAM, "--user", USER]))]
+    assert setup.outcome(*s.done) == (*setup.GUIDE_APPROVE, None, [setup.DRIVER_PANE])  # the pane opens first
+    assert marks(s)[2] == ("helper", "3", "Waiting for approval", None)
+    s.job = "install"
+    assert marks(s)[2] == ("helper", "3", "Installing…", None)
+    s.job = None
+    s.sys.driver, s.sys.out, s.sys.helper = True, "Done.\nEXIT:0", True
+    s.poll(3)  # approved: the install finishes by itself
+    assert len(runs(s)) == 2 and marks(s)[2] == ("helper", "✓", "Installed", None)
+
+
+@pytest.mark.parametrize("out", ["User canceled.\nEXIT:-128", "no network\nEXIT:1"])
+def test_a_cancelled_or_failed_install_leaves_the_window_open_with_install_again(out):
+    s = make(helper=False, out=out)
+    s.poll(0)
+    tick(s)
+    s.press("helper")
+    install = s.rows()[2]
+    assert s.win.open and (install.status, install.button, install.enabled) == (None, "Install…", True)
+
+
+def test_later_only_closes_and_the_window_returns_next_launch():
     s = make(login=True, trusted=False, helper=False)
     s.poll(0)
-    assert s.login_question()
-    assert tick(s, (False, box)) == "welcome"  # Later
-    assert not [c for c in s.sys.calls if c[0] == "set_login"] and not s.marker.exists()
+    tick(s)
+    win = s.win
+    s.later()
+    assert not win.open and s.win is None and set_logins(s) == [] and not s.marker.exists()
     for now in (3, 6):  # nothing more this launch
         s.poll(now)
-        assert tick(s) is None and "ask_trust" not in s.sys.calls and runs(s) == []
+        assert tick(s) is None
+    assert runs(s) == [] and not {"ask_trust", "ask_mic"} & set(s.sys.calls)
     again = make(login=True, trusted=False, helper=False)  # the next launch, same HOME
     again.poll(0)
-    assert again.step() == "welcome" and again.login_question()
+    assert tick(again) == "window" and again.login_default()
 
 
-def test_set_up_with_the_box_unchecked_remembers_no_and_never_registers():
-    s = make(login=True, trusted=False)
-    s.poll(0)
-    tick(s, (True, False))  # Set Up
-    assert config.HOME_CONFIG.parent.joinpath("login-asked").read_text() == "no\n"
-    assert ("set_login", True) not in s.sys.calls and not make(login=True).login_question()
-
-
-@pytest.mark.parametrize("yes", [True, False])
-def test_login_alone_is_one_small_question_asked_once_ever(yes):
+@pytest.mark.parametrize("on", [True, False])
+def test_done_applies_and_records_the_login_toggle_then_closes(on):
     s = make(login=True)
     s.poll(0)
-    assert tick(s, yes) == "ask_login"
-    assert (("set_login", True) in s.sys.calls) is yes and tick(s) is None
-    again = make(login=True)
+    tick(s)
+    win = s.win
+    s.finish(on)
+    assert s.marker.read_text() == ("yes\n" if on else "no\n") and set_logins(s) == ([("set_login", True)] if on else [])
+    assert not win.open and s.win is None
+    again = make(login=True)  # the next launch: asked once ever, and the toggle shows it as it is
+    again.sys.status = LOGIN_ENABLED if on else 0
     again.poll(0)
-    assert again.step() is None
+    assert again.step() is None and again.login_default() is on
 
 
-def test_login_already_on_is_never_asked():
+def test_done_turns_open_at_login_off_and_never_registers_twice():
     s = make(login=True)
     s.sys.status = LOGIN_ENABLED
     s.poll(0)
-    assert s.step() is None
+    s.show_window()
+    s.finish(True)
+    assert set_logins(s) == []  # already on: nothing to apply
+    t = make(login=True)
+    t.sys.status = LOGIN_ENABLED
+    t.poll(0)
+    t.show_window()
+    t.finish(False)
+    assert set_logins(t) == [("set_login", False)] and t.marker.read_text() == "no\n"
 
 
-def test_set_up_runs_one_step_at_a_time(capsys):
-    s = make(login=True, trusted=False, mic=NOT_DETERMINED, helper=False, out="Done.\nEXIT:0")
+def test_done_does_nothing_until_microphone_and_accessibility_are_allowed():
+    s = make(login=True, mic=DENIED)
     s.poll(0)
-    assert tick(s, (True, True)) == "welcome" and ("set_login", True) in s.sys.calls
-    assert s.marker.read_text() == "yes\n"  # Set Up applies and records the box
-    assert tick(s) == "mic" and s.sys.calls[-1] == "ask_mic"
-    assert tick(s) is None  # the mic prompt is up: nothing else yet
-    s.sys.mic_status = DENIED
-    s.poll(3)  # denied: the guide goes on
-    assert tick(s) == "ax" and s.sys.calls[-1] == "ask_trust"
-    s.poll(6)
-    assert tick(s) is None and tick(s) is None and runs(s) == []  # waits for Accessibility
-    s.sys.is_trusted = True
-    s.poll(9)
-    s.sys.helper = True  # what the install brings up
-    assert tick(s) == "helper" and len(runs(s)) == 1  # no second confirm
-    assert s.done[::3] == ("install", True) and s.done[1] == 0 and tick(s) is None  # Microphone still off: not ready
-    s.sys.mic_status = AUTHORIZED
-    s.poll(12)
-    assert tick(s) == "ready" and tick(s) is None
-    assert s.sys.calls.count("ask_trust") == 1 and s.sys.calls.count("ask_mic") == 1
+    tick(s)
+    s.finish(True)
+    assert s.win.open and not s.marker.exists() and set_logins(s) == []
 
 
-def test_a_denied_microphone_opens_its_pane_and_the_guide_goes_on():
-    s = make(mic=DENIED, helper=False, out="EXIT:0")
-    s.poll(0)
-    tick(s, (True, None))
-    assert tick(s) == "mic" and s.sys.calls[-1] == ("open", setup.PRIVACY + "Microphone")
-    assert tick(s) == "helper"
-
-
-@pytest.mark.parametrize("out, reason", [("User canceled.\nEXIT:-128", None), ("no network\nEXIT:1", "no network")])
-def test_cancel_or_a_failed_install_stops_the_guide(out, reason):
-    s = make(helper=False, out=out)
-    s.poll(0)
-    tick(s, (True, None))
-    assert tick(s) == "helper" and not s.guiding
-    shown = setup.outcome(*s.done)
-    assert (shown is None) if reason is None else shown[:2] == ("Keyboard helper not installed", reason)
-    for now in (3, 6):
-        s.poll(now)
-        assert tick(s) is None
-    assert len(runs(s)) == 1
-
-
-def test_exit_2_in_the_guide_opens_the_pane_and_the_approval_finishes_by_itself():
-    s = make(helper=False, out="2/6 driver\nApprove it, then run setup again\nEXIT:2")
-    s.poll(0)
-    tick(s, (True, None))
-    assert tick(s) == "helper"
-    title, text, button, open_args = setup.outcome(*s.done)
-    assert (title, text, button, open_args) == (*setup.GUIDE_APPROVE, None, [setup.DRIVER_PANE])
-    s.poll(3)
-    assert tick(s) is None and len(runs(s)) == 1
-    s.sys.driver, s.sys.out, s.sys.helper = True, "Done.\nEXIT:0", True
-    s.poll(6)
-    assert len(runs(s)) == 2 and s.done[::3] == ("install", False) and s.done[1] == 0
-    assert tick(s) == "ready" and tick(s) is None
-
-
-def test_ready_shows_once_and_only_after_set_up():
+def test_without_the_login_toggle_done_records_nothing():
     s = make(trusted=False)
     s.poll(0)
-    tick(s, (False, None))  # Later
+    tick(s)
+    assert [r.key for r in s.rows()] == ["mic", "ax", "helper"]
     s.sys.is_trusted = True
-    s.poll(3)
-    assert tick(s) is None  # fixed by hand without the guide: no ready alert
-    t = make(trusted=False)
-    t.poll(0)
-    tick(t, (True, None))
-    assert tick(t) == "ax"
-    t.sys.is_trusted = True
-    t.poll(3)
-    assert [tick(t) for _ in range(3)] == ["ready", None, None]
+    s.tick()
+    s.finish(None)
+    assert s.win is None and not s.marker.exists() and set_logins(s) == []
 
 
 def test_open_at_login_failing_or_waiting_logs_and_never_opens_settings(capsys):
-    s = make(login=True, trusted=False)
+    s = make(login=True)
     s.sys.after_register = LOGIN_APPROVAL
     s.poll(0)
-    tick(s, (True, True))
+    tick(s)
+    s.finish(True)
     assert "open_login_items" not in s.sys.calls and "waits for approval" in capsys.readouterr().out
 
     def broken(on):
         raise ValueError("Operation not permitted")
-    t = make(login=True, trusted=False)
+    t = make(login=True)
     t.sys.set_login = broken
     t.poll(0)
-    tick(t, (True, True))
-    assert "Open at login failed: Operation not permitted" in capsys.readouterr().out and tick(t) == "ax"
+    tick(t)
+    t.finish(True)
+    assert "Open at login failed: Operation not permitted" in capsys.readouterr().out and t.win is None
+
+
+def test_show_window_opens_one_window_then_brings_it_to_the_front():
+    s = make()  # nothing missing: only the menu's Finish Setup… opens it
+    s.poll(0)
+    assert s.step() is None
+    s.show_window()
+    first = s.win
+    s.show_window()
+    assert s.win is first and first.shown == 2
+    s.later()
+    s.show_window()
+    assert s.win is not first and not first.open and s.win.shown == 1
 
 
 # P1c: a process that gains Accessibility stays blind to other apps until relaunched
@@ -515,9 +602,8 @@ def app(**system):
 def test_gaining_accessibility_relaunches_once_and_never_again_in_this_process(capsys):
     s = app(trusted=False)
     s.poll(0)
-    assert s.step() == "welcome"
-    s.do("welcome")
-    s.answer_welcome(False, None)  # Later: the menu's Allow Accessibility… counts the same
+    assert tick(s) == "window"
+    s.later()  # the menu's Allow Accessibility… counts the same
     s.sys.is_trusted = True
     s.poll(3)
     assert tick(s) == "relaunch" and s.relaunch_now() and s.sys.calls.count("relaunch") == 1
@@ -532,12 +618,29 @@ def test_gaining_accessibility_relaunches_once_and_never_again_in_this_process(c
     assert s.step() is None and s.sys.calls.count("relaunch") == 1
 
 
+def test_the_window_sees_accessibility_first_and_the_relaunch_reopens_it():
+    s = app(trusted=False, helper=False)
+    s.poll(0)
+    tick(s)
+    s.press("ax")
+    s.sys.is_trusted = True
+    s.tick()  # the window's timer, before the next poll
+    assert tick(s) == "relaunch" and s.relaunch_now() and float(s.guide_marker.read_text()) > 0
+    s.win.close()  # the window closing as the app quits keeps the marker for the new process
+    assert s.guide_marker.exists()
+    new = app(helper=False)  # the new process: same HOME, trusted from the start
+    new.poll(0)
+    assert tick(new) == "window" and marks(new)[:2] == [("mic", "✓", "Allowed", None), ("ax", "✓", "Allowed", None)]
+    assert new.step() is None  # no second relaunch
+    new.later()
+    assert not new.guide_marker.exists()
+
+
 def test_a_process_that_starts_trusted_never_relaunches():
     s = app(helper=False)
     for now in (0, 3, 6):
         s.poll(now)
-    tick(s, (False, None))
-    assert s.step() is None and "relaunch" not in s.sys.calls
+    assert tick(s) == "window" and s.step() is None and "relaunch" not in s.sys.calls
 
 
 @pytest.mark.parametrize("team, ping, relaunch", [(TEAM, False, False), (None, True, False), (TEAM, True, False)])
@@ -562,79 +665,49 @@ def test_relaunch_waits_for_a_running_install():
     assert s.step() == "relaunch"
 
 
-def guide_at_ax(**system):
-    s = app(trusted=False, helper=False, **system)
+def test_a_relaunch_with_the_window_closed_leaves_no_marker():
+    s = app(trusted=False)
     s.poll(0)
-    tick(s, (True, None))  # Set Up
-    assert tick(s) == "ax"
-    s.sys.is_trusted = True
-    s.poll(3)
-    assert tick(s) == "relaunch"
-    return s
-
-
-def test_a_relaunch_mid_guide_continues_it_without_the_welcome():
-    s = guide_at_ax(out="Done.\nEXIT:0")
-    assert s.relaunch_now() and float(s.guide_marker.read_text()) > 0
-    new = app(helper=False, out="Done.\nEXIT:0")  # the new process: same HOME, trusted from the start
-    new.poll(0)
-    assert new.offer is None and new.guiding and tick(new) == "helper"  # no welcome, no second relaunch
-    new.sys.helper = True
-    new.poll(3)
-    assert tick(new) == "ready" and not new.guide_marker.exists()  # the guide's end deletes the marker
-
-
-def test_a_relaunch_outside_the_guide_leaves_no_marker():
-    s = app(trusted=False, helper=False)
-    s.poll(0)
-    tick(s, (False, None))  # Later
+    tick(s)
+    s.later()
     s.sys.is_trusted = True
     s.poll(3)
     assert tick(s) == "relaunch" and s.relaunch_now() and not s.guide_marker.exists()
-    new = app(helper=False)
+    new = app()  # nothing missing now
     new.poll(0)
-    assert new.step() == "welcome"
+    assert new.step() is None
 
 
 @pytest.mark.parametrize("content", ["{old}\n", "not a time\n", "{future}\n"])
-def test_a_stale_or_unreadable_marker_is_deleted_and_the_welcome_asks_again(content):
-    s = app(helper=False)
+def test_a_stale_or_unreadable_marker_is_deleted_and_opens_nothing(content):
+    s = app()  # nothing missing: only a fresh marker would open the window
     s.guide_marker.parent.mkdir(parents=True, exist_ok=True)
     now = setup.time.time()
     s.guide_marker.write_text(content.format(old=now - setup.RESUME_S - 1, future=now + 3600))
     s.poll(0)
-    assert s.step() == "welcome" and not s.guiding and not s.guide_marker.exists()
+    assert s.step() is None and not s.guide_marker.exists()
 
 
-def resumed(**system):
-    s = app(helper=False, **system)
-    s.guide_marker.parent.mkdir(parents=True, exist_ok=True)
-    s.guide_marker.write_text(f"{setup.time.time()}\n")
-    s.poll(0)
-    assert s.guiding and s.offer is None
-    return s
-
-
-@pytest.mark.parametrize("out", ["User canceled.\nEXIT:-128", "no network\nEXIT:1"])
-def test_cancel_or_a_failure_in_a_resumed_guide_deletes_the_marker(out):
-    s = resumed(out=out)
-    assert tick(s) == "helper" and not s.guiding and not s.guide_marker.exists()
-
-
-def test_later_deletes_the_marker():
+def test_closing_the_window_deletes_its_marker():
     s = app(trusted=False)
     s.poll(0)
+    tick(s)
     s.guide_marker.parent.mkdir(parents=True, exist_ok=True)
     s.guide_marker.write_text(f"{setup.time.time()}\n")
-    tick(s, (False, None))  # Later
+    s.later()
     assert not s.guide_marker.exists()
 
 
 def test_when_the_relaunch_cant_start_the_status_line_asks_for_a_restart():
-    s = guide_at_ax()
+    s = app(trusted=False)
+    s.poll(0)
+    tick(s)
+    s.sys.is_trusted = True
+    s.tick()
+    assert tick(s) == "relaunch"
     s.sys.spawns = False
     assert not s.relaunch_now() and s.restart_hint and not s.guide_marker.exists()
-    assert s.step() == "helper"  # the guide goes on here; still at most one relaunch per process
+    assert s.win.open and s.step() is None  # the window stays; still at most one relaunch per process
 
 
 def test_relaunch_passes_the_bundle_as_an_argument_and_detaches(monkeypatch, capsys):
@@ -658,34 +731,20 @@ def voice(**system):
     return make(typed=False, **system)
 
 
-def test_voice_needs_and_the_welcome_leave_out_the_keyboard_helper():
+def test_voice_needs_and_steps_left_leave_out_the_keyboard_helper():
     s = voice(trusted=False, mic=DENIED, helper=False)
     s.poll(0)
-    assert s.needs() == ["Accessibility", "Microphone"] and s.welcome_items() == ["Accessibility", "Microphone"]
-    text = setup.welcome_text(s.welcome_items())
-    assert "Keyboard helper" not in text and "Karabiner" not in text and "administrator password" not in text
+    assert s.needs() == ["Accessibility", "Microphone"] and s.steps_left() == 2
     s.waiting = True  # even mid-install (exit 2) the approval isn't something voice needs
     assert s.needs() == ["Accessibility", "Microphone"]
     s.typed = lambda: True  # Typed: the helper is listed exactly as before
-    assert s.needs() == ["Accessibility", "Microphone", setup.APPROVE_NEEDED]
+    assert s.needs() == ["Accessibility", "Microphone", setup.APPROVE_NEEDED] and s.steps_left() == 3
 
 
-def test_voice_with_only_the_helper_missing_shows_no_welcome():
+def test_voice_with_only_the_helper_missing_opens_no_window():
     s = voice(helper=False)
     s.poll(0)
-    assert s.step() is None and s.needs() == []
-
-
-def test_the_voice_guide_skips_the_helper_step_and_is_ready_after_accessibility_and_microphone():
-    s = voice(trusted=False, mic=NOT_DETERMINED, helper=False)
-    s.poll(0)
-    assert tick(s, (True, None)) == "welcome" and tick(s) == "mic"
-    s.sys.mic_status = AUTHORIZED
-    s.poll(3)
-    assert tick(s) == "ax"
-    s.sys.is_trusted = True
-    s.poll(6)
-    assert [tick(s) for _ in range(3)] == ["ready", None, None] and runs(s) == []
+    assert s.step() is None and s.needs() == [] and s.steps_left() == 0
 
 
 def test_voice_pings_the_helper_once_for_the_menu_and_typed_keeps_pinging():

@@ -170,3 +170,25 @@ def test_spotter_debug_line_names_the_keyword(capsys, debug_on):
     sp._kws, sp._stream, sp._tuning = Kws(), stream, "boost 2.0, threshold 0.25"
     assert sp.feed(np.zeros(1600, np.float32))
     assert capsys.readouterr().out == "debug: spotter: fired 'computah' (boost 2.0, threshold 0.25; score not exposed)\n"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Compute a", ("wake", "short_command")),  # the exact Parakeet transcript
+    ("computah uh", ("wake", "short_command")),
+    ("computah go", ("wake", "short_command")),
+    ("computah uh um", ("wake", "short_command")),
+    ("Computah, the.", ("wake", "short_command")),
+    ("Computah, stop", ("stop", "")),  # stop phrases are checked first
+    ("Computah, go home", ("command", "go home")),
+    ("Computah, open Safari", ("command", "open Safari")),
+])
+def test_a_too_short_command_is_a_bare_wake(text, expected):
+    assert parse_command(text, Wake()) == expected
+
+
+def test_short_command_debug_line_shows_the_text_only_under_debug(capsys, debug_on):
+    parse_command("Compute a", Wake())
+    assert "debug: wake check: 'a' is too short for a command: bare wake (short_command)" in capsys.readouterr().out
+    debug_on.log.debug = False
+    parse_command("Compute a", Wake())
+    assert capsys.readouterr().out == ""
