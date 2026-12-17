@@ -54,6 +54,16 @@ Every design choice is judged by one question: **does it reduce the seconds Skyd
   - The Instructions draft persists across minimize/open.
   - **Text submit works.** The user saw Skydive draw "2+2=4" on screen. But **no busy signal** ("Stop and hide composer" / "Working") appeared within 8 s, so the probe skipped the task timeline.
   - The second command ("Open Calculator…"), set and sent right after, never ran: Calculator never opened. It was probably sent while the first task was still running. The AX tree after Return wasn't sampled, which leaves a gap.
+- **Probe v3.1 (2026-12-17 01:16, `--auto --steps bcdegh`):**
+  - **Mute keeps the voice session open.** replayd stayed 1 for 4 s after Mute (state muted). In v3, minimizing a *listening* Skydive took replayd to 0 immediately. So replayd means "voice session open", not "listening". Whether muted-open bills is unknown.
+  - **Submit is unreliable.** d ("What is 2 plus 2?", sent from muted 4 s after Mute) produced no AX change in 15 s. g ("Open Calculator…", sent after 5 s idle) showed `AXStaticText` **'Working'** 1.5 s after Return. That text stayed for 20+ s, through the stop attempt and step h. Calculator launched at 01:17:34, about 24 s after Return and after the probe had ended. The Instructions text is **not** cleared on submit, so it can't confirm a submit. It was empty after the task finished.
+  - **'Working' is the reliable busy signal.** "Stop and hide composer" appeared only for a moment, after Unmute during the task. In g it was never present, so the stop test couldn't press it.
+  - **Control+Space did not hide the panel while it was working** (h: 3 windows stayed, still listening). It also didn't hide it once the task had finished (muted, visible). In v3, before any task, it hid at once. So minimize can't be relied on after or during a task.
+  - Cleanup after h pressed Mute, so Skydive was left muted with the voice session open (replayd 1) and visible.
+  - The user **saw "2+2=4"** from d, even though AX showed nothing. Trivial answers are drawn on screen with no 'Working'.
+  - The user saw the Calculator text sit in the composer and believed that task "never started". Yet 'Working' showed, and Calculator's process launched 24 s after Return. **Submitted text staying in the box looks unsent to the user.**
+  - About 2 min later Skydive was by itself in the **Typing composer with replayd 0**: the muted voice session had closed on its own (exact timing unknown).
+  - **AXPress 'Stop Skydive' while idle (Typing composer) did nothing** (err 0). There was no change in 6 s and the panel stayed visible. It is probably a task-stop only.
 - Unknown: whether a visible or minimized Skydive in **Typing** mode with no task bills. The ledger (T4) lets the user measure this.
 
 ## 3. Architecture
