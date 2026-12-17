@@ -18,23 +18,36 @@ def _tokens(text: str) -> int:
     return len(get_tokenizer(True).encode(" " + text))  # mlx-whisper encodes the prompt the same way
 
 
-def build_prompt(cfg: Stt) -> str:
-    """cfg.initial_prompt, then (if cfg.app_vocab) installed app names, sorted, within Whisper's prompt window."""
+def build_prompt(cfg: Stt, wake_word: str = "") -> str:
+    """"<Wake word>. " unless cfg.initial_prompt has it (so Whisper spells a new wake word right), cfg.initial_prompt,
+    then (if cfg.app_vocab) installed app names, sorted, within Whisper's prompt window."""
+    base = cfg.initial_prompt
+    if wake_word.strip() and wake_word.strip().casefold() not in base.casefold():
+        word = wake_word.strip()
+        base = f"{word[0].upper()}{word[1:]}. {base}".strip()
     if not cfg.app_vocab:
-        return cfg.initial_prompt
+        return base
     names = sorted({p.stem for d in APP_DIRS for p in Path(d).expanduser().glob("[!.]*.app")})
     kept: list[str] = []
     for name in names:
-        if _tokens(f"{cfg.initial_prompt} {', '.join([*kept, name])}") > PROMPT_CAP_TOKENS:
+        if _tokens(f"{base} {', '.join([*kept, name])}") > PROMPT_CAP_TOKENS:
             break
         kept.append(name)
-    return f"{cfg.initial_prompt} {', '.join(kept)}".strip()
+    return f"{base} {', '.join(kept)}".strip()
 
 
 class Transcriber:
-    def __init__(self, cfg: Stt):
-        self.cfg = cfg
-        self.prompt = build_prompt(cfg)
+    def __init__(self, cfg: Stt, wake_word: str = ""):
+        self.cfg, self.wake_word = cfg, wake_word  # cfg is live (menu bar settings); the wake word is the running one
+        self._prompt_key = None
+        self.prompt = self._prompt()
+
+    def _prompt(self) -> str:
+        """build_prompt, rebuilt only when the menu changes initial_prompt or app_vocab."""
+        key = (self.cfg.initial_prompt, self.cfg.app_vocab)
+        if key != self._prompt_key:
+            self._prompt_key, self.prompt = key, build_prompt(self.cfg, self.wake_word)
+        return self.prompt
 
     def warm(self) -> None:
         """Load (and on first run download) the model so the first command isn't slow."""
@@ -46,7 +59,7 @@ class Transcriber:
         return mlx_whisper.transcribe(
             audio.astype(np.float32, copy=False),
             path_or_hf_repo=self.cfg.model,
-            initial_prompt=self.prompt or None,
-            language=self.cfg.language or None,
+            initial_prompt=self._prompt() or None,
+            language=self.cfg.language or None,  # "" = auto-detect
             condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
         )["text"].strip()

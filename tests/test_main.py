@@ -1043,8 +1043,9 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
 
     import parachute.menubar as menubar
     stt = types.ModuleType("parachute.stt")
-    stt.Transcriber = lambda cfg: SimpleNamespace(warm=lambda: None)  # no MLX
+    stt.Transcriber = lambda cfg, word: SimpleNamespace(warm=lambda: None)  # no MLX
     monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
+    monkeypatch.setattr(m, "keyword_lines", lambda w: None)  # "Jarvis" spots fine
     words, calls = [], []
     monkeypatch.setattr(m, "Mic", lambda lookback: LoopMic())
     monkeypatch.setattr(m, "Vad", lambda: Vad())
@@ -1071,3 +1072,49 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
     ctl = calls[2][1]
     assert calls == [("thread", True), "start", ("menubar", ctl, str(tmp_path / "c.toml"))]
     assert ctl.paused and ctl.status()["wake_word"] == "Jarvis" and ctl.thread.target == ctl.run
+
+
+def test_done_grace_and_guard_enabled_are_read_live(env):
+    env.say("Computah, uninstall Ollama")
+    env.sky.working = True
+    poll(env, 1)
+    env.sky.working = False
+    env.cfg.skydive.done_grace_s = 10  # menu bar, mid-session
+    poll(env, 5)
+    assert env.ctl.active  # the old 3 s grace would have ended it
+    env.cfg.skydive.done_grace_s = 1
+    poll(env, 1)
+    assert ended(env)[-1]["end_reason"] == "done"
+    env.cfg.guard.enabled = False
+    env.sky.mic = True
+    poll(env, int(env.cfg.guard.silent_listen_s) + 2)
+    assert "guard" not in [e["event"] for e in env.events()]
+    env.cfg.guard.enabled = True
+    poll(env, 1)
+    assert env.events()[-1]["event"] == "guard"
+
+
+def test_cli_falls_back_to_config_wake_word_if_the_override_cannot_be_spotted(tmp_path, monkeypatch, capsys):
+    import types
+
+    stt = types.ModuleType("parachute.stt")
+    prompts = []
+    stt.Transcriber = lambda cfg, word: prompts.append(word) or SimpleNamespace(warm=lambda: None)
+    monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
+    built = []
+
+    def keyword_lines(w):
+        if w.word == "Qxz":
+            raise ValueError("doesn't tokenize")
+    monkeypatch.setattr(m, "keyword_lines", keyword_lines)
+    monkeypatch.setattr(m, "Mic", lambda lookback: LoopMic())
+    monkeypatch.setattr(m, "Vad", lambda: Vad())
+    monkeypatch.setattr(m, "WakeSpotter", lambda w: built.append((w.word, list(w.aliases))) or Spotter())
+    monkeypatch.setattr(m.Controller, "run", lambda self: built.append(("run", self.status()["wake_word"])))
+    settings.save("wake.word", "Qxz")
+    settings.save("wake.aliases", ["qux"])
+    (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
+    m.main(["run", "--config", str(tmp_path / "c.toml")])  # starts instead of crashing
+    toml = Config().wake
+    assert built == [(toml.word, toml.aliases), ("run", toml.word)] and prompts == [toml.word]
+    assert "settings: wake word 'Qxz' doesn't tokenize, using config.toml's" in capsys.readouterr().out

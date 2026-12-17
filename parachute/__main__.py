@@ -15,7 +15,7 @@ from pathlib import Path
 from parachute import config, settings, skydive
 from parachute.audio import Mic, Vad, record_utterance, wait_for_speech
 from parachute.ledger import Ledger, report
-from parachute.wake import WakeSpotter, parse_command
+from parachute.wake import WakeSpotter, keyword_lines, parse_command
 
 POLL_S = 1.0
 AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessibility, "
@@ -416,8 +416,15 @@ def main(argv: list[str] | None = None) -> None:
 
     from parachute.stt import Transcriber  # lazy: loads MLX, not needed for `report`
 
+    toml_wake = copy.deepcopy(cfg.wake)
     overrides = settings.apply_overrides(cfg)  # menu bar settings.json over config.toml, before anything uses cfg
-    stt = Transcriber(cfg.stt)
+    if cfg.wake != toml_wake:
+        try:
+            keyword_lines(cfg.wake)  # a word the KWS model can't spot must never stop parachute (and its menu) starting
+        except ValueError:
+            print(f"settings: wake word '{cfg.wake.word}' doesn't tokenize, using config.toml's", flush=True)
+            cfg.wake = toml_wake
+    stt = Transcriber(cfg.stt, cfg.wake.word)
     stt.warm()
     mic = Mic.from_wav(args.wav, cfg.capture.lookback_s) if args.wav else Mic(cfg.capture.lookback_s)
     vad = Vad()

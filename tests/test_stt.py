@@ -46,3 +46,26 @@ def test_prompt_appends_app_names(tmp_path, monkeypatch):
     assert stt.build_prompt(Stt(initial_prompt="Computah.", app_vocab=False)) == "Computah."
     monkeypatch.setattr(stt, "PROMPT_CAP_TOKENS", stt._tokens("Computah. Brave Browser, Safari"))
     assert stt.build_prompt(cfg) == "Computah. Brave Browser, Safari"
+
+
+def test_prompt_starts_with_the_wake_word():
+    import parachute.stt as stt
+
+    cfg = Stt(initial_prompt="Computah. Skydive, Safari.", app_vocab=False)
+    assert stt.build_prompt(cfg, "jarvis") == "Jarvis. Computah. Skydive, Safari."  # a new word, spelled right
+    assert stt.build_prompt(cfg, "computah") == cfg.initial_prompt  # already there (any case): unchanged
+    assert stt.build_prompt(cfg) == cfg.initial_prompt
+    assert stt.build_prompt(Stt(initial_prompt="", app_vocab=False), "hey jarvis") == "Hey jarvis."
+
+
+def test_transcribe_reads_language_and_prompt_live(monkeypatch):
+    import parachute.stt as stt
+
+    calls = []
+    monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda audio, **kw: calls.append(kw) or {"text": " hi "})
+    cfg = Stt(language="en", initial_prompt="Skydive.", app_vocab=False)
+    t = stt.Transcriber(cfg, "jarvis")
+    assert t.transcribe(np.zeros(160, np.float32)) == "hi"
+    cfg.language, cfg.initial_prompt = "", "Slack."  # menu bar: auto-detect, new prompt, no restart
+    t.transcribe(np.zeros(160, np.float32))
+    assert [(c["language"], c["initial_prompt"]) for c in calls] == [("en", "Jarvis. Skydive."), (None, "Jarvis. Slack.")]
