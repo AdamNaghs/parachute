@@ -1,14 +1,18 @@
 """Entry point, state machine, usage guard and usage ledger. OWNER: task T4."""
 import argparse
+import copy
+import dataclasses
 import json
+import os
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
-from parachute import config, skydive
+from parachute import config, settings, skydive
 from parachute.audio import Mic, Vad, record_utterance, wait_for_speech
 from parachute.ledger import Ledger, report
 from parachute.wake import WakeSpotter, parse_command
@@ -39,7 +43,13 @@ class Controller:
         self.cfg, self.mic, self.spotter, self.vad = cfg, mic, spotter, vad
         self.stt, self.sky, self.ledger, self.clock, self.chime = transcriber, sky, ledger, clock, chime
         now = clock()
-        self.active = False
+        self.wake = copy.copy(cfg.wake)  # the running wake word: the spotter was built with it; a new one needs a restart
+        self.active = self.paused = False  # paused (menu bar): wake words are ignored; polls and the guard still run
+        self.busy_now = False  # Skydive busy at the last poll, for status() (which never asks Skydive itself)
+        self.billed_s = 0.0  # this session: seconds Skydive was busy or listening (what OpenAI bills)
+        self.last_error = self.last_error_ts = None  # short fixed text for the menu bar: never str(e) (may hold text)
+        self.thread = None  # the loop's thread under `parachute app`; None when the loop runs on the main thread
+        self._down, self._down_lock = False, threading.Lock()
         self.session_start = self.last_command = self.last_busy = 0.0
         self.busy_seen = False  # Skydive looked busy since the last command
         self.linger_until = None  # reply linger deadline
@@ -54,16 +64,61 @@ class Controller:
     def on_block(self, block) -> None:
         if self.vad.is_speech(block):
             self.last_speech = self.clock()
-        if self.spotter.feed(block):
+        if self.spotter.feed(block) and not self.paused:  # paused ignores every wake, "Computah, stop" too
             self._on_wake()
         now = self.clock()
         if now - self.last_poll >= POLL_S:
             self._poll(now)
 
+    def run(self) -> None:
+        """Feed mic blocks to on_block until the stream ends, Ctrl+C or shutdown(); then shut down."""
+        with self.mic:
+            try:
+                for block in self.mic.blocks():
+                    if self._down:
+                        break
+                    self.on_block(block)
+            except KeyboardInterrupt:
+                pass
+            except Exception as e:
+                self.last_error, self.last_error_ts = f"listener stopped ({type(e).__name__})", time.time()
+                raise
+            finally:
+                self.shutdown()
+
     def shutdown(self) -> None:
+        """Idempotent, from any thread: stop the loop, close the mic stream, end the session like exit always did."""
+        with self._down_lock:
+            if self._down:
+                return
+            self._down = True
+        close = getattr(self.mic, "__exit__", None)  # ends mic.blocks(); run()'s own __exit__ is then a no-op
+        if close:
+            close(None, None, None)
+        if self.thread and self.thread is not threading.current_thread():
+            # shortcut: if the loop is stuck past 10 s (e.g. mid-transcription) we end the session alongside it
+            self.thread.join(10)
         if self.active:
             self._end("exit")
         self._flush_mic()
+
+    def restart(self) -> None:
+        """Menu bar "Restart": shut down, then re-run the same command (settings.json is re-read at startup)."""
+        self.shutdown()
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+
+    def apply_settings(self) -> None:
+        """Menu bar (main thread): re-read settings.json into cfg. Attribute updates only, never Skydive.
+        busy_wake, mic_while_busy, prewarm and reply_linger_s are re-read from cfg each time; wake.word waits for a
+        restart (self.wake)."""
+        self.paused = settings.apply_overrides(self.cfg).get("paused", False)
+
+    def status(self) -> dict:
+        """Menu bar (main thread, every second): values cached by the loop's last poll, never Skydive/AX calls."""
+        state = ("paused" if self.paused else "busy" if self.active and self.busy_now else
+                 "session" if self.active else "idle")
+        return {"state": state, "last_error": self.last_error, "last_error_ts": self.last_error_ts,
+                "wake_word": self.wake.word}
 
     def _listen(self, followup: bool = False) -> str | None:
         """Record and transcribe one utterance. followup (after the bare wake word's chime): only audio from after
@@ -81,7 +136,8 @@ class Controller:
         return text
 
     def _on_wake(self) -> None:
-        w = self.cfg.wake
+        # word + aliases: the ones the spotter was built with (a restart applies new ones); the rest is live
+        w = dataclasses.replace(self.cfg.wake, word=self.wake.word, aliases=self.wake.aliases)
         self.ledger.log("wake")
         self.linger_until = None  # never hide the reply while the user may be answering it
         sky_busy = self.sky.busy()  # in our session or not: a busy Skydive is never opened, focused or typed into
@@ -200,6 +256,7 @@ class Controller:
 
     def _error(self, step: str, e: Exception, **flags) -> None:
         self.ledger.log("skydive_error", step=step, error=str(e), **flags)
+        self.last_error, self.last_error_ts = f"Skydive {step} failed ({type(e).__name__})", time.time()
         hint = f" {AX_HINT}" if isinstance(e, PermissionError) and "Accessibility" not in str(e) else ""
         print(f"parachute: Skydive {step} failed: {e}{hint}", file=sys.stderr, flush=True)
 
@@ -244,9 +301,9 @@ class Controller:
             self.busy_seen, self.last_busy, self.linger_until = True, self.clock(), None
             return
         open_s = self.clock() - self.session_start if self.active else 0.0
-        self.ledger.log("session_end", open_s=round(open_s, 1), skydive_mic_s=round(self.mic_s_session, 1),
-                        end_reason=reason, end_step=step)
-        self.active, self.mic_s_session, self.voiced = False, 0.0, False
+        self.ledger.log("session_end", open_s=round(open_s, 1), billed_s=round(min(self.billed_s, open_s), 1),
+                        skydive_mic_s=round(self.mic_s_session, 1), end_reason=reason, end_step=step)
+        self.active, self.mic_s_session, self.voiced, self.billed_s = False, 0.0, False, 0.0
         self.linger_until = None
 
     def _flush_mic(self) -> None:
@@ -272,6 +329,9 @@ class Controller:
                 self.ledger.log("self_mute")
         self.mic_on, self.we_muted = on, False
         busy = (self.active or on) and self.sky.busy()  # skip the AX walk when nothing can be happening
+        self.busy_now = busy
+        if self.active and (on or busy):  # billed: Skydive working or listening (adopted sessions too)
+            self.billed_s += dt
         if busy and self.active and not self.busy_seen:  # once per command: the first poll that sees it working
             self._mic_while_busy()
         if busy:
@@ -338,7 +398,8 @@ class DryRun:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="parachute", description="Wake-word gate for OpenAI Skydive.")
-    p.add_argument("cmd", nargs="?", choices=["run", "report"], default="run")
+    p.add_argument("cmd", nargs="?", choices=["run", "app", "report"], default="run",
+                   help="run: headless; app: plus a menu bar item; report: usage totals")
     p.add_argument("--config", default="config.toml")
     p.add_argument("--wav", help="feed this WAV file instead of the mic")
     p.add_argument("--dry-run", action="store_true", help="print Skydive actions instead of doing them")
@@ -355,21 +416,22 @@ def main(argv: list[str] | None = None) -> None:
 
     from parachute.stt import Transcriber  # lazy: loads MLX, not needed for `report`
 
+    overrides = settings.apply_overrides(cfg)  # menu bar settings.json over config.toml, before anything uses cfg
     stt = Transcriber(cfg.stt)
     stt.warm()
     mic = Mic.from_wav(args.wav, cfg.capture.lookback_s) if args.wav else Mic(cfg.capture.lookback_s)
     vad = Vad()
     ctl = Controller(cfg, mic, WakeSpotter(cfg.wake), vad, stt, DryRun() if args.dry_run else skydive,
                      Ledger(cfg.log.ledger))
+    ctl.paused = overrides.get("paused", False)  # a pause survives a restart
     print(f"parachute listening for '{cfg.wake.word}'" + (" (dry run)" if args.dry_run else ""), flush=True)
-    with mic:
-        try:
-            for block in mic.blocks():
-                ctl.on_block(block)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            ctl.shutdown()
+    if args.cmd == "run":
+        return ctl.run()
+    from parachute.menubar import run_menubar  # lazy: AppKit, only for the menu bar
+
+    ctl.thread = threading.Thread(target=ctl.run, name="parachute-loop", daemon=True)
+    ctl.thread.start()
+    run_menubar(ctl, args.config)  # takes the main thread until Quit
 
 
 if __name__ == "__main__":

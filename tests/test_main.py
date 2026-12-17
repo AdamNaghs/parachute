@@ -10,10 +10,17 @@ import pytest
 import parachute.__main__ as m
 from parachute.audio import record_utterance as real_record_utterance
 from parachute.audio import wait_for_speech as real_wait_for_speech
+from parachute import settings
 from parachute.config import Config
 from parachute.ledger import Ledger, report
 
 BLOCK = np.zeros(1600, dtype=np.float32)
+
+
+@pytest.fixture(autouse=True)
+def tmp_settings(tmp_path, monkeypatch):
+    """Tests never read or write the real ~/.parachute/settings.json (main() and apply_settings read it)."""
+    monkeypatch.setattr(settings, "PATH", tmp_path / "settings.json")
 
 
 class Clock:
@@ -894,3 +901,173 @@ def test_session_end_turns_off_the_mic_we_turned_on(env, action):
     # minimize_verified: end_session itself mutes first (ensure_typing; test_end_session_stops_listening_...)
     want = ["ensure_typing", "end_session"] if action == "minimize" else ["end_session"]
     assert names(env.sky)[1:] == want
+
+
+# --- menu bar (T16 part B): status(), pause, billed_s, settings, shutdown/restart, `parachute app`
+
+
+def test_status_is_cached_and_never_asks_skydive(env):
+    st = env.ctl.status
+    assert st() == {"state": "idle", "last_error": None, "last_error_ts": None, "wake_word": "computah"}
+    env.say("Computah, uninstall Ollama")
+    assert st()["state"] == "session"
+    env.sky.working = True
+    poll(env, 1)
+    for name in ("busy", "is_visible", "mic_active", "reply_on_screen"):
+        setattr(env.sky, name, lambda: pytest.fail("status() asked Skydive"))
+    assert st()["state"] == "busy"
+    env.ctl.paused = True
+    assert st()["state"] == "paused"
+
+
+def test_status_error_never_holds_command_text(env):
+    def send(text):
+        raise RuntimeError(f"typed {text!r} but the field shows {text[:3]!r}")
+    env.sky.send_command = send
+    before = time.time()
+    env.say("Computah, email my secret plan")
+    st = env.ctl.status()
+    assert st["last_error"] == "Skydive send_command failed (RuntimeError)" and st["last_error_ts"] >= before
+    assert "secret" not in json.dumps(st) and "ema" not in json.dumps(st)
+
+
+def test_billed_s_counts_busy_or_listening_only(env):
+    env.say("Computah, uninstall Ollama")
+    env.sky.working = True
+    poll(env, 3)  # busy: billed
+    env.sky.working, env.sky.mic = False, True
+    poll(env, 2)  # Skydive listening: billed
+    env.sky.mic = False
+    poll(env, int(env.cfg.skydive.done_grace_s))  # neither: free
+    end = ended(env)[-1]
+    assert end["end_reason"] == "done" and end["billed_s"] == 5.0 and end["billed_s"] <= end["open_s"]
+    assert env.ctl.billed_s == 0.0  # reset for the next session
+
+
+def test_billed_s_never_exceeds_open_s(env):
+    env.say("Computah, uninstall Ollama")
+    env.ctl.billed_s = 999.0  # e.g. a long poll gap from before the session started
+    env.clock.t += 2
+    env.ctl.shutdown()
+    end = ended(env)[-1]
+    assert end["open_s"] == 2.0 and end["billed_s"] == 2.0
+
+
+def test_paused_ignores_every_wake_but_finishes_the_session_and_guards(env):
+    env.say("Computah, uninstall Ollama")
+    env.ctl.paused = True
+    env.sky.working = True
+    poll(env, 2)
+    n = len(env.events())
+    env.say("Computah stop")
+    assert env.stt.texts == ["Computah stop"] and not env.spotter.fire  # spotter fed, wake ignored
+    assert "stop_task" not in names(env.sky) and env.events()[n:] == [] and env.ctl.active
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s))
+    assert ended(env)[-1]["end_reason"] == "done"
+    env.sky.mic = True  # a hand-opened Skydive left listening: the guard still mutes it
+    poll(env, int(env.cfg.guard.silent_listen_s) + 1)
+    assert "guard" in [e["event"] for e in env.events()]
+
+
+def test_apply_settings_live_but_wake_word_waits_for_restart(env, monkeypatch):
+    for key, value in [("skydive.busy_wake", "queue"), ("skydive.reply_linger_s", 20), ("wake.word", "Jarvis"),
+                       ("paused", True)]:
+        settings.save(key, value)
+    env.ctl.apply_settings()
+    sd = env.cfg.skydive
+    assert (sd.busy_wake, sd.reply_linger_s, env.cfg.wake.word) == ("queue", 20.0, "Jarvis")
+    assert env.ctl.status()["state"] == "paused" and env.ctl.status()["wake_word"] == "computah"
+    settings.save("paused", False)
+    env.ctl.apply_settings()
+    seen = []
+    monkeypatch.setattr(m, "parse_command", lambda text, w: seen.append(w) or fake_parse(text, w))
+    env.cfg.wake.aliases, env.cfg.wake.stop_phrases = ["jarvy"], ["halt"]
+    env.say("Computah, open Safari")  # still the running word until a restart
+    assert env.sky.calls[-1] == ("send_command", "open Safari")
+    w = seen[-1]  # word and aliases: what the spotter was built with; stop phrases: live
+    assert (w.word, "jarvy" in w.aliases, w.stop_phrases) == ("computah", False, ["halt"])
+
+
+class LoopMic:
+    """A live-like mic: blocks until closed (closing ends blocks(), like the real stream's end marker)."""
+
+    def __init__(self):
+        self.closed, self.exits = threading.Event(), 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.exits += 1
+        self.closed.set()
+
+    def drain(self):
+        pass
+
+    def blocks(self):
+        while not self.closed.wait(0.001):
+            yield BLOCK
+
+
+def test_shutdown_is_idempotent_and_closes_the_mic(env):
+    env.ctl.mic = mic = LoopMic()
+    env.say("Computah, uninstall Ollama")
+    env.ctl.shutdown()
+    env.ctl.shutdown()
+    assert mic.exits == 1 and [e["end_reason"] for e in ended(env)] == ["exit"]
+
+
+def test_shutdown_from_the_menu_stops_the_loop_thread(env):
+    env.ctl.mic = mic = LoopMic()
+    env.say("Computah, uninstall Ollama")
+    env.ctl.thread = t = threading.Thread(target=env.ctl.run, daemon=True)
+    t.start()
+    env.ctl.shutdown()  # the menu's Quit, on the main thread
+    assert not t.is_alive() and mic.closed.is_set() and [e["end_reason"] for e in ended(env)] == ["exit"]
+
+
+def test_restart_reexecs_the_same_command(env, monkeypatch):
+    execs = []
+    monkeypatch.setattr(m.os, "execv", lambda *a: execs.append(a))  # never exec for real
+    monkeypatch.setattr(m.sys, "orig_argv", ["/usr/bin/python3", "-m", "parachute", "app", "--config", "c.toml"])
+    env.say("Computah, uninstall Ollama")
+    env.ctl.restart()
+    assert ended(env)[-1]["end_reason"] == "exit"
+    assert execs == [(m.sys.executable, [m.sys.executable, "-m", "parachute", "app", "--config", "c.toml"])]
+
+
+@pytest.mark.parametrize("cmd", ["run", "app"])
+def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, monkeypatch, cmd):
+    import types
+
+    import parachute.menubar as menubar
+    stt = types.ModuleType("parachute.stt")
+    stt.Transcriber = lambda cfg: SimpleNamespace(warm=lambda: None)  # no MLX
+    monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
+    words, calls = [], []
+    monkeypatch.setattr(m, "Mic", lambda lookback: LoopMic())
+    monkeypatch.setattr(m, "Vad", lambda: Vad())
+    monkeypatch.setattr(m, "WakeSpotter", lambda w: words.append(w.word) or Spotter())
+    monkeypatch.setattr(m.Controller, "run", lambda self: calls.append(("run", threading.current_thread())))
+
+    class Thread:
+        def __init__(self, target, name, daemon):
+            calls.append(("thread", daemon))
+            self.target = target
+
+        def start(self):
+            calls.append("start")  # never really started
+    monkeypatch.setattr(m.threading, "Thread", Thread)
+    monkeypatch.setattr(menubar, "run_menubar", lambda ctl, path: calls.append(("menubar", ctl, path)))
+    settings.save("wake.word", "Jarvis")
+    settings.save("paused", True)
+    (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
+    m.main([cmd, "--config", str(tmp_path / "c.toml")])
+    assert words == ["Jarvis"]  # settings.json applied before the spotter is built
+    if cmd == "run":  # headless, as before
+        assert calls == [("run", threading.main_thread())]
+        return
+    ctl = calls[2][1]
+    assert calls == [("thread", True), "start", ("menubar", ctl, str(tmp_path / "c.toml"))]
+    assert ctl.paused and ctl.status()["wake_word"] == "Jarvis" and ctl.thread.target == ctl.run
