@@ -5,7 +5,8 @@
 #   scripts/build_app.sh --team TEAMID [--identity ID] [--print-plan]
 # Briefcase signs the helper like any library: the app's entitlements and no identifier, which setup_keyboard.sh's
 # check refuses. So the helper is re-signed on its own (identifier io.github.adamnaghs.parachute.keyboard, hardened
-# runtime, no entitlements), the app re-sealed over it, and the dmg made here, then verified before anything ships.
+# runtime, no entitlements), as is micwatch (skydive.py's replayd check, parachute/bin/micwatch), the app re-sealed
+# over both, and the dmg made here, then verified before anything ships.
 # --identity: a Developer ID Application identity. The app is then notarized and stapled (so the copy in
 #   /Applications carries its ticket), the dmg built from it, then the dmg notarized and stapled (notarytool keychain
 #   profile briefcase-macOS-TEAMID). Without it everything is signed ad hoc and nothing is notarized: fine for
@@ -86,7 +87,9 @@ NAME=$(sed -n 's/^formal_name = "\(.*\)"$/\1/p' pyproject.toml | head -n 1) # Br
 APP=build/parachute/macos/app/$NAME.app # Briefcase's build dir is the app's lowercase name
 ENTITLEMENTS=build/parachute/macos/app/Entitlements.plist # Briefcase writes it from pyproject's entitlement.*
 HELPER=$APP/Contents/Resources/app/parachute/bin/parachute-keyboard
+MICWATCH=$APP/Contents/Resources/app/parachute/bin/micwatch
 APP_ID=io.github.adamnaghs.parachute HELPER_ID=io.github.adamnaghs.parachute.keyboard
+MICWATCH_ID=io.github.adamnaghs.parachute.micwatch
 DMG=dist/$NAME-$VERSION.dmg
 SIGN=${IDENTITY:--}
 # setup_keyboard.sh's and the helper's requirements, minus "and notarized" (that holds only after notarizing)
@@ -104,6 +107,8 @@ sign() { # $1 = path, then codesign options; a real identity adds a secure times
 }
 
 step scripts/build_keyboard.sh --team "$TEAM" # checks TEAM; -> parachute/bin/parachute-keyboard
+# build_helpers.sh's swiftc -O, but into the package and for the app's macOS 14 (swiftc's default is this Mac's macOS)
+step swiftc -O -target arm64-apple-macos14.0 helpers/micwatch.swift -o parachute/bin/micwatch
 step mkdir -p parachute/scripts
 step install -m 755 scripts/setup_keyboard.sh scripts/uninstall_keyboard.sh parachute/scripts/
 step scripts/fetch_models.sh # skips what's already there
@@ -117,13 +122,18 @@ else
   step uvx --python 3.12 briefcase package macOS --no-input --adhoc-sign
 fi
 
-# The helper on its own, then the app over it (not --deep: Briefcase's nested signatures stay).
+# The helpers on their own, then the app over them (not --deep: Briefcase's nested signatures stay).
 sign "$HELPER" --options runtime --identifier "$HELPER_ID"
+sign "$MICWATCH" --options runtime --identifier "$MICWATCH_ID"
 sign "$APP" --options runtime --entitlements "$ENTITLEMENTS"
 
 check "the helper has no entitlements" no_entitlements "$HELPER"
 check "the helper is $HELPER_ID" identifier_is "$HELPER" "$HELPER_ID"
 check "the helper has the hardened runtime" hardened "$HELPER"
+check "micwatch is in the app, executable" test -x "$MICWATCH"
+check "micwatch has no entitlements" no_entitlements "$MICWATCH"
+check "micwatch is $MICWATCH_ID" identifier_is "$MICWATCH" "$MICWATCH_ID"
+check "micwatch has the hardened runtime" hardened "$MICWATCH"
 check "the app is $APP_ID" identifier_is "$APP" "$APP_ID"
 check "the app has the hardened runtime" hardened "$APP"
 check "the app verifies (deep, strict)" codesign --verify --deep --strict -- "$APP"

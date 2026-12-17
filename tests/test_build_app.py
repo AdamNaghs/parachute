@@ -118,3 +118,21 @@ def test_ad_hoc_plan_shows_both_notarization_blocks():
         "Ad hoc, skipped: notarizing the app. With --identity this runs:",
         "Ad hoc, skipped: notarizing the dmg. With --identity this runs:"]
     assert sum(line.startswith("+ xcrun notarytool submit") for line in lines) == 2
+
+
+@pytest.mark.parametrize("identity", [(), ("--identity", "Developer ID Application: Test (ABCDE12345)")])
+def test_micwatch_is_built_into_the_package_then_re_signed_before_the_app_and_checked(identity):
+    lines = plan(*identity)
+    order = ["+ swiftc -O -target arm64-apple-macos14.0 helpers/micwatch.swift -o parachute/bin/micwatch",
+             "+ uvx --python 3.12 briefcase create", "+ uvx --python 3.12 briefcase package",
+             "--options runtime --identifier io.github.adamnaghs.parachute.micwatch -- "
+             "build/parachute/macos/app/Parachute.app/Contents/Resources/app/parachute/bin/micwatch",
+             "--options runtime --entitlements build/parachute/macos/app/Entitlements.plist -- "
+             "build/parachute/macos/app/Parachute.app",
+             "+ check: micwatch is in the app, executable", "+ check: micwatch has no entitlements",
+             "+ check: micwatch is io.github.adamnaghs.parachute.micwatch",
+             "+ check: micwatch has the hardened runtime", "+ ditto -c -k --keepParent"]
+    at = [next(i for i, line in enumerate(lines) if step in line) for step in order]
+    assert at == sorted(at)
+    resign = next(line for line in lines if "parachute.micwatch --" in line)
+    assert "--entitlements" not in resign and ("--timestamp" in resign) is bool(identity)
