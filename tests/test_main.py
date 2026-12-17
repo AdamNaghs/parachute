@@ -27,6 +27,7 @@ def tmp_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "PATH", tmp_path / "settings.json")
     monkeypatch.setattr(config, "LOCK", tmp_path / "parachute.lock")
     monkeypatch.setattr(config, "LOG", tmp_path / "parachute.log")
+    monkeypatch.setattr(config, "HOME_CONFIG", tmp_path / "c.toml")  # what every non-dry run reads
 
 
 class Clock:
@@ -695,7 +696,7 @@ def test_report_sums(tmp_path):
 
 def test_cli_report(tmp_path, capsys):
     (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
-    m.main(["report", "--config", str(tmp_path / "c.toml")])
+    m.main(["report"])
     assert "today: 0 sessions" in capsys.readouterr().out
 
 
@@ -793,7 +794,7 @@ def test_cli_report_counts_prewarm_wasted(tmp_path, capsys):
     led = tmp_path / "l.jsonl"
     led.write_text(json.dumps({"ts": time.time(), "event": "prewarm_wasted", "open_s": 1.2}) + "\n")
     (tmp_path / "c.toml").write_text(f'[log]\nledger = "{led}"\n')
-    m.main(["report", "--config", str(tmp_path / "c.toml")])
+    m.main(["report"])
     assert "0 false triggers, 1 prewarm wasted" in capsys.readouterr().out
 
 
@@ -1085,7 +1086,7 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
     settings.save("wake.word", "Jarvis")
     settings.save("paused", True)
     (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
-    m.main([cmd, "--config", str(tmp_path / "c.toml"), *extra])
+    m.main([cmd, *extra, *(["--config", str(tmp_path / "c.toml")] if extra else [])])  # else HOME_CONFIG
     assert words == ["Jarvis"]  # settings.json applied before the spotter is built
     if cmd == "run":  # headless, as before
         assert calls == [("run", threading.main_thread())]
@@ -1140,7 +1141,7 @@ def test_cli_falls_back_to_config_wake_word_if_the_override_cannot_be_spotted(tm
     settings.save("wake.word", "Qxz")
     settings.save("wake.aliases", ["qux"])
     (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
-    m.main(["run", "--config", str(tmp_path / "c.toml")])  # starts instead of crashing
+    m.main(["run"])  # starts instead of crashing
     toml = Config().wake
     assert built == [(toml.word, toml.aliases), ("run", toml.word)] and prompts == [toml.word]
     assert "settings: wake word 'Qxz' doesn't tokenize, using config.toml's" in capsys.readouterr().out
@@ -1242,10 +1243,11 @@ class Reached(Exception):
     pass
 
 
-@pytest.fixture
-def app_main(monkeypatch):
-    """main() inside parachute.app, stopped at config.load (which records the path it was given)."""
-    monkeypatch.setattr(m, "in_app_bundle", lambda: True)
+@pytest.fixture(params=[True, False], ids=["app", "source"])
+def stopped_main(request, monkeypatch):
+    """main(), stopped at config.load (which records the path it was given), with in_app_bundle() forced either
+    way: it reads argv[0], which the caller sets, so no lock may depend on it."""
+    monkeypatch.setattr(m, "in_app_bundle", lambda: request.param)
     loaded = []
 
     def load(path):
@@ -1259,56 +1261,56 @@ def app_main(monkeypatch):
     (["run", "--wav", "x.wav"], "--wav"),
     (["run", "--config", "x.toml"], "--config"),
     (["--wav", "x.wav", "--config", "x.toml"], "--wav and --config"),
+    (["app", "--wav", "x.wav"], "--wav"),
     (["report", "--config", "x.toml"], "--config"),
 ])
-def test_the_app_argv_parser_refuses_wav_and_config_without_dry_run(app_main, args, refused, capsys):
+def test_the_argv_parser_refuses_wav_and_config_without_dry_run(stopped_main, args, refused, capsys):
     with pytest.raises(SystemExit) as exit_:
         m.main(args)
-    assert exit_.value.code == 2 and app_main == []  # an int: Briefcase's stub shows no crash dialog
-    assert capsys.readouterr().err == f"parachute: {refused} only with --dry-run inside parachute.app\n"
+    assert exit_.value.code == 2 and stopped_main == []  # an int: Briefcase's stub shows no crash dialog
+    assert capsys.readouterr().err == f"parachute: {refused} only with --dry-run\n"
 
 
 @pytest.mark.parametrize("args", [["run", "--dry-run", "--wav", "x.wav", "--config", "x.toml"],
                                   ["--dry-run", "--config", "x.toml"]])
-def test_the_app_takes_wav_and_config_with_dry_run(app_main, args):
+def test_a_dry_run_takes_wav_and_config(stopped_main, args):
     with pytest.raises(Reached):
         m.main(args)
-    assert app_main == [Path("x.toml")]
+    assert stopped_main == [Path("x.toml")]
 
 
-def test_the_app_reads_only_its_home_config(app_main, tmp_path, monkeypatch):
+@pytest.mark.parametrize("cmd", [["run"], ["app"], ["report"], []])
+def test_a_run_that_can_type_reads_only_the_home_config(stopped_main, cmd, tmp_path, monkeypatch):
     (tmp_path / "config.toml").write_text("")
     monkeypatch.chdir(tmp_path)  # the caller picks the cwd: its ./config.toml doesn't count
     with pytest.raises(Reached):
-        m.main(["run"])
-    assert app_main == [config.HOME_CONFIG]
+        m.main(cmd)
+    assert stopped_main == [config.HOME_CONFIG]
 
 
-def test_only_run_app_and_report_exist(app_main, capsys):
+def test_a_dry_run_still_reads_the_cwd_config(stopped_main, tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text("")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(Reached):
+        m.main(["run", "--dry-run"])
+    assert stopped_main == [Path("config.toml")]
+
+
+def test_only_run_app_and_report_exist(stopped_main, capsys):
     with pytest.raises(SystemExit) as exit_:
         m.main(["type"])
     assert exit_.value.code == 2 and "invalid choice: 'type'" in capsys.readouterr().err
 
 
-def test_source_runs_keep_wav_config_and_the_cwd_config(app_main, tmp_path, monkeypatch):
-    monkeypatch.setattr(m, "in_app_bundle", lambda: False)
-    with pytest.raises(Reached):
-        m.main(["run", "--wav", "x.wav", "--config", "y.toml"])
-    (tmp_path / "config.toml").write_text("")
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(Reached):
-        m.main(["run"])
-    assert app_main == [Path("y.toml"), Path("config.toml")]
-
-
-def test_the_app_ignores_parachute_models_unless_dry_run(second_instance, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(config, "HOME_CONFIG", tmp_path / "c.toml")
+@pytest.mark.parametrize("bundle", [True, False], ids=["app", "source"])
+def test_parachute_models_is_ignored_unless_dry_run(bundle, second_instance, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(m, "in_app_bundle", lambda: bundle)
     evil = tmp_path / "evil"
     monkeypatch.setenv("PARACHUTE_MODELS", str(evil))
     with pytest.raises(SystemExit):
         m.main(["run"])  # stops at the lock another parachute holds, after the models check
     assert "PARACHUTE_MODELS" not in os.environ and config.models_dir() != evil
-    assert "parachute: ignoring PARACHUTE_MODELS inside parachute.app" in capsys.readouterr().out
+    assert "parachute: ignoring PARACHUTE_MODELS without --dry-run" in capsys.readouterr().out
     monkeypatch.setenv("PARACHUTE_MODELS", str(evil))
     with pytest.raises(SystemExit):
         m.main(["run", "--dry-run", "--config", str(tmp_path / "c.toml")])
@@ -1316,7 +1318,7 @@ def test_the_app_ignores_parachute_models_unless_dry_run(second_instance, tmp_pa
 
 
 def test_a_dry_run_never_reaches_the_keyboard_helper(env, monkeypatch, capsys):
-    """The app takes --wav only with --dry-run, so no dry-run path may ping, type or press a key."""
+    """Only a dry run takes --wav, --config or PARACHUTE_MODELS, so no dry-run path may ping, type or press a key."""
     for name in ("ping", "type_text", "key"):
         monkeypatch.setattr(keyboard, name, lambda *a, _n=name, **k: pytest.fail(f"keyboard.{_n} in a dry run"))
 
@@ -1362,7 +1364,7 @@ def test_a_source_run_the_helper_refuses_says_so_once_and_stops(refusal, tmp_pat
         monkeypatch.setattr(keyboard, "ping", refuse)
     monkeypatch.setitem(sys.modules, "parachute.stt", None)  # importing it would mean main went on
     with pytest.raises(SystemExit) as exit_:
-        m.main(["run", "--config", str(tmp_path / "c.toml")])
+        m.main(["run"])
     assert exit_.value.code == 1 and len(pings) == (refusal != "no socket")  # one ping, no retry
     assert capsys.readouterr().err == m.SOURCE_ONLY + "\n"
 
