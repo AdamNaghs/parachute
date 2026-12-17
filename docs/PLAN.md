@@ -305,6 +305,56 @@ Skydive reads only hardware-level keys (§2), so typed delivery goes through Kar
   4. restore the clipboard if its changeCount is still ours;
   5. Return.
 
+### T14–T16 (landed 2026-12-17, main at 46d5048, 344 tests)
+- **T14:** a bare "Computah" chimes, skips the pre-chime audio, and waits `capture.followup_wait_s` for the command.
+- **T15a–e: never touch a busy Skydive.**
+  - focus regrab by AX only;
+  - `busy_wake` listen|queue;
+  - adopt a busy Skydive the user started by hand;
+  - `mic_while_busy` off|on;
+  - no Control+Space while busy, even at exit.
+- **T16 menu bar (`parachute app`):**
+  - status line, including "Stopped" when the listener dies;
+  - today and 7-day commands, saved and billed minutes;
+  - every user-facing setting, saved to `~/.parachute/settings.json`. Only the wake word and aliases restart.
+
+### Release as a signed app (decided by the user 2026-12-17: signed app before going public)
+Goal: a notarized `parachute.app` (menu bar only, Apple Silicon, macOS 14+) that a non-developer downloads as a .dmg from GitHub Releases. The repo stays private until R5. A source install stays supported for developers.
+
+Why sign:
+- Gatekeeper accepts it.
+- Microphone and Accessibility are granted to parachute itself, not to Terminal, which today lends both to anything run in it.
+- The grants survive updates because the signing identity is stable.
+- The keyboard helper can check that the caller really is parachute.app.
+
+Phases:
+- **R0, user (needs the Account Holder role):**
+  - create a **Developer ID Application** certificate in Xcode → Settings → Accounts → Manage Certificates. Only the Apple Development certificate exists today.
+  - store notarization credentials with `xcrun notarytool store-credentials`, using an app-specific password. The user does this themselves; secrets never go in chat.
+  - No Developer ID Installer certificate is needed: we ship a .dmg, not a .pkg.
+- **R1, spike (no certificates needed, ad-hoc signing).** Briefcase (`[tool.briefcase]` in pyproject) builds the app:
+  - prove mlx (mlx.metallib next to libmlx), sherpa-onnx, sounddevice (PortAudio) and pyobjc load inside the bundle;
+  - check `--dry-run --wav` transcribes and the menu appears;
+  - report bundle size, and whether the stub ignores PYTHONPATH and user site-packages.
+  - Fallback if Briefcase can't do it: PyInstaller (onedir).
+- **R2, app mode:**
+  - config moves to `~/.parachute/config.toml`; the KWS and VAD models ship inside the app (Apache-2.0 and MIT);
+  - the menu appears before Whisper loads, with "Downloading speech model…" on first run;
+  - a menu onboarding section: Accessibility, Microphone, "Install keyboard helper…" (admin prompt running the bundled setup script), "Uninstall…";
+  - "Open at login" via SMAppService (pyobjc-framework-ServiceManagement);
+  - `permission.microphone`, `LSUIElement`, `min_os_version` 14.
+- **R3, helper:**
+  - a release build checks the peer's code signature over the socket (audit token → SecCode → requirement: identifier `io.github.adamnaghs.parachute`, team = ours), as a compile-time option. The source build keeps the uid check, so `uv run parachute` still works with a source-built helper.
+  - It's signed with hardened runtime and bundled in the app.
+  - The app turns library validation on (`disable-library-validation = false`), so the signature check means something.
+- **R4, sign, notarize, staple:** `briefcase package macOS` with the user's identity, run by the planner with the user present (keychain prompts). Verify with `spctl -a -vvv` and `stapler validate`.
+- **R5, fresh-install test, then public:**
+  - install on a fresh macOS user account from the .dmg, following only the README;
+  - then show the user and make the repo public;
+  - publish GitHub Release v0.1.0 with the .dmg and its SHA-256.
+
+Not planned: auto-update (Sparkle; users check Releases), Intel builds (MLX needs Apple Silicon), Mac App Store (sandboxing rules out the helper and AX control).
+
 ## 7. Open questions (planner tracks these)
 - Answered live at 03:05 with helper 6f7944f: ⌘V from the virtual keyboard pastes into Skydive's composer (85 chars, exact match, in 0.05 s). Saving the clipboard (0.01 s) and restoring it raised no macOS prompt.
 
