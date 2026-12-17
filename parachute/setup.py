@@ -20,6 +20,8 @@ NOT_DETERMINED, AUTHORIZED = 0, 3  # AVAuthorizationStatus (1 restricted, 2 deni
 LOGIN_ENABLED, LOGIN_APPROVAL = 1, 2  # SMAppServiceStatus (0 not registered, 3 not found)
 CANCELLED = -128  # AppleScript's "User canceled.": the password dialog's Cancel
 POLL_S, OK_PING_S = 3.0, 60.0  # a missing helper is pinged every poll, a working one every minute
+VHID_TEAM, VHID_ID = "G43BCU2T37", "org.pqrs.Karabiner-DriverKit-VirtualHIDDevice"  # Karabiner's driver extension
+APPROVE_NEEDED = "approve the keyboard driver in System Settings, then choose Install keyboard helper again"
 
 # Constant source: the prompt (item 1) and the command (the rest) arrive as argv and every command word goes through
 # `quoted form of`, never into this text. 2>&1 keeps the script's whole output for the log; the shell's last line
@@ -83,6 +85,17 @@ def outcome(job: str, code: int, reason: str) -> tuple[str, str, str, list[str]]
     return f"Keyboard helper not {job}ed", reason or f"exit code {code}", "Show log", ["-t", str(config.LOG)]
 
 
+def driver_enabled(listing: str) -> bool:
+    """`systemextensionsctl list` output -> Karabiner's driver is activated and enabled (the user approved it).
+    Rows are tab-separated: enabled, active, teamID, bundleID (version), name, [state]. Anything else: no."""
+    for row in listing.splitlines():
+        cols = row.split("\t")
+        if (len(cols) == 6 and cols[2] == VHID_TEAM and cols[3].split(" (")[0] == VHID_ID
+                and cols[5] == "[activated enabled]"):
+            return True
+    return False
+
+
 def team_id() -> str | None:
     """The Team ID in this process's own code signature: parachute.app signed with a Developer ID. None if ad hoc
     or unsigned. ctypes, because pyobjc-framework-Security isn't a dependency."""
@@ -133,6 +146,15 @@ class System:
         except RuntimeError:
             return False
 
+    def driver_approved(self) -> bool:
+        """Read as the user, no root; a hang or failure counts as not approved."""
+        try:
+            listing = subprocess.run(["/usr/bin/systemextensionsctl", "list"], capture_output=True, text=True,
+                                     timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return driver_enabled(listing)
+
     def login(self) -> int:
         from ServiceManagement import SMAppService
         return int(SMAppService.mainAppService().status())
@@ -165,6 +187,7 @@ class Setup:
         self.helper = None  # None: not checked (yet, or never in a dry run)
         self.login = None  # SMAppServiceStatus; None hides the item
         self.job = None  # "install" or "uninstall" while osascript runs
+        self.waiting = self.approved = False  # setup exited 2: the driver awaits the user's approval; approved yet?
         self.done = None  # (job, exit code, reason) for the main thread's alert
         self.pinged, self.logged = 0.0, None
         self.spawn = lambda fn, *args: threading.Thread(target=fn, args=args, daemon=True).start()
@@ -178,6 +201,8 @@ class Setup:
         if self.check_helper and self.job is None and (self.helper is not True or now - self.pinged >= OK_PING_S):
             self.pinged = now
             self.helper = self.sys.ping()
+        if self.waiting and self.job is None:
+            self.approved = self.sys.driver_approved()
         if (needs := self.needs()) != self.logged:
             self.logged = needs
             print(f"setup: needs {', '.join(needs) or 'nothing'}", flush=True)
@@ -194,7 +219,8 @@ class Setup:
 
     def needs(self) -> list[str]:
         return [name for name, missing in (("Accessibility", not self.trusted), ("Microphone", self.mic != AUTHORIZED),
-                                           ("keyboard helper", self.helper is False)) if missing]
+                                           (APPROVE_NEEDED if self.waiting and not self.approved else
+                                            "keyboard helper", self.helper is False)) if missing]
 
     def view(self) -> dict:
         """Menu item key -> title, or None to hide it; "login" is a check mark."""
@@ -202,7 +228,8 @@ class Setup:
         return {
             "ax": "Allow Accessibility…" if not self.trusted else None,
             "mic": "Allow Microphone…" if self.mic != AUTHORIZED else None,
-            "install": "Install keyboard helper…" if missing and idle and self.team else None,
+            "install": (("Finish installing keyboard helper…" if self.approved else "Install keyboard helper…")
+                        if missing and idle and self.team else None),
             "installing": "Installing keyboard helper…" if self.job == "install" else None,
             "unsigned": "Install needs a signed build" if missing and idle and not self.team else None,
             "uninstall": "Uninstall keyboard helper…" if self.helper and idle and self.team else None,
@@ -247,4 +274,6 @@ class Setup:
         print(f"setup: {job} exit {code}", *(out + "\n" + err).strip().splitlines(), sep="\n", flush=True)  # Show log
         if code == 0:  # setup restarted the helper: its first check of us is slow again
             self.helper = self.sys.ping(keyboard.FIRST_TIMEOUT_S) if job == "install" else False
+        if job == "install" and code in (0, 2):  # 2: setup stopped before the helper, so it must run again
+            self.waiting, self.approved = code == 2, False
         self.done, self.job = (job, code, reason), None

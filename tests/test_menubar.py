@@ -320,3 +320,8 @@ def test_install_and_uninstall_run_only_after_the_confirm(press, monkeypatch):
                   "types only for parachute", "two background items", "administrator password once"):
         assert words in install_text
     assert [a[2] for a in alerts] == [("Install", "Cancel"), ("Uninstall", "Cancel")]
+
+
+def test_waiting_for_driver_approval_says_what_to_do():
+    assert menubar.status_line(FakeController().status(), NOW, [setup.APPROVE_NEEDED]) == (
+        "Setup needed: approve the keyboard driver in System Settings, then choose Install keyboard helper again")

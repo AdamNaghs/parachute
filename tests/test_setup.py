@@ -14,7 +14,7 @@ class FakeSystem:
     def __init__(self, trusted=True, mic=AUTHORIZED, helper=True, login=0, out="EXIT:0", err=""):
         self.is_trusted, self.mic_status, self.helper, self.status = trusted, mic, helper, login
         self.out, self.err, self.calls = out, err, []
-        self.after_register = LOGIN_ENABLED
+        self.after_register, self.driver = LOGIN_ENABLED, False
 
     def trusted(self):
         return self.is_trusted
@@ -31,6 +31,10 @@ class FakeSystem:
     def ping(self, timeout_s=None):
         self.calls.append(("ping", timeout_s))
         return self.helper
+
+    def driver_approved(self):
+        self.calls.append("driver_approved")
+        return self.driver
 
     def login(self):
         return self.status
@@ -233,3 +237,52 @@ def test_open_at_login_is_hidden_outside_the_bundle_and_in_a_dry_run():
     s = make(login=False)
     s.poll(0)
     assert s.view()["login"] is None and s.login is None
+
+
+HEADER = ("--- com.apple.system_extension.driver_extension (Go to 'System Settings > General > Login Items & "
+          "Extensions > Driver Extensions' to modify these system extension(s))\n"
+          "enabled\tactive\tteamID\tbundleID (version)\tname\t[state]\n")
+KARABINER = ("*\t*\tG43BCU2T37\torg.pqrs.Karabiner-DriverKit-VirtualHIDDevice (1.8.0/1.8.0)\t"
+             "org.pqrs.Karabiner-DriverKit-VirtualHIDDevice\t[activated enabled]")  # captured on the dev Mac
+
+
+@pytest.mark.parametrize("listing, enabled", [
+    ("1 extension(s)\n" + HEADER + KARABINER + "\n", True),
+    (HEADER + KARABINER.replace("*\t*", "\t*").replace("[activated enabled]", "[activated waiting for user]"), False),
+    (HEADER + KARABINER.replace("[activated enabled]", "[activated disabled]"), False),
+    (HEADER + KARABINER.replace("[activated enabled]", "[terminated waiting to uninstall on reboot]") + "\n"
+     + KARABINER, True),  # an old copy on its way out, and the approved one
+    ("0 extension(s)\n", False),  # absent
+    (HEADER + KARABINER.replace("G43BCU2T37", "ABCDE12345"), False),  # the same bundle ID from another team
+    (HEADER + KARABINER.replace("\t", " "), False),  # garbled: no tabs
+    (KARABINER[:60], False),  # truncated
+    ("", False),
+])
+def test_driver_enabled_reads_only_karabiners_activated_enabled_row(listing, enabled):
+    assert setup.driver_enabled(listing) is enabled
+
+
+def test_after_exit_2_the_menu_waits_for_approval_then_offers_to_finish(capsys):
+    s = make(out="2/6 driver\nApprove it, then run setup again\nEXIT:2", helper=False)
+    s.poll(0)
+    s.install()
+    assert s.waiting and s.needs() == [setup.APPROVE_NEEDED]
+    assert s.view()["install"] == "Install keyboard helper…"
+    s.poll(3)  # not approved yet
+    s.sys.driver = True
+    s.poll(6)
+    assert s.needs() == ["keyboard helper"] and s.view()["install"] == "Finish installing keyboard helper…"
+    assert s.sys.calls.count("driver_approved") == 2  # only while waiting, once per poll
+    s.sys.out, s.sys.helper = "Done.\nEXIT:0", True
+    s.install()
+    s.poll(9)
+    assert not s.waiting and s.needs() == [] and s.sys.calls.count("driver_approved") == 2
+
+
+def test_cancel_keeps_waiting_for_approval():
+    s = make(out="EXIT:2", helper=False)
+    s.poll(0)
+    s.install()
+    s.sys.out = "User canceled.\nEXIT:-128"
+    s.install()
+    assert s.waiting and s.needs() == [setup.APPROVE_NEEDED]
