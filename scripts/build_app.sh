@@ -6,7 +6,8 @@
 # Briefcase signs the helper like any library: the app's entitlements and no identifier, which setup_keyboard.sh's
 # check refuses. So the helper is re-signed on its own (identifier io.github.adamnaghs.parachute.keyboard, hardened
 # runtime, no entitlements), the app re-sealed over it, and the dmg made here, then verified before anything ships.
-# --identity: a Developer ID Application identity; the dmg is then notarized and stapled last (notarytool keychain
+# --identity: a Developer ID Application identity. The app is then notarized and stapled (so the copy in
+#   /Applications carries its ticket), the dmg built from it, then the dmg notarized and stapled (notarytool keychain
 #   profile briefcase-macOS-TEAMID). Without it everything is signed ad hoc and nothing is notarized: fine for
 #   checking the bundle's layout and signatures, but it doesn't launch, because library validation (on: see
 #   pyproject's entitlements) refuses ad hoc libraries, which carry no Team ID.
@@ -25,16 +26,55 @@ while [ $# -gt 0 ]; do
   shift
 done
 cd "$(dirname "$0")/.."
+PROFILE=briefcase-macOS-$TEAM # the notarytool keychain profile `briefcase package --identity` stores
 
 step() { # print the command; run it unless --print-plan
   echo "+ $*"
   [ -n "$PLAN" ] || "$@"
 }
+die() {
+  echo "build_app: FAILED: $*" >&2
+  exit 1
+}
 check() { # $1 = what must hold, then a test command; aborts the build if it fails (skipped with --print-plan)
   what=$1
   shift
   echo "+ check: $what"
-  [ -n "$PLAN" ] || "$@" || { echo "build_app: FAILED: $what" >&2; exit 1; }
+  [ -n "$PLAN" ] || "$@" || die "$what"
+}
+json_field() { # $1 = key, $2 = notarytool's JSON output; empty if it isn't JSON or lacks the key
+  printf '%s' "$2" | plutil -extract "$1" raw -o - - 2>/dev/null || true
+}
+notarize() { # $1 = file to submit; aborts unless notarytool's verdict is Accepted
+  echo "+ xcrun notarytool submit $1 --keychain-profile $PROFILE --wait --output-format json"
+  [ -z "$PLAN" ] || return 0
+  rc=0
+  out=$(xcrun notarytool submit "$1" --keychain-profile "$PROFILE" --wait --output-format json) || rc=$?
+  printf '%s\n' "$out"
+  status=$(json_field status "$out")
+  id=$(json_field id "$out")
+  if [ "$rc" -ne 0 ] || [ "$status" != Accepted ]; then
+    echo "build_app: FAILED: notarizing $1: exit $rc, status ${status:-none}, submission ${id:-none}" >&2
+    echo "build_app: see why: xcrun notarytool log ${id:-<submission id>} --keychain-profile $PROFILE" >&2
+    exit 1
+  fi
+}
+gatekeeper() { # $1 = path, then spctl options; true only if Gatekeeper accepts it as notarized
+  path=$1
+  shift
+  echo "+ spctl -a -vvv${*:+ $*} $path"
+  [ -z "$PLAN" ] || return 0
+  out=$(spctl -a -vvv "$@" "$path" 2>&1) || { printf '%s\n' "$out"; return 1; }
+  printf '%s\n' "$out"
+  printf '%s\n' "$out" | grep -qx "source=Notarized Developer ID"
+}
+adhoc_shows() { # ad hoc: print the next block (it needs the real identity) instead of running it
+  [ -z "$IDENTITY" ] || return 0
+  SAVED_PLAN=$PLAN PLAN=1
+  echo "Ad hoc, skipped: $1. With --identity this runs:"
+}
+adhoc_done() {
+  [ -n "$IDENTITY" ] || PLAN=$SAVED_PLAN
 }
 signature() { codesign -dv -- "$1" 2>&1; }
 no_entitlements() { [ -z "$(codesign -d --entitlements - --xml -- "$1" 2>/dev/null)" ]; }
@@ -92,7 +132,19 @@ if [ -n "$IDENTITY" ]; then
     codesign --verify --strict --test-requirement="=$(requirement "$APP_ID")" -- "$APP"
 fi
 
-# Our own dmg, from the re-signed app (Briefcase's has the app as it signed it).
+# Notarize and staple the app itself: setup's requirement for the helper ends in "and notarized", and with the
+# ticket stapled neither it nor Gatekeeper depends on an online lookup.
+adhoc_shows "notarizing the app"
+step rm -f build/parachute-app.zip
+step ditto -c -k --keepParent "$APP" build/parachute-app.zip
+notarize build/parachute-app.zip
+step xcrun stapler staple "$APP"
+step xcrun stapler validate "$APP"
+gatekeeper "$APP" || die "Gatekeeper doesn't accept $APP as notarized"
+step rm -f build/parachute-app.zip
+adhoc_done
+
+# Our own dmg, from the re-signed (and with --identity, stapled) app; Briefcase's has the app as it signed it.
 step rm -rf build/dmg build/parachute-rw.dmg "$DMG"
 step mkdir -p build/dmg dist
 step ditto "$APP" build/dmg/parachute.app
@@ -103,22 +155,17 @@ step hdiutil convert build/parachute-rw.dmg -format ULMO -o "$DMG"
 sign "$DMG"
 step rm -rf build/dmg build/parachute-rw.dmg
 
-NOTARIZE="xcrun notarytool submit $DMG --keychain-profile briefcase-macOS-$TEAM --wait
-xcrun stapler staple $DMG
-spctl -a -vvv -t open --context context:primary-signature $DMG"
-if [ -z "$IDENTITY" ]; then
-  echo "Ad hoc: not notarizing. With --identity this runs:"
-  echo "$NOTARIZE" | sed 's/^/  /'
-  exit 0
-fi
-step xcrun notarytool submit "$DMG" --keychain-profile "briefcase-macOS-$TEAM" --wait
+adhoc_shows "notarizing the dmg"
+notarize "$DMG"
 step xcrun stapler staple "$DMG"
-step spctl -a -vvv -t open --context context:primary-signature "$DMG"
+step xcrun stapler validate "$DMG"
+gatekeeper "$DMG" -t open --context context:primary-signature || die "Gatekeeper doesn't accept $DMG as notarized"
 MNT=/tmp/parachute-dmg.XXXXXX
 [ -n "$PLAN" ] || MNT=$(mktemp -d "$MNT")
 step hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
 rc=0
-step spctl -a -vvv "$MNT/parachute.app" || rc=$?
+gatekeeper "$MNT/parachute.app" || rc=1
 step hdiutil detach "$MNT"
 step rmdir "$MNT"
-[ "$rc" -eq 0 ] || { echo "build_app: FAILED: Gatekeeper refuses the app in $DMG" >&2; exit 1; }
+[ "$rc" -eq 0 ] || die "Gatekeeper doesn't accept the app in $DMG as notarized"
+adhoc_done

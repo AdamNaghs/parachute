@@ -1,0 +1,120 @@
+"""scripts/build_app.sh: notarization verdicts, the Gatekeeper check and the plan. The script's own functions run
+against stub `xcrun` and `spctl` first on PATH: never the real notarytool, stapler, spctl or the keychain."""
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).parent.parent / "scripts" / "build_app.sh"
+PROFILE = "briefcase-macOS-ABCDE12345"
+STUB = """#!/bin/sh
+case "$(basename "$0") $1 $2" in
+"xcrun notarytool submit" | "spctl -a -vvv") ;;
+*) echo "stub $(basename "$0"): unexpected: $*" >&2; exit 99 ;;
+esac
+printf '%s' "$STUB_OUT"
+exit "${STUB_RC:-0}"
+"""
+
+
+def functions(*names: str) -> str:
+    text = SCRIPT.read_text()
+    return "\n".join(re.search(rf"^{name}\(\) {{.*?^}}$", text, re.M | re.S).group(0) for name in names)
+
+
+def run(tmp_path, body: str, out: str = "", rc: int = 0, *names: str,
+        identity: str = "") -> subprocess.CompletedProcess:
+    stubs = tmp_path / "bin"
+    stubs.mkdir(exist_ok=True)
+    for tool in ("xcrun", "spctl"):
+        (stubs / tool).write_text(STUB)
+        (stubs / tool).chmod(0o755)
+    script = "\n".join([
+        "set -eu",
+        f"PLAN='' IDENTITY='{identity}' PROFILE={PROFILE}",
+        # the guard: the stubs, never the real tools
+        f'[ "$(command -v xcrun)" = "{stubs}/xcrun" ] && [ "$(command -v spctl)" = "{stubs}/spctl" ] || exit 98',
+        functions("step", "die", "json_field", "notarize", "gatekeeper", "adhoc_shows", "adhoc_done", *names),
+        body,
+        "echo CONTINUED",
+    ])
+    env = {**os.environ, "PATH": f"{stubs}:/usr/bin:/bin", "STUB_OUT": out, "STUB_RC": str(rc)}
+    return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env=env, timeout=20)
+
+
+ACCEPTED = '{"id":"2efe2717-52ef-43a5-96dc-0797e4ca1041","message":"Processing complete","status":"Accepted"}'
+INVALID = ACCEPTED.replace("Accepted", "Invalid")
+
+
+@pytest.mark.parametrize("out, rc, status, submission", [
+    (INVALID, 0, "Invalid", "2efe2717-52ef-43a5-96dc-0797e4ca1041"),
+    (INVALID, 1, "Invalid", "2efe2717-52ef-43a5-96dc-0797e4ca1041"),
+    ('{"id":"abc","status":"In Progress"}', 0, "In Progress", "abc"),
+    ("Error: HTTP status code: 401. Unable to authenticate.", 0, "none", "<submission id>"),  # garbage
+    ("", 0, "none", "<submission id>"),  # empty
+    (ACCEPTED, 1, "Accepted", "2efe2717-52ef-43a5-96dc-0797e4ca1041"),  # non-zero exit, even with Accepted
+    ("", 69, "none", "<submission id>"),  # non-zero exit, nothing printed
+])
+def test_notarize_aborts_on_anything_but_accepted(tmp_path, out, rc, status, submission):
+    r = run(tmp_path, "notarize build/parachute-app.zip", out, rc)
+    assert r.returncode == 1 and "CONTINUED" not in r.stdout
+    assert f"notarizing build/parachute-app.zip: exit {rc}, status {status}" in r.stderr
+    assert f"see why: xcrun notarytool log {submission} --keychain-profile {PROFILE}" in r.stderr
+
+
+def test_notarize_continues_on_accepted(tmp_path):
+    r = run(tmp_path, "notarize build/parachute-app.zip", ACCEPTED)
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "CONTINUED" and r.stderr == ""
+    assert f"+ xcrun notarytool submit build/parachute-app.zip --keychain-profile {PROFILE} --wait " \
+           "--output-format json" in r.stdout
+
+
+@pytest.mark.parametrize("out, rc, ok", [
+    ("p.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: X (ABCDE12345)\n", 0, True),
+    ("p.app: accepted\nsource=Developer ID\norigin=Developer ID Application: X (ABCDE12345)\n", 0, False),
+    ("p.app: rejected\nsource=Unnotarized Developer ID\n", 3, False),
+    ("p.app: rejected\nsource=Notarized Developer ID\n", 3, False),  # spctl's exit decides too
+    ("p.app: accepted\nsource=Notarized Developer ID (stale)\n", 0, False),  # the whole line, exactly
+    ("", 0, False),
+])
+def test_gatekeeper_needs_source_notarized_developer_id_exactly(tmp_path, out, rc, ok):
+    r = run(tmp_path, 'gatekeeper p.app || die "not notarized"', out, rc)
+    assert (r.returncode, "CONTINUED" in r.stdout) == ((0, True) if ok else (1, False))
+
+
+def test_ad_hoc_prints_the_notarization_blocks_and_runs_none(tmp_path):
+    body = 'adhoc_shows "notarizing the app"\nnotarize x.zip\nstep xcrun stapler staple p.app\n' \
+           'gatekeeper p.app || die "no"\nadhoc_done\n[ -z "$PLAN" ] && echo PLAN_RESTORED'
+    r = run(tmp_path, body, "garbage that would fail", 99)  # the stubs would fail if they ran
+    assert r.returncode == 0 and "PLAN_RESTORED" in r.stdout, r.stderr
+    assert "Ad hoc, skipped: notarizing the app. With --identity this runs:" in r.stdout
+    assert "+ xcrun stapler staple p.app" in r.stdout and "+ spctl -a -vvv p.app" in r.stdout
+
+
+def plan(*args: str) -> list[str]:
+    r = subprocess.run([str(SCRIPT), "--team", "ABCDE12345", *args, "--print-plan"], capture_output=True, text=True,
+                       timeout=20, check=True)
+    return r.stdout.splitlines()
+
+
+def test_identity_plan_staples_the_app_before_the_dmg_is_built_then_the_dmg():
+    lines = plan("--identity", "Developer ID Application: Test (ABCDE12345)")
+    order = ["+ ditto -c -k --keepParent", "+ xcrun notarytool submit build/parachute-app.zip",
+             "+ xcrun stapler staple build/", "+ xcrun stapler validate build/", "+ spctl -a -vvv build/",
+             "+ hdiutil create", "+ hdiutil convert", "(ABCDE12345) -- dist/parachute-",
+             "+ xcrun notarytool submit dist/", "+ xcrun stapler staple dist/", "+ xcrun stapler validate dist/",
+             "+ spctl -a -vvv -t open", "+ hdiutil attach -nobrowse", "+ spctl -a -vvv /tmp/parachute-dmg.",
+             "+ hdiutil detach"]
+    at = [next(i for i, line in enumerate(lines) if step in line) for step in order]
+    assert at == sorted(at)
+    assert not any(line.startswith("Ad hoc") for line in lines)
+
+
+def test_ad_hoc_plan_shows_both_notarization_blocks():
+    lines = plan()
+    assert [line for line in lines if line.startswith("Ad hoc")] == [
+        "Ad hoc, skipped: notarizing the app. With --identity this runs:",
+        "Ad hoc, skipped: notarizing the dmg. With --identity this runs:"]
+    assert sum(line.startswith("+ xcrun notarytool submit") for line in lines) == 2
