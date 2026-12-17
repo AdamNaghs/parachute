@@ -345,14 +345,16 @@ Phases:
   - "Open at login" via SMAppService (pyobjc-framework-ServiceManagement);
   - `permission.microphone`, `LSUIElement`, `min_os_version` 14.
 - **R3, helper:**
-  - a release build checks the peer's code signature over the socket (audit token → SecCode → requirement: identifier `io.github.adamnaghs.parachute`, team = ours), as a compile-time option. The source build keeps the uid check, so `uv run parachute` still works with a source-built helper.
+  - a release build checks the peer's code signature over the socket (audit token → SecCode → requirement: identifier `io.github.adamnaghs.parachute`, team = ours), and the exact path /Applications/Parachute.app. Decided by the user 2026-12-17: strict only, no uid mode, so source runs are dry-run only (DONE: d11508a, eadd215).
   - It's signed with hardened runtime and bundled in the app.
   - The app turns library validation on (`disable-library-validation = false`), so the signature check means something.
-- **R4, sign, notarize, staple:** `briefcase package macOS` with the user's identity, run by the planner with the user present (keychain prompts). Verify with `spctl -a -vvv` and `stapler validate`.
-- **R5, fresh-install test, then public:**
+- **R4, sign, notarize, staple:** `briefcase package macOS` with the user's identity, run by the planner with the user present (keychain prompts). Verify with `spctl -a -vvv` and `stapler validate`. DONE 2026-12-17 via `scripts/build_app.sh --team --identity` (473b91c): app and dmg notarized, stapled, accepted by Gatekeeper, library validation on.
+- **R5, fresh-install test, then public** (first run 2026-12-17 on the user's account after a clean slate: the app never prompted for setup, so R6 and R7 came first):
   - install on a fresh macOS user account from the .dmg, following only the README;
   - then show the user and make the repo public;
   - publish GitHub Release v0.1.0 with the .dmg and its SHA-256.
+- **R6, guided first-run setup** (DONE 0a3574e, 4934959): a "Set up Parachute" alert lists what's missing; Set Up runs login, microphone, Accessibility and the keyboard helper one at a time, opens Driver Extensions on exit 2 and finishes the install once the driver is approved. Later does nothing until the next launch.
+- **R7, "Parachute" with a capital P** (user decision 2026-12-17): in all UI text, the app name (Parachute.app) and the dmg. The command, package, paths, bundle id and labels stay lowercase. License: Apache-2.0 (3c017bc).
 
 Not planned: auto-update (Sparkle; users check Releases), Intel builds (MLX needs Apple Silicon), Mac App Store (sandboxing rules out the helper and AX control).
 
