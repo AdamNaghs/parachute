@@ -7,14 +7,14 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicyAccessory, NSButton,
-                    NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSMenu, NSMenuItem,
+from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicyAccessory, NSColor,
+                    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSMenu, NSMenuItem,
                     NSMutableAttributedString, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStatusBar,
                     NSTextAlignmentRight, NSTextTab, NSVariableStatusItemLength)
 from Foundation import NSAttributedString, NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
 from parachute import config, ledger, settings, wake
-from parachute.setup import ASK_LOGIN, CONFIRM, LOGIN_BOX, WELCOME_TITLE, outcome, ready_text, welcome_text
+from parachute.setup import CONFIRM, outcome
 
 ERROR_S = 60  # the status line shows an error this long
 RESTART_TO_FINISH = "Restart Parachute to finish setup"
@@ -273,13 +273,6 @@ def _finished(setup) -> None:
             setup.sys.open(*open_args)
 
 
-def _checkbox(title: str):
-    box = NSButton.checkboxWithTitle_target_action_(title, None, None)
-    box.setState_(1)  # checked by default
-    box.sizeToFit()
-    return box
-
-
 def typed_item(setup) -> tuple[tuple[str, str], bool]:
     """The Typed delivery item's label, and whether it's enabled: only a signed build can install the helper."""
     return (DELIVERY["text"], True) if setup.team else (DELIVERY["unsigned"], False)
@@ -310,25 +303,15 @@ def _restart(ctl, setup, quit_) -> None:
         ctl.restart()
 
 
-def _guide(setup, word: str, quit_=None) -> None:
-    """The first-run guide's next action (setup.step decides; signed app only). setup.do marks it done before any
-    alert, so a tick while the alert is up never shows it twice. "relaunch" waits until no alert of ours is up."""
+def _guide(setup, quit_=None) -> None:
+    """setup.step()'s next action (G3): "window" opens the setup window (setup.do does it); "relaunch" restarts
+    Parachute for Accessibility, never while one of our alerts is up."""
     action = setup.step()
     if action is None or action == "relaunch" and _modal:
         return
-    setup.do(action)
-    if action == "relaunch":
-        if setup.relaunch_now():
-            quit_()
-        return
-    if action == "welcome":
-        box = _checkbox(LOGIN_BOX) if setup.login_question() else None
-        set_up = _alert(WELCOME_TITLE, welcome_text(setup.welcome_items()), box, ("Set Up", "Later"))
-        setup.answer_welcome(set_up, bool(box.state()) if box is not None else None)
-    elif action == "ask_login":
-        setup.answer_login(_alert(*ASK_LOGIN, buttons=("Open at Login", "Not Now")))
-    elif action == "ready":
-        _alert(*ready_text(word))
+    setup.do(action)  # marked done before anything else: a tick under it never repeats it
+    if action == "relaunch" and setup.relaunch_now():
+        quit_()
 
 
 COLOURS = {"green": NSColor.systemGreenColor, "orange": NSColor.systemOrangeColor, "red": NSColor.systemRedColor,
@@ -459,7 +442,7 @@ def run_menubar(controller, config_path: str, setup) -> None:
         settings_window.refresh()
         _finished(setup)
         _switch_when_installed(ctl, setup)
-        _guide(setup, ctl.cfg.wake.word, quit_)
+        _guide(setup, quit_)
 
     target.refresh = refresh
     _run(refresh)

@@ -369,8 +369,8 @@ def test_the_guides_exit_2_opens_the_pane_first_then_explains_with_just_ok(press
 class FakeGuide:
     """The guide's side of parachute.setup.Setup (its own tests cover the decisions): what the menubar calls."""
 
-    def __init__(self, actions, items=("Accessibility",), ask=True):
-        self.actions, self.items, self.ask, self.calls = list(actions), list(items), ask, []
+    def __init__(self, actions):
+        self.actions, self.calls = list(actions), []
 
     def step(self):
         return self.actions[0] if self.actions else None
@@ -379,68 +379,13 @@ class FakeGuide:
         self.calls.append(("do", action))
         self.actions.pop(0)
 
-    def login_question(self):
-        return self.ask
 
-    def welcome_items(self):
-        return self.items
-
-    def answer_welcome(self, set_up, login):
-        self.calls.append(("welcome", set_up, login))
-
-    def answer_login(self, yes):
-        self.calls.append(("login", yes))
-
-
-@pytest.mark.parametrize("ask, press, checked, answer", [
-    (True, True, 1, ("welcome", True, True)),
-    (True, False, 0, ("welcome", False, False)),  # Later, box unchecked
-    (False, True, None, ("welcome", True, None)),  # asked before: no box
-])
-def test_the_welcome_alert(ask, press, checked, answer, monkeypatch):
-    alerts = []
-    box = SimpleNamespace(state=lambda: checked)
-    monkeypatch.setattr(menubar, "_checkbox", lambda title: alerts.append(title) or box)
-    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(
-        (title, text, view, buttons)) or press)
-    g = FakeGuide(["welcome"], ["Accessibility", "keyboard helper"], ask)
-    menubar._guide(g, "computah")
-    menubar._guide(g, "computah")  # the next tick: nothing left
-    text = setup.welcome_text(["Accessibility", "keyboard helper"])
-    assert alerts == ([setup.LOGIN_BOX] if ask else []) + [
-        (setup.WELCOME_TITLE, text, box if ask else None, ("Set Up", "Later"))]
-    assert g.calls == [("do", "welcome"), answer]
-    assert "lets Parachute open Skydive and press its buttons" in text and "Microphone" not in text
-
-
-@pytest.mark.parametrize("press", [True, False])
-def test_the_login_question_alone(press, monkeypatch):
-    alerts = []
-    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(
-        (title, buttons)) or press)
-    g = FakeGuide(["ask_login"])
-    menubar._guide(g, "computah")
-    assert alerts == [("Open Parachute when you log in?", ("Open at Login", "Not Now"))]
-    assert g.calls == [("do", "ask_login"), ("login", press)]
-
-
-@pytest.mark.parametrize("word, example", [("computah", '"Computah, open Safari"'), ("hey mac", '"Hey mac, open Safari"')])
-def test_ready_uses_the_wake_word(word, example, monkeypatch):
-    alerts = []
-    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(
-        (title, text, buttons)))
-    g = FakeGuide(["ready"])
-    menubar._guide(g, word)
-    assert alerts == [("Parachute is ready", f'Say "{word}" and your command, e.g. {example}.', ())]
-
-
-def test_guide_steps_run_without_an_alert(monkeypatch):
-    monkeypatch.setattr(menubar, "_alert", lambda *a, **k: pytest.fail("no alert for a step"))
-    g = FakeGuide(["mic", "ax", "helper"])
-    for _ in range(4):
-        menubar._guide(g, "computah")
-    assert g.calls == [("do", "mic"), ("do", "ax"), ("do", "helper")]
-
+def test_the_first_run_window_opens_once_through_setup_without_an_alert(monkeypatch):
+    monkeypatch.setattr(menubar, "_alert", lambda *a, **k: pytest.fail("no alert: the setup window replaces them"))
+    g = FakeGuide(["window"])
+    for _ in range(3):
+        menubar._guide(g)
+    assert g.calls == [("do", "window")]
 
 
 def test_couldnt_relaunch_asks_for_a_restart_below_stopped_only(tmp_path):
@@ -480,10 +425,10 @@ def test_relaunch_quits_only_once_started_and_never_under_an_alert(spawned, monk
     quits = []
     g = FakeRelaunch(spawned)
     monkeypatch.setattr(menubar, "_modal", 1)  # one of our alerts is up: wait
-    menubar._guide(g, "computah", lambda: quits.append(1))
+    menubar._guide(g, lambda: quits.append(1))
     assert g.calls == [] and quits == []
     monkeypatch.setattr(menubar, "_modal", 0)
-    menubar._guide(g, "computah", lambda: quits.append(1))
+    menubar._guide(g, lambda: quits.append(1))
     assert g.calls == [("do", "relaunch"), "relaunch_now"] and quits == ([1] if spawned else [])
 
 
