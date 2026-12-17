@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds the keyboard helper from helpers/keyboard.cpp against the pinned Karabiner VirtualHIDDevice client
 # headers, then self-checks it. Needs Xcode command line tools.
-#   scripts/build_keyboard.sh --team ID    -> parachute/bin/parachute-keyboard (bundled in parachute.app), arm64,
-#       macOS 14+. It serves only /Applications/parachute.app, notarized and signed by Developer ID team ID; there is
+#   scripts/build_keyboard.sh --team ID    -> parachute/bin/parachute-keyboard (bundled in Parachute.app), arm64,
+#       macOS 14+. It serves only /Applications/Parachute.app, notarized and signed by Developer ID team ID; there is
 #       no other kind of build. Unsigned here; R4 signs it (hardened runtime, identifier
 #       io.github.adamnaghs.parachute.keyboard). --release is still accepted and changes nothing.
 # Kept apart from build_helpers.sh, which skydive.py runs automatically and must stay offline and fast.

@@ -14,7 +14,7 @@ SOCKET = "/var/run/parachute-keyboard.sock"
 MAX_CHARS = 500
 BASE_TIMEOUT_S, PER_CHAR_S = 2.0, 0.04  # typing takes time on the helper's side
 FIRST_TIMEOUT_S = 5.0  # the release helper checks a new client's signature once, ~1.3 s cold
-NOT_RUNNING = "keyboard helper not running — choose Install keyboard helper… in parachute's menu"
+NOT_RUNNING = "keyboard helper not running — choose Install keyboard helper… in Parachute's menu"
 # Characters Whisper emits that NFKD doesn't fold to ASCII.
 _FOLD = str.maketrans({"‘": "'", "’": "'", "‚": "'", "‛": "'", "′": "'",
                        "“": '"', "”": '"', "„": '"', "″": '"',

@@ -260,8 +260,8 @@ def _press_named(rows, name: str) -> bool:
 def _check_accessibility() -> None:
     if not AXIsProcessTrusted():
         raise PermissionError(
-            "parachute needs Accessibility permission to control Skydive. Open System Settings > "
-            "Privacy & Security > Accessibility, enable the app parachute runs in (e.g. "
+            "Parachute needs Accessibility permission to control Skydive. Open System Settings > "
+            "Privacy & Security > Accessibility, enable the app Parachute runs in (e.g. "
             "Terminal), then restart that app."
         )
 

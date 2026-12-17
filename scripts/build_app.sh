@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds parachute.app (build/parachute/macos/app/) and dist/parachute-<version>.dmg: the keyboard helper for team
+# Builds Parachute.app (build/parachute/macos/app/) and dist/Parachute-<version>.dmg: the keyboard helper for team
 # TEAMID first, then Briefcase, which bundles everything in parachute/ (helper in bin/, setup and uninstall scripts
 # in scripts/, the models) and signs every Mach-O in it.
 #   scripts/build_app.sh --team TEAMID [--identity ID] [--print-plan]
@@ -81,11 +81,13 @@ no_entitlements() { [ -z "$(codesign -d --entitlements - --xml -- "$1" 2>/dev/nu
 identifier_is() { signature "$1" | grep -qx "Identifier=$2"; }
 hardened() { signature "$1" | grep -q "^CodeDirectory .*flags=.*runtime"; }
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n 1)
-APP=build/parachute/macos/app/parachute.app
+NAME=$(sed -n 's/^formal_name = "\(.*\)"$/\1/p' pyproject.toml | head -n 1) # Briefcase's bundle name: Parachute.app
+[ -n "$NAME" ] && [ -n "$VERSION" ] || die "no formal_name or version in pyproject.toml"
+APP=build/parachute/macos/app/$NAME.app # Briefcase's build dir is the app's lowercase name
 ENTITLEMENTS=build/parachute/macos/app/Entitlements.plist # Briefcase writes it from pyproject's entitlement.*
 HELPER=$APP/Contents/Resources/app/parachute/bin/parachute-keyboard
 APP_ID=io.github.adamnaghs.parachute HELPER_ID=io.github.adamnaghs.parachute.keyboard
-DMG=dist/parachute-$VERSION.dmg
+DMG=dist/$NAME-$VERSION.dmg
 SIGN=${IDENTITY:--}
 # setup_keyboard.sh's and the helper's requirements, minus "and notarized" (that holds only after notarizing)
 requirement() {
@@ -147,9 +149,9 @@ adhoc_done
 # Our own dmg, from the re-signed (and with --identity, stapled) app; Briefcase's has the app as it signed it.
 step rm -rf build/dmg build/parachute-rw.dmg "$DMG"
 step mkdir -p build/dmg dist
-step ditto "$APP" build/dmg/parachute.app
+step ditto "$APP" "build/dmg/$NAME.app"
 step ln -s /Applications build/dmg/Applications
-step hdiutil create -volname parachute -srcfolder build/dmg -format UDRW build/parachute-rw.dmg
+step hdiutil create -volname "$NAME" -srcfolder build/dmg -format UDRW build/parachute-rw.dmg
 # LZMA (macOS 10.15+), converted rather than created as ULMO: 133 MB against 202 MB that way, and 276 MB as UDZO
 step hdiutil convert build/parachute-rw.dmg -format ULMO -o "$DMG"
 sign "$DMG"
@@ -164,7 +166,7 @@ MNT=/tmp/parachute-dmg.XXXXXX
 [ -n "$PLAN" ] || MNT=$(mktemp -d "$MNT")
 step hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
 rc=0
-gatekeeper "$MNT/parachute.app" || rc=1
+gatekeeper "$MNT/$NAME.app" || rc=1
 step hdiutil detach "$MNT"
 step rmdir "$MNT"
 [ "$rc" -eq 0 ] || die "Gatekeeper doesn't accept the app in $DMG as notarized"

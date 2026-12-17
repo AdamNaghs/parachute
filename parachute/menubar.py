@@ -37,7 +37,7 @@ def _error(status: dict, now: float) -> str | None:
 
 def status_line(status: dict, now: float, needs: list[str] = ()) -> str:
     if status["state"] == "stopped":  # the listener thread died: never expires, never looks like "Listening"
-        return f"Stopped: {(status['last_error'] or 'listener stopped')[:60]}. Choose Restart parachute."
+        return f"Stopped: {(status['last_error'] or 'listener stopped')[:60]}. Choose Restart Parachute."
     if needs:
         return f"Setup needed: {', '.join(needs)}"
     if status["state"] == "loading":
@@ -60,7 +60,7 @@ def view(status: dict, cfg, rep: dict, now: float, setup=None) -> dict:
         "status": status_line(status, now, setup.needs() if setup else ()),
         "today": stats_line("Today:", rep["today"]),
         "week": stats_line("7 days:", rep["last 7 days"]),
-        "outside": f"Skydive listening outside parachute today: {rep['today']['outside_min']:.1f} min",
+        "outside": f"Skydive listening outside Parachute today: {rep['today']['outside_min']:.1f} min",
         "paused": status["state"] == "paused",
         "mic_busy": cfg.skydive.mic_while_busy == "on",
         "prewarm": cfg.skydive.prewarm,
@@ -139,7 +139,7 @@ def wake_changes(w, word_text: str, aliases_text: str, shown_aliases: str) -> di
     except ValueError:
         ok = False
     if not ok:
-        raise ValueError("parachute can't listen for that word or one of its aliases; try another spelling.")
+        raise ValueError("Parachute can't listen for that word or one of its aliases; try another spelling.")
     return {"wake.word": word, "wake.aliases": aliases}
 
 
@@ -213,7 +213,7 @@ def _ask(text: str, info: str, *rows, button: str = "Save") -> list[str] | None:
 
 def alert_already_running() -> None:
     """A second `parachute app` says so once, then exits."""
-    _alert("parachute is already running", "Find it in the menu bar.")
+    _alert("Parachute is already running", "Find it in the menu bar.")
 
 
 def _or_alert(title: str, action) -> None:
@@ -269,7 +269,7 @@ def _guide(setup, word: str) -> None:
 def _ask_wake_word(ctl) -> None:
     w = ctl.cfg.wake
     shown = ", ".join(w.aliases)
-    got = _ask("Wake word", "Letters and spaces, up to 20. Takes effect after parachute restarts.",
+    got = _ask("Wake word", "Letters and spaces, up to 20. Takes effect after Parachute restarts.",
                ("Wake word", w.word), ("Also accept (comma-separated)", shown), button="Save and restart")
     if got:
         _or_alert("Wake word not changed", lambda: set_wake_word(ctl, *got, shown))
@@ -376,15 +376,15 @@ def run_menubar(controller, config_path: str, setup) -> None:
     menu.addItem_(sep())
     add(menu, "uninstall", "", lambda: _confirm("uninstall", setup.uninstall))
     add(menu, "uninstalling", "")
-    add(menu, "restart", "Restart parachute", ctl.restart)
-    add(menu, "quit", "Quit parachute", quit_)
+    add(menu, "restart", "Restart Parachute", ctl.restart)
+    add(menu, "quit", "Quit Parachute", quit_)
 
     status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
     status_item.setMenu_(menu)
     icon = NSImage.alloc().initWithContentsOfFile_(str(ICON))  # the SVG loads natively; template = tinted per menu bar
     icon.setSize_((18, 18))
     icon.setTemplate_(True)
-    icon.setAccessibilityDescription_("parachute")
+    icon.setAccessibilityDescription_("Parachute")
     status_item.button().setImage_(icon)
 
     def refresh():

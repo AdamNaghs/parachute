@@ -7,13 +7,13 @@
 //   parachute-keyboard --keyboard-type-key       print our keyboard's com.apple.keyboardtype key; no root
 //   parachute-keyboard --peer-requirement        print the peer code requirement; no root
 //
-// Peers: only /Applications/parachute.app, notarized and Developer ID-signed by the team compiled in with
+// Peers: only /Applications/Parachute.app, notarized and Developer ID-signed by the team compiled in with
 // -DPARACHUTE_TEAM_ID="\"TEAMID\"" (scripts/build_keyboard.sh --team), which every build must define; there is no
 // uid-only mode. On top of that the socket is 0600 for uid N, and every connection's uid is checked.
 // Protocol, one request line -> one reply line:
 //   PING -> OK ready | ERR <reason>;  TYPE <printable ASCII, max 500> -> OK;  KEY return|backspace|paste -> OK
 // Privacy: typed text is the user's voice command; it is never logged or echoed.
-// Build: scripts/build_keyboard.sh --team ID. Install: parachute.app's Setup menu (scripts/setup_keyboard.sh --binary).
+// Build: scripts/build_keyboard.sh --team ID. Install: Parachute.app's Setup menu (scripts/setup_keyboard.sh --binary).
 #include <pqrs/karabiner/driverkit/virtual_hid_device_driver.hpp>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
@@ -257,7 +257,7 @@ static std::string handle(const std::string& line) {
   return reason.empty() ? "OK" : "ERR " + reason;
 }
 
-// ---- the peer must be parachute.app, notarized and Developer ID-signed by our team ----
+// ---- the peer must be Parachute.app, notarized and Developer ID-signed by our team ----
 
 consteval bool valid_team(std::string_view team) {
   if (team.size() != 10) return false;
@@ -278,7 +278,7 @@ static std::string requirement_text(const std::string& identifier, const std::st
 
 // What the peer must be. Only test builds (PARACHUTE_TEST) can point these elsewhere.
 static std::string peer_requirement = requirement_text("io.github.adamnaghs.parachute", PARACHUTE_TEAM_ID);
-static std::string peer_app_path = "/Applications/parachute.app";  // macOS App Management protects it
+static std::string peer_app_path = "/Applications/Parachute.app";  // macOS App Management protects it
 static SecRequirementRef peer_req = nullptr;                       // compiled once from peer_requirement
 constexpr SecCSFlags static_check_flags = kSecCSCheckNestedCode | kSecCSStrictValidate;
 
@@ -314,7 +314,7 @@ static std::string code_path(SecStaticCodeRef code) {
   return real;
 }
 
-// "" if the connected peer is parachute.app from our team, else the reason (logged only).
+// "" if the connected peer is Parachute.app from our team, else the reason (logged only).
 static std::string peer_rejection(int cfd) {
   audit_token_t token;
   socklen_t len = sizeof token;
@@ -440,7 +440,7 @@ static int listen_on(const char* path, uid_t uid) {
   return fd;
 }
 
-// Serves one connection at a time until a stop signal. Each peer must have our uid and be parachute.app from our
+// Serves one connection at a time until a stop signal. Each peer must have our uid and be Parachute.app from our
 // team; a refused peer gets one ERR line and is closed.
 static void accept_loop(int lfd, uid_t uid) {
   while (wait_readable(lfd)) {

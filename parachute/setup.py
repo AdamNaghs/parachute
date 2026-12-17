@@ -1,4 +1,4 @@
-"""Setup from inside parachute.app: Accessibility, Microphone and the keyboard helper, plus Open at login.
+"""Setup from inside Parachute.app: Accessibility, Microphone and the keyboard helper, plus Open at login.
 Setup polls what's missing in a background thread and runs the admin install/uninstall in another; the menu's
 timer (main thread) reads its fields, shows the alert a finished job leaves in `done`, and runs the first-run guide
 one step() at a time (signed app only). Every macOS call goes through `System`; tests pass a fake.
@@ -52,7 +52,7 @@ CONFIRM = {
                 "Install"),
     "uninstall": ("Uninstall the keyboard helper?",
                   "This removes the helper, its background items, and Karabiner's virtual keyboard driver if "
-                  "parachute installed it (macOS asks you to approve that). parachute can't type into Skydive "
+                  "Parachute installed it (macOS asks you to approve that). Parachute can't type into Skydive "
                   "until you install it again. macOS asks for your administrator password.",
                   "Uninstall"),
 }
@@ -122,7 +122,7 @@ def driver_enabled(listing: str) -> bool:
 
 
 def team_id() -> str | None:
-    """The Team ID in this process's own code signature: parachute.app signed with a Developer ID. None if ad hoc
+    """The Team ID in this process's own code signature: Parachute.app signed with a Developer ID. None if ad hoc
     or unsigned. ctypes, because pyobjc-framework-Security isn't a dependency."""
     import objc
     sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
@@ -317,8 +317,9 @@ class Setup:
             self.install()  # no second confirm: Set Up was the consent
 
     def answer_welcome(self, set_up: bool, login: bool | None) -> None:
-        """login: the welcome's checkbox, None if it wasn't shown. It's applied either way: it was asked once."""
-        if login is not None:
+        """login: the welcome's checkbox, None if it wasn't shown. Only Set Up applies and records it; Later does
+        nothing, so the welcome comes back next launch, box included."""
+        if set_up and login is not None:
             self.answer_login(login)
         self.guiding = self.guided = set_up
 

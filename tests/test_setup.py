@@ -134,7 +134,7 @@ def test_microphone_asks_once_then_sends_you_to_settings(status, call):
 
 
 def test_admin_argv_keeps_the_script_constant_and_every_word_in_argv():
-    path = "/Users/a b/Adam's Apps/parachute.app/x $(touch pwned)"
+    path = "/Users/a b/Adam's Apps/Parachute.app/x $(touch pwned)"
     argv = setup.admin_argv(setup.PROMPTS["install"], [path, "--user", "o'neil"])
     assert argv[0] == "/usr/bin/osascript"
     script = argv[1:-4]
@@ -366,25 +366,25 @@ def test_an_unsigned_build_or_a_dry_run_never_offers_or_guides(team, ping):
     assert runs(s) == [] and not {"ask_trust", "ask_mic"} & set(s.sys.calls) and not s.marker.exists()
 
 
-def test_later_stops_the_guide_for_this_launch_and_the_login_question_is_asked_once(tmp_path):
+@pytest.mark.parametrize("box", [True, False])
+def test_later_neither_registers_nor_records_and_the_welcome_with_its_box_returns_next_launch(box):
     s = make(login=True, trusted=False, helper=False)
     s.poll(0)
     assert s.login_question()
-    assert tick(s, (False, True)) == "welcome"  # Later, box left checked: still applied, it's asked once
-    assert ("set_login", True) in s.sys.calls
-    assert config.HOME_CONFIG.parent.joinpath("login-asked").read_text() == "yes\n"
-    for now in (3, 6):
+    assert tick(s, (False, box)) == "welcome"  # Later
+    assert not [c for c in s.sys.calls if c[0] == "set_login"] and not s.marker.exists()
+    for now in (3, 6):  # nothing more this launch
         s.poll(now)
         assert tick(s) is None and "ask_trust" not in s.sys.calls and runs(s) == []
-    again = make(login=True, trusted=False, helper=False)  # the next launch
+    again = make(login=True, trusted=False, helper=False)  # the next launch, same HOME
     again.poll(0)
-    assert again.step() == "welcome" and not again.login_question()
+    assert again.step() == "welcome" and again.login_question()
 
 
-def test_an_unchecked_box_is_remembered_and_never_registers():
+def test_set_up_with_the_box_unchecked_remembers_no_and_never_registers():
     s = make(login=True, trusted=False)
     s.poll(0)
-    tick(s, (True, False))
+    tick(s, (True, False))  # Set Up
     assert config.HOME_CONFIG.parent.joinpath("login-asked").read_text() == "no\n"
     assert ("set_login", True) not in s.sys.calls and not make(login=True).login_question()
 
@@ -411,6 +411,7 @@ def test_set_up_runs_one_step_at_a_time(capsys):
     s = make(login=True, trusted=False, mic=NOT_DETERMINED, helper=False, out="Done.\nEXIT:0")
     s.poll(0)
     assert tick(s, (True, True)) == "welcome" and ("set_login", True) in s.sys.calls
+    assert s.marker.read_text() == "yes\n"  # Set Up applies and records the box
     assert tick(s) == "mic" and s.sys.calls[-1] == "ask_mic"
     assert tick(s) is None  # the mic prompt is up: nothing else yet
     s.sys.mic_status = DENIED

@@ -103,7 +103,7 @@ def test_identity_plan_staples_the_app_before_the_dmg_is_built_then_the_dmg():
     lines = plan("--identity", "Developer ID Application: Test (ABCDE12345)")
     order = ["+ ditto -c -k --keepParent", "+ xcrun notarytool submit build/parachute-app.zip",
              "+ xcrun stapler staple build/", "+ xcrun stapler validate build/", "+ spctl -a -vvv build/",
-             "+ hdiutil create", "+ hdiutil convert", "(ABCDE12345) -- dist/parachute-",
+             "+ hdiutil create", "+ hdiutil convert", "(ABCDE12345) -- dist/Parachute-",
              "+ xcrun notarytool submit dist/", "+ xcrun stapler staple dist/", "+ xcrun stapler validate dist/",
              "+ spctl -a -vvv -t open", "+ hdiutil attach -nobrowse", "+ spctl -a -vvv /tmp/parachute-dmg.",
              "+ hdiutil detach"]

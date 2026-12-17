@@ -1,10 +1,10 @@
 #!/bin/sh
-# Installs parachute's virtual-keyboard helper: Karabiner's DriverKit virtual HID keyboard (pinned v9.0.0)
+# Installs Parachute's virtual-keyboard helper: Karabiner's DriverKit virtual HID keyboard (pinned v9.0.0)
 # plus the helper (helpers/keyboard.cpp) as a root LaunchDaemon serving one user. Safe to re-run (e.g. after updating
-# the helper). Never prompts, so parachute.app can run it via `do shell script ... with administrator privileges`.
+# the helper). Never prompts, so Parachute.app can run it via `do shell script ... with administrator privileges`.
 #   setup_keyboard.sh --binary PATH --team TEAMID --user NAME [--key-delay-ms 1-20]
-#       as root, from parachute.app's Setup menu: installs the app's helper, only after codesign verifies that it is
-#       parachute's keyboard helper, notarized and signed by Developer ID team TEAMID. --user defaults to $SUDO_USER.
+#       as root, from Parachute.app's Setup menu: installs the app's helper, only after codesign verifies that it is
+#       Parachute's keyboard helper, notarized and signed by Developer ID team TEAMID. --user defaults to $SUDO_USER.
 #       It never builds from source, and an installed helper that isn't such a strict build is replaced.
 #   setup_keyboard.sh --check-only --binary PATH --team TEAMID
 #       changes nothing and needs no root: checks the arguments and the binary, the driver state, and whether the
@@ -34,7 +34,7 @@ LABEL=io.github.adamnaghs.parachute
 HELPER_PLIST="/Library/LaunchDaemons/$LABEL.keyboard.plist"
 HELPER_ID=io.github.adamnaghs.parachute.keyboard # the release helper's signing identifier
 USAGE="usage: $0 --binary PATH --team TEAMID [--user NAME] [--key-delay-ms 1-20] [--check-only]"
-FROM_APP="parachute's keyboard helper installs from parachute.app (Setup menu). From source, build and sign the app first: scripts/build_app.sh --team <your team>."
+FROM_APP="Parachute's keyboard helper installs from Parachute.app (Setup menu). From source, build and sign the app first: scripts/build_app.sh --team <your team>."
 
 STEP="checking the arguments" # named in the one-line reason if a command fails unexpectedly
 EXITING=                      # set by fail and pending; any other non-zero exit is unexpected
@@ -67,11 +67,11 @@ valid_team() { # a 10-character Apple Developer team ID
   case $1 in [A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]) ;; *) return 1 ;; esac
 }
 # Code requirement for a notarized Developer ID build of identifier $1 by team $2; the same text as keyboard.cpp's
-# requirement_text(), which the release helper applies to parachute.app.
+# requirement_text(), which the release helper applies to Parachute.app.
 requirement() {
   printf 'anchor apple generic and identifier "%s" and certificate leaf[subject.OU] = "%s" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized' "$1" "$2"
 }
-verify_helper() { # $1 is parachute's keyboard helper, signed by our team (strict: no unsealed extras)
+verify_helper() { # $1 is Parachute's keyboard helper, signed by our team (strict: no unsealed extras)
   codesign --verify --strict --test-requirement="=$(requirement "$HELPER_ID" "$TEAM")" -- "$1"
 }
 installed_helper() { # prints the state of the installed helper $1: strict | old (any other build) | missing
@@ -131,7 +131,7 @@ case $BINARY in /*) ;; *) fail "--binary must be an absolute path" ;; esac # so 
 
 if [ -n "$CHECK_ONLY" ]; then
   STEP="checking"
-  verify_helper "$BINARY" || fail "$BINARY is not parachute's keyboard helper signed by team $TEAM"
+  verify_helper "$BINARY" || fail "$BINARY is not Parachute's keyboard helper signed by team $TEAM"
   echo "helper signature: ok"
   read_driver_state
   case $DRIVER in
@@ -142,7 +142,7 @@ if [ -n "$CHECK_ONLY" ]; then
   case $(installed_helper "$DIR/parachute-keyboard") in
   strict) echo "installed helper: strict build" ;;
   old) fail "old helper, replace it: the installed keyboard helper is not a strict build; run setup" ;;
-  *) fail "parachute's keyboard helper is not installed; run setup" ;;
+  *) fail "Parachute's keyboard helper is not installed; run setup" ;;
   esac
   exit 0
 fi
@@ -155,7 +155,7 @@ USER_ID=$(id -u "$USER_NAME" 2>/dev/null) || fail "unknown user '$USER_NAME'"
 [ "$USER_ID" != 0 ] || fail "the helper serves one ordinary user account, never root"
 # Refuse a bad binary before changing anything; step 3 verifies the root-owned copy again.
 if ! verify_helper "$BINARY"; then
-  fail "$BINARY is not parachute's keyboard helper signed by team $TEAM; not installing it"
+  fail "$BINARY is not Parachute's keyboard helper signed by team $TEAM; not installing it"
 fi
 install -d -o root -g wheel -m 0755 "$DIR"
 
@@ -212,7 +212,7 @@ install -o root -g wheel -m 0755 -- "$BINARY" "$NEW"
 # Verify the root-owned copy, not $BINARY, so the file can't be swapped between the check and the install.
 if ! verify_helper "$NEW"; then
   rm -f "$NEW"
-  fail "$BINARY is not parachute's keyboard helper signed by team $TEAM; not installing it"
+  fail "$BINARY is not Parachute's keyboard helper signed by team $TEAM; not installing it"
 fi
 mv -f "$NEW" "$DIR/parachute-keyboard" # atomic swap
 
@@ -328,7 +328,7 @@ until [ -S "$SOCK" ]; do
   [ "$i" -le 20 ] || fail "the helper made no socket at $SOCK within 10 s; see $LOG"
   sleep 0.5
 done
-# The helper answers only parachute.app, so refusing this PING means it is up and enforcing; the app checks readiness.
+# The helper answers only Parachute.app, so refusing this PING means it is up and enforcing; the app checks readiness.
 ping_helper() { printf 'PING\n' | sudo -u "$USER_NAME" nc -U -w 3 "$SOCK" 2>&1 | tail -n 1; }
 i=0
 until reply=$(ping_helper) && [ "$reply" = "ERR peer_not_parachute" ]; do # it may still be starting to listen
@@ -336,4 +336,4 @@ until reply=$(ping_helper) && [ "$reply" = "ERR peer_not_parachute" ]; do # it m
   [ "$i" -lt 10 ] || fail "the helper is installed but did not answer as expected (PING -> $reply); see $LOG"
   sleep 0.5
 done
-echo "Done. The helper is running and serves only parachute.app. If macOS shows Keyboard Setup Assistant (\"pqrs.org device cannot be identified\"), click Quit."
+echo "Done. The helper is running and serves only Parachute.app. If macOS shows Keyboard Setup Assistant (\"pqrs.org device cannot be identified\"), click Quit."

@@ -1081,7 +1081,7 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
         def start(self):
             calls.append("setup.start")
     monkeypatch.setattr(setup, "Setup", Setup)
-    monkeypatch.setattr(setup, "team_id", lambda: pytest.fail("only inside parachute.app"))
+    monkeypatch.setattr(setup, "team_id", lambda: pytest.fail("only inside Parachute.app"))
     monkeypatch.setattr(menubar, "run_menubar", lambda ctl, path, setup: calls.append(("menubar", ctl, path)))
     settings.save("wake.word", "Jarvis")
     settings.save("paused", True)
@@ -1092,7 +1092,7 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
         assert calls == [("run", threading.main_thread())]
         return
     ctl = calls[4][1]
-    helper = not extra  # a dry run never pings the helper; outside parachute.app no team and no login item
+    helper = not extra  # a dry run never pings the helper; outside Parachute.app no team and no login item
     assert calls == [("thread", True), "start", ("setup", None, helper, False), "setup.start",
                      ("menubar", ctl, tmp_path / "c.toml")]
     assert ctl.paused and ctl.status()["wake_word"] == "Jarvis" and ctl.thread.target == ctl.warm_then_run
@@ -1165,7 +1165,7 @@ def test_status_stopped_when_the_listener_died(env):
 
 
 @pytest.mark.parametrize("exe, inside", [
-    ("/Applications/parachute.app/Contents/MacOS/parachute", True),
+    ("/Applications/Parachute.app/Contents/MacOS/Parachute", True),
     ("/repo/.venv/bin/python", False),
     ("/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python", False),
 ])
@@ -1173,7 +1173,7 @@ def test_in_app_bundle(exe, inside):
     assert m.in_app_bundle(exe) is inside
 
 
-STUB = "/Applications/parachute.app/Contents/MacOS/parachute"
+STUB = "/Applications/Parachute.app/Contents/MacOS/Parachute"
 
 
 def test_inside_the_app_the_stub_is_the_binary(env, monkeypatch):
@@ -1204,13 +1204,13 @@ def test_second_headless_instance_exits_1_without_an_alert(second_instance, caps
     with pytest.raises(SystemExit) as exit_:
         m.main(["run", *args])
     assert exit_.value.code == 1 and alerts == []  # an int: Briefcase's stub shows no crash dialog for it
-    assert "parachute is already running" in capsys.readouterr().err
+    assert "Parachute is already running" in capsys.readouterr().err
 
 
 def test_second_app_alerts_once_then_exits_0(second_instance, capsys):
     alerts, args = second_instance
     assert m.main(args) is None  # a normal return: the stub exits 0 and never shows its crash dialog
-    assert alerts == [1] and "parachute is already running" in capsys.readouterr().err
+    assert alerts == [1] and "Parachute is already running" in capsys.readouterr().err
 
 
 def test_warm_then_run_shows_loading_and_listens_only_after(env):
@@ -1237,7 +1237,7 @@ def test_speech_model_failure_stops_with_a_reason(env):
     assert (env.ctl.loading, env.ctl.last_error) == (None, "speech model failed to load (OSError)")
 
 
-# --- R3 review, finding 1: inside parachute.app nothing a caller passes may pick the audio, config or models ---
+# --- R3 review, finding 1: inside Parachute.app nothing a caller passes may pick the audio, config or models ---
 
 class Reached(Exception):
     pass
@@ -1351,7 +1351,7 @@ def test_a_dry_run_never_reaches_the_keyboard_helper(env, monkeypatch, capsys):
         s.poll(now)
 
 
-# --- source runs: the strict helper serves only the signed /Applications/parachute.app ---
+# --- source runs: the strict helper serves only the signed /Applications/Parachute.app ---
 
 @pytest.mark.parametrize("refusal", ["ERR peer_not_parachute", "no socket"])
 def test_a_source_run_the_helper_refuses_says_so_once_and_stops(refusal, tmp_path, monkeypatch, capsys):

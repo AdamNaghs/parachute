@@ -103,11 +103,27 @@ ERR peer_not_parachute" "$("$SWAPPER" "$T/d.sock" 2 swap "$T/swap/other")"
 expect "... one pass, then dynamic_check_failed" "1 1" \
   "$(count 'peer check passed in' "$T/d.log") $(count 'rejected peer: dynamic_check_failed' "$T/d.log")"
 
-serve w kb-release-test "$TEST_REQ" /Applications/parachute.app
+serve w kb-release-test "$TEST_REQ" /Applications/Parachute.app
 expect "right identifier, wrong path refused" "ERR peer_not_parachute" "$("$CLIENT" "$T/w.sock" 1)"
 expect "... logged as wrong_path" 1 "$(count 'rejected peer: wrong_path' "$T/w.log")"
 serve s kb-release-test "$TEST_REQ" "$T/link/$APP_ID"
 expect "a non-canonical configured path never matches" "ERR peer_not_parachute" "$("$CLIENT" "$T/s.sock" 1)"
+# The compare is exact, after realpath, which returns each name's case as stored on disk (APFS is case-insensitive by
+# default): a bundle stored as parachute.app never matches /Applications/Parachute.app, whatever case launched it.
+mkdir "$T/case"
+cp "$CLIENT" "$T/case/$APP_ID"
+RT=$(realpath "$T")
+if [ -e "$RT/CASE/$APP_ID" ]; then
+  serve c1 kb-release-test "$TEST_REQ" "$RT/Case/$APP_ID"
+  expect "a copy stored in other case is refused, even launched by the configured case" "ERR peer_not_parachute" \
+    "$("$RT/Case/$APP_ID" "$T/c1.sock" 1)"
+  expect "... logged as wrong_path" 1 "$(count 'rejected peer: wrong_path' "$T/c1.log")"
+  serve c2 kb-release-test "$TEST_REQ" "$RT/case/$APP_ID"
+  expect "the stored name is served, whatever case launched it" "ERR daemon_not_connected" \
+    "$("$RT/CASE/$APP_ID" "$T/c2.sock" 1)"
+else
+  echo "skip case checks: $T is on a case-sensitive volume"
+fi
 expect "no log line contains typed text or the request" 0 "$(cat "$T"/*.log | count PING -)"
 
 # --- what each build contains ---
@@ -127,6 +143,7 @@ expect "... and that check catches a test build" no \
 expect "build_keyboard.sh never defines PARACHUTE_TEST" 0 "$(count PARACHUTE_TEST scripts/build_keyboard.sh)"
 REQ_WANT="anchor apple generic and identifier \"$APP_ID\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized"
 expect "release peer requirement" "$REQ_WANT" "$("$T/kb-release" --peer-requirement)"
+expect "release peer path" "/Applications/Parachute.app" "$(strings "$T/kb-release" | grep '^/Applications/' || true)"
 
 # --- setup --check-only and uninstall, with stubs on PATH ---
 mkdir "$T/stub"
@@ -189,14 +206,14 @@ expect "setup's requirement text = the helper's, identifier aside" "$REQ_WANT" \
 expect "setup's requirement compiles" 0 "$(csreq -r="$(sed -n 's/^--test-requirement==//p' "$T/codesign.args")" -t >/dev/null 2>&1 && echo 0 || echo 1)"
 stubs activated_waiting_for_user "" 3
 setup 1 "--check-only, signature fails" --check-only --binary "$T/helper" --team "$TEAM"
-expect "... and says why in one line" "$T/helper is not parachute's keyboard helper signed by team $TEAM" "$(cat "$T/err")"
+expect "... and says why in one line" "$T/helper is not Parachute's keyboard helper signed by team $TEAM" "$(cat "$T/err")"
 stubs activated_waiting_for_user
 for f in kb-release-test kb-release; do # the real codesign: test and unsigned builds never pass as --binary
   rc=0
   scripts/setup_keyboard.sh --check-only --binary "$T/$f" --team "$TEAM" >"$T/out" 2>"$T/err" || rc=$?
-  expect "real codesign refuses $f as --binary" "1 $T/$f is not parachute's keyboard helper signed by team $TEAM" "$rc $(cat "$T/err")"
+  expect "real codesign refuses $f as --binary" "1 $T/$f is not Parachute's keyboard helper signed by team $TEAM" "$rc $(cat "$T/err")"
 done
-FROM_APP="parachute's keyboard helper installs from parachute.app (Setup menu). From source, build and sign the app first: scripts/build_app.sh --team <your team>."
+FROM_APP="Parachute's keyboard helper installs from Parachute.app (Setup menu). From source, build and sign the app first: scripts/build_app.sh --team <your team>."
 setup 1 "no arguments (never builds from source)"
 expect "... says to install from the app" "$FROM_APP" "$(cat "$T/err")"
 setup 1 "--binary without --team" --check-only --binary "$T/helper"

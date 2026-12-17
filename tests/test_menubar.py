@@ -56,9 +56,9 @@ def test_status_line_and_dimmed_icon(status, line, dimmed, tmp_path):
 
 
 @pytest.mark.parametrize("error, ts, line", [
-    ("mic error", NOW - 1, "Stopped: mic error. Choose Restart parachute."),
-    ("mic error", NOW - menubar.ERROR_S - 3600, "Stopped: mic error. Choose Restart parachute."),  # no expiry
-    (None, None, "Stopped: listener stopped. Choose Restart parachute."),
+    ("mic error", NOW - 1, "Stopped: mic error. Choose Restart Parachute."),
+    ("mic error", NOW - menubar.ERROR_S - 3600, "Stopped: mic error. Choose Restart Parachute."),  # no expiry
+    (None, None, "Stopped: listener stopped. Choose Restart Parachute."),
 ])
 def test_stopped_line_persists_and_dims_the_icon(error, ts, line, tmp_path):
     ctl = FakeController(state="stopped", last_error=error, last_error_ts=ts)
@@ -79,7 +79,7 @@ def test_view_stats_and_check_marks(tmp_path):
     v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(path), NOW), NOW)
     assert v["today"] == "Today:  3 commands · saved 4.2 min · billed 1.5 min"
     assert v["week"].startswith("7 days:  3 commands")
-    assert v["outside"] == "Skydive listening outside parachute today: 0.4 min"
+    assert v["outside"] == "Skydive listening outside Parachute today: 0.4 min"
     assert v["wake"] == 'Wake word: "computah"…'
     checked = {k for k, x in v.items() if x is True}
     assert checked == {"dimmed", "paused", "app_vocab", "skydive.busy_wake=queue", "stt.language=",
@@ -268,7 +268,7 @@ class FakeSetup:
 
 
 @pytest.mark.parametrize("status, line", [
-    ({"state": "stopped", "last_error": "mic error"}, "Stopped: mic error. Choose Restart parachute."),
+    ({"state": "stopped", "last_error": "mic error"}, "Stopped: mic error. Choose Restart Parachute."),
     ({"state": "loading", "loading": "Loading speech model…"}, "Setup needed: Accessibility, keyboard helper"),
     ({"state": "paused"}, "Setup needed: Accessibility, keyboard helper"),
     ({"last_error": "focus lost", "last_error_ts": NOW - 1}, "Setup needed: Accessibility, keyboard helper"),

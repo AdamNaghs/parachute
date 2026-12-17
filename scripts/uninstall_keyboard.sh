@@ -1,6 +1,6 @@
 #!/bin/sh
 # Removes what scripts/setup_keyboard.sh installed. Run: sudo scripts/uninstall_keyboard.sh [--user NAME]
-# Never prompts in a terminal, so parachute.app can run it as root via `do shell script ... with administrator
+# Never prompts in a terminal, so Parachute.app can run it as root via `do shell script ... with administrator
 # privileges`, passing --user (default: $SUDO_USER). Removes the Karabiner driver only if setup installed it, and
 # never touches Karabiner-Elements; deactivating that driver shows macOS's own approval dialog.
 # Exit 0 done; otherwise 1 with a one-line reason on stderr. All other output goes to stdout.
@@ -70,10 +70,10 @@ fi
 STEP="removing the driver"
 if [ -e "$DIR/installed-driver" ]; then
   if [ -e /Applications/Karabiner-Elements.app ]; then
-    echo "Keeping the Karabiner driver parachute installed: Karabiner-Elements now uses it"
+    echo "Keeping the Karabiner driver Parachute installed: Karabiner-Elements now uses it"
   else
     # Upstream's uninstaller without its dialog: deactivate as the user in their GUI session, then remove files.
-    echo "Removing the Karabiner VirtualHIDDevice driver parachute installed (approve macOS's prompt) ..."
+    echo "Removing the Karabiner VirtualHIDDevice driver Parachute installed (approve macOS's prompt) ..."
     if [ -x "$MANAGER" ]; then
       launchctl asuser "$USER_ID" sudo -H -u "$USER_NAME" "$MANAGER" deactivate </dev/null 3>&- ||
         fail "the Karabiner driver extension was not deactivated (prompt declined?); run uninstall again"

@@ -99,7 +99,7 @@ def test_a_failed_call_leaves_the_next_one_cold(monkeypatch):
 
 
 def test_missing_helper_says_how_to_install():
-    with pytest.raises(RuntimeError, match="Install keyboard helper… in parachute's menu"):
+    with pytest.raises(RuntimeError, match="Install keyboard helper… in Parachute's menu"):
         keyboard.ping()
 
 

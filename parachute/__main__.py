@@ -19,7 +19,7 @@ from parachute.wake import WakeSpotter, parse_command
 
 POLL_S = 1.0
 AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessibility, "
-           "for the app parachute runs in (e.g. Terminal).")
+           "for the app Parachute runs in (e.g. Terminal).")
 
 
 def _chime() -> None:
@@ -413,17 +413,17 @@ class DryRun:
         return act
 
 
-SOURCE_ONLY = "Typing needs the signed parachute.app (see README); use --dry-run from source."
+SOURCE_ONLY = "Typing needs the signed Parachute.app (see README); use --dry-run from source."
 
 
 def _binary() -> str:
-    """The program we run as: Python, or inside parachute.app Briefcase's stub (it leaves sys.executable empty;
+    """The program we run as: Python, or inside Parachute.app Briefcase's stub (it leaves sys.executable empty;
     argv[0] is the stub, and the rest of argv is ours: no -m)."""
     return sys.executable or sys.orig_argv[0]
 
 
 def in_app_bundle(executable: str | None = None) -> bool:
-    """True inside parachute.app (Briefcase's stub, <name>.app/Contents/MacOS/<name>). Framework Python's own
+    """True inside Parachute.app (Briefcase's stub, <name>.app/Contents/MacOS/<name>). Framework Python's own
     Python.app doesn't count. argv[0]-based: never use for security."""
     exe = executable or _binary()
     return ".app/Contents/" in exe and "/Python.app/" not in exe
@@ -433,7 +433,7 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="parachute", description="Wake-word gate for OpenAI Skydive.")
     p.add_argument("cmd", nargs="?", choices=["run", "app", "report"],
                    help="run: headless; app: plus a menu bar item; report: usage totals. "
-                        "Default: run, or app inside parachute.app")
+                        "Default: run, or app inside Parachute.app")
     p.add_argument("--config", help="with --dry-run; default: ./config.toml if it exists (dry run only), "
                                     "else ~/.parachute/config.toml")
     p.add_argument("--wav", help="with --dry-run: feed this WAV file instead of the mic")
@@ -470,12 +470,12 @@ def main(argv: list[str] | None = None) -> None:
         print("parachute: ignoring PARACHUTE_MODELS without --dry-run; using the bundled models", flush=True)
     lock = config.single_instance(config.LOCK)  # held until exit; exec (restart) releases it for the new image
     if lock is None:
-        print("parachute is already running", file=sys.stderr, flush=True)
+        print("Parachute is already running", file=sys.stderr, flush=True)
         if cmd != "app":
             sys.exit(1)  # an int code: Briefcase's stub shows its crash dialog for a SystemExit message, not for this
         from parachute.menubar import alert_already_running
         return alert_already_running()  # then a normal exit 0: no crash dialog
-    if not bundle and not args.dry_run:  # UX only, the helper enforces: it refuses all but /Applications/parachute.app
+    if not bundle and not args.dry_run:  # UX only, the helper enforces: it refuses all but /Applications/Parachute.app
         try:
             keyboard.ping()
         except RuntimeError:  # refused or not installed: say it once, before anything opens Skydive
