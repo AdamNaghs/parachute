@@ -6,24 +6,19 @@ import time
 from pathlib import Path
 
 from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicyAccessory,
-                    NSMakeRect, NSMenu, NSMenuItem, NSStatusBar, NSTextField, NSVariableStatusItemLength)
+                    NSImage, NSMakeRect, NSMenu, NSMenuItem, NSStatusBar, NSTextField, NSVariableStatusItemLength)
 from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
 from parachute import ledger, settings
 
 LINGERS = (0, 5, 10, 20)
-ERROR_S = 60  # the title shows ⚠ this long after an error
+ERROR_S = 60  # the status line shows an error this long
+ICON = Path(__file__).parent / "assets" / "parachute.svg"
 
 
 def _error(status: dict, now: float) -> str | None:
     ts = status["last_error_ts"]
     return status["last_error"] if ts is not None and now - ts < ERROR_S else None
-
-
-def title(status: dict, now: float) -> str:
-    if _error(status, now):
-        return "🪂⚠"
-    return "🪂" + {"session": "●", "busy": "⚙", "paused": "⏸"}.get(status["state"], "")
 
 
 def status_line(status: dict, now: float) -> str:
@@ -38,10 +33,10 @@ def stats_line(label: str, b: dict) -> str:
 
 
 def view(status: dict, cfg, rep: dict, now: float) -> dict:
-    """Menu item key -> its title (str) or check mark (bool); "title" is the menu bar text."""
+    """Menu item key -> its title (str) or check mark (bool); "dimmed" greys out the menu bar icon."""
     sd = cfg.skydive
     return {
-        "title": title(status, now),
+        "dimmed": status["state"] == "paused",
         "status": status_line(status, now),
         "today": stats_line("Today:", rep["today"]),
         "week": stats_line("7 days:", rep["last 7 days"]),
@@ -175,12 +170,17 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
 
     status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
     status_item.setMenu_(menu)
+    icon = NSImage.alloc().initWithContentsOfFile_(str(ICON))  # the SVG loads natively; template = tinted per menu bar
+    icon.setSize_((18, 18))
+    icon.setTemplate_(True)
+    icon.setAccessibilityDescription_("parachute")
+    status_item.button().setImage_(icon)
 
     def refresh():
         now = time.time()
         for key, value in view(ctl.status(), ctl.cfg, stats.get(now), now).items():
-            if key == "title":
-                status_item.button().setTitle_(value)
+            if key == "dimmed":
+                status_item.button().setAppearsDisabled_(value)
             elif isinstance(value, bool):
                 items[key].setState_(int(value))
             else:

@@ -29,17 +29,22 @@ class FakeController:
 NOW = 1_000_000.0
 
 
-@pytest.mark.parametrize("status, title, line", [
-    ({}, "🪂", 'Listening for "computah"'),
-    ({"state": "session"}, "🪂●", "Skydive session open"),
-    ({"state": "busy"}, "🪂⚙", "Skydive working…"),
-    ({"state": "paused"}, "🪂⏸", "Paused"),
-    ({"last_error": "focus lost", "last_error_ts": NOW - 59}, "🪂⚠", "Error: focus lost"),
-    ({"state": "busy", "last_error": "focus lost", "last_error_ts": NOW - 61}, "🪂⚙", "Skydive working…"),
+def test_icon_asset_ships_with_the_package():
+    assert menubar.ICON.read_text().startswith("<svg")
+
+
+@pytest.mark.parametrize("status, line, dimmed", [
+    ({}, 'Listening for "computah"', False),
+    ({"state": "session"}, "Skydive session open", False),
+    ({"state": "busy"}, "Skydive working…", False),
+    ({"state": "paused"}, "Paused", True),
+    ({"last_error": "focus lost", "last_error_ts": NOW - 59}, "Error: focus lost", False),
+    ({"state": "busy", "last_error": "focus lost", "last_error_ts": NOW - 61}, "Skydive working…", False),
 ])
-def test_title_and_status_line(status, title, line):
-    s = FakeController(**status).status()
-    assert (menubar.title(s, NOW), menubar.status_line(s, NOW)) == (title, line)
+def test_status_line_and_dimmed_icon(status, line, dimmed, tmp_path):
+    ctl = FakeController(**status)
+    v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW)
+    assert (v["status"], v["dimmed"]) == (line, dimmed)
 
 
 def test_view_stats_and_check_marks(tmp_path):
@@ -56,7 +61,7 @@ def test_view_stats_and_check_marks(tmp_path):
     assert v["outside"] == "Skydive listening outside parachute today: 0.4 min"
     assert v["wake"] == 'Wake word: "computah"…'
     assert {k: x for k, x in v.items() if isinstance(x, bool)} == {
-        "paused": True, "listen": False, "queue": True, "prewarm": False,
+        "dimmed": True, "paused": True, "listen": False, "queue": True, "prewarm": False,
         "linger0": False, "linger5": True, "linger10": False, "linger20": False}
 
 
