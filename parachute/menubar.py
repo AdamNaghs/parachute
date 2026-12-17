@@ -36,6 +36,8 @@ def _error(status: dict, now: float) -> str | None:
 
 
 def status_line(status: dict, now: float) -> str:
+    if status["state"] == "stopped":  # the listener thread died: never expires, never looks like "Listening"
+        return f"Stopped: {(status['last_error'] or 'listener stopped')[:60]}. Choose Restart parachute."
     if err := _error(status, now):
         return f"Error: {err}"[:80]
     return {"paused": "Paused", "busy": "Skydive working…", "session": "Skydive session open"}.get(
@@ -50,7 +52,7 @@ def view(status: dict, cfg, rep: dict, now: float) -> dict:
     """Menu item key -> its title (str) or check mark (bool); "dimmed" greys out the menu bar icon.
     Choice items are keyed "<setting>=<value>"."""
     return {
-        "dimmed": status["state"] == "paused",
+        "dimmed": status["state"] in ("paused", "stopped"),
         "status": status_line(status, now),
         "today": stats_line("Today:", rep["today"]),
         "week": stats_line("7 days:", rep["last 7 days"]),

@@ -53,6 +53,17 @@ def test_status_line_and_dimmed_icon(status, line, dimmed, tmp_path):
     assert (v["status"], v["dimmed"]) == (line, dimmed)
 
 
+@pytest.mark.parametrize("error, ts, line", [
+    ("mic error", NOW - 1, "Stopped: mic error. Choose Restart parachute."),
+    ("mic error", NOW - menubar.ERROR_S - 3600, "Stopped: mic error. Choose Restart parachute."),  # no expiry
+    (None, None, "Stopped: listener stopped. Choose Restart parachute."),
+])
+def test_stopped_line_persists_and_dims_the_icon(error, ts, line, tmp_path):
+    ctl = FakeController(state="stopped", last_error=error, last_error_ts=ts)
+    v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW)
+    assert (v["status"], v["dimmed"], v["paused"]) == (line, True, False)
+
+
 def test_view_stats_and_check_marks(tmp_path):
     path = tmp_path / "l.jsonl"
     events = [{"ts": NOW - 1, "event": "command"}] * 3 + [
