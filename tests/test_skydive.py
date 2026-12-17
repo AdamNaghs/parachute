@@ -1,4 +1,5 @@
 """Pure-logic tests for parachute.skydive. Nothing here sends keys or touches Skydive: AX is faked."""
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -991,6 +992,7 @@ def test_failsafe_never_touches_a_busy_skydive(monkeypatch, fast_clock, capsys):
 def test_open_failure_logs_one_diagnostic_line(monkeypatch, fast_clock, capsys):
     f = FakeSkydive(monkeypatch, "hidden")
     monkeypatch.setattr(skydive, "is_visible", lambda: False)
+    monkeypatch.setattr(skydive, "_STARTED", skydive.time.monotonic() - 60)
     win = SimpleNamespace(role="AXWindow", title="Voice")
     monkeypatch.setattr(skydive, "AXUIElementCopyAttributeValue", lambda el, name, _: (0, [win]))
     monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: getattr(el, name[2:].lower()))
@@ -998,6 +1000,19 @@ def test_open_failure_logs_one_diagnostic_line(monkeypatch, fast_clock, capsys):
     with pytest.raises(RuntimeError, match="did not appear"):
         skydive.open()
     lines = [x for x in capsys.readouterr().err.splitlines() if "open_failed" in x]
-    assert lines == ["skydive: open_failed trusted=True roots=1 com.openai.sky.dive windows_err=0 windows=1 "
-                     "[AXWindow 'Voice']; com.openai.sky.dive.agent windows_err=0 windows=1 [AXWindow 'Voice']"]
+    lines = [re.sub(r"uptime_s=6[0-9] ", "uptime_s=60 ", x) for x in lines]  # open() waited ~2 s on the fake clock
+    assert lines == ["skydive: open_failed trusted=True uptime_s=60 roots=1 com.openai.sky.dive pid=4242 windows_err=0 "
+                     "n_windows=1 titles=[AXWindow 'Voice']; com.openai.sky.dive.agent pid=4242 windows_err=0 "
+                     "n_windows=1 titles=[AXWindow 'Voice']"]
     assert f.keys == [MIN]
+
+
+@pytest.mark.parametrize("err", [-25211, -25204])  # kAXErrorAPIDisabled (blind: trust not live), CannotComplete
+def test_ax_diagnostic_shows_the_raw_windows_error(monkeypatch, err):
+    FakeSkydive(monkeypatch, "typing")
+    monkeypatch.setattr(skydive, "_STARTED", skydive.time.monotonic() - 5)
+    monkeypatch.setattr(skydive, "AXUIElementCopyAttributeValue", lambda el, name, _: (err, None))
+    monkeypatch.setattr(skydive, "_ax_roots", lambda: [])
+    assert skydive._ax_diagnostic() == (
+        f"trusted=True uptime_s=5 roots=0 com.openai.sky.dive pid=4242 windows_err={err} n_windows=0 titles=[]; "
+        f"com.openai.sky.dive.agent pid=4242 windows_err={err} n_windows=0 titles=[]")

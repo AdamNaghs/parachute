@@ -48,6 +48,7 @@ _ROOT = _PKG.parent
 # Parachute.app ships it next to the package (build_app.sh); a source checkout builds helpers/bin/micwatch.
 _MICWATCH_PATHS = (_PKG / "bin" / "micwatch", _ROOT / "helpers/bin/micwatch")
 _micwatch_missing_logged = False
+_STARTED = time.monotonic()  # ~process start: an Accessibility grant after it may leave AX blind until relaunch
 # Virtual key codes (HID-level, layout independent for these).
 _SPACE = 49
 _CTRL = Quartz.kCGEventFlagMaskControl
@@ -327,12 +328,13 @@ def _ax_diagnostic() -> str:
     parts = []
     for b in BUNDLE_IDS:
         for app in _apps(b):
-            err, wins = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app.processIdentifier()),
-                                                      "AXWindows", None)
-            wins = list(wins or []) if err == 0 else []
+            pid = app.processIdentifier()
+            err, wins = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), "AXWindows", None)
+            wins = list(wins or []) if err == 0 else []  # raw AXError: -25211 API disabled, -25204 cannot complete
             titles = ", ".join(f"{_ax_attr(w, 'AXRole')} {_ax_attr(w, 'AXTitle')!r}" for w in wins)
-            parts.append(f"{b} windows_err={err} windows={len(wins)} [{titles}]")
-    return f"trusted={bool(AXIsProcessTrusted())} roots={len(_ax_roots())} " + ("; ".join(parts) or "no Skydive process")
+            parts.append(f"{b} pid={pid} windows_err={err} n_windows={len(wins)} titles=[{titles}]")
+    return (f"trusted={bool(AXIsProcessTrusted())} uptime_s={round(time.monotonic() - _STARTED)} "
+            f"roots={len(_ax_roots())} " + ("; ".join(parts) or "no Skydive process"))
 
 
 def _listening() -> tuple[bool | None, str]:
