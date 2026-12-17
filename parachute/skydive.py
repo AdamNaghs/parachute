@@ -4,7 +4,8 @@ Skydive facts (verified 2026-12-16 on this Mac, Skydive 26.1214.1002552):
 - App: ~/.codex/skydive/Skydive.app, bundle id com.openai.sky.dive.
   Agent service: com.openai.sky.CUAService. Both appear as CoreAudio client processes.
 - Control+Space opens Skydive; pressing it again MINIMIZES (does not end the session).
-- Command+D switches Voice <-> Typing. Esc twice within 1 s stops the current task.
+- Skydive NEVER takes keyboard focus (probe run 1), so any other system-wide keystroke lands in the
+  user's app. Everything except Control+Space goes through Accessibility (AX) on Skydive's own elements.
 - Billing: "Usage starts when you type or Skydive begins listening." Listening while you're
   silent is billed. Whether an open, idle, Typing-mode Skydive is billed is unknown.
 NEVER post mouse events: any mouse movement hands control back from Skydive to the user.
@@ -21,6 +22,7 @@ from ApplicationServices import (
     AXUIElementCopyAttributeValue,
     AXUIElementCreateApplication,
     AXUIElementPerformAction,
+    AXUIElementSetAttributeValue,
     AXUIElementSetMessagingTimeout,
 )
 
@@ -29,9 +31,21 @@ APP_BUNDLE_ID = "com.openai.sky.dive"
 
 _ROOT = Path(__file__).resolve().parent.parent
 _MICWATCH = _ROOT / "helpers/bin/micwatch"
-# Virtual key codes (US layout positions; HID-level codes are layout independent for these).
-_SPACE, _D, _ESC, _RETURN = 49, 2, 53, 36
-_CTRL, _CMD = Quartz.kCGEventFlagMaskControl, Quartz.kCGEventFlagMaskCommand
+# Virtual key codes (HID-level, layout independent for these).
+_SPACE, _RETURN = 49, 36
+_CTRL = Quartz.kCGEventFlagMaskControl
+
+# AX labels (Title/Description/Help, case-insensitive) from probe run 1. Tune these after probe v2.
+INSTRUCTIONS = "instructions"  # the AXTextArea we put commands into
+SPEAK = "speak to skydive"  # starts listening
+STOP_SKYDIVE = "stop skydive"
+STOP_LISTENING_WORDS = ("mute", "stop speaking", "stop listening", "microphone", "speak")
+STOP_LISTENING_EXCLUDE = (STOP_SKYDIVE, SPEAK)  # never press these to stop listening
+SEND_WORDS = ("send", "submit")
+SUBMIT_ORDER = ("confirm", "send_button", "return")  # first applicable method wins; reorder after probe v2
+# shortcut: state labels are guesses from the app binary's strings; replace with what probe v2 shows.
+STATE_LABELS = (("review", ("review",)), ("working", ("working",)), ("voice_paused", ("voice paused",)),
+                ("muted", ("microphone muted", "unmute")), ("listening", ("listening",)))
 
 
 def _wait(pred, timeout_s: float, step_s: float = 0.1) -> bool:
@@ -85,6 +99,7 @@ def mic_active() -> bool:
 
 # --- Accessibility (AX) tree: read Skydive's state and press its buttons without keystrokes. Needs AX trust.
 _AX_FIELDS = ("Role", "Subrole", "Title", "Description", "Help", "Value", "Enabled", "Focused")
+_TEXT_ROLES = ("AXTextArea", "AXTextField")  # their Value is user text ("send mail"), never a control label
 _STATE_WORDS = ("listen", "mute", "microphone", "voice", "pause", "working", "stop", "review", "think")
 
 
@@ -98,9 +113,13 @@ def _ax_actions(el) -> list:
     return list(names or []) if err == 0 else []
 
 
-def _ax_press(el) -> int:
-    """AXPress the element (an Accessibility action, not a mouse event). Returns the AX error code, 0 = ok."""
-    return AXUIElementPerformAction(el, "AXPress")
+def _ax_press(el, action: str = "AXPress") -> int:
+    """Perform an AX action on the element (not a mouse event). Returns the AX error code, 0 = ok."""
+    return AXUIElementPerformAction(el, action)
+
+
+def _ax_set_value(el, text: str) -> int:
+    return AXUIElementSetAttributeValue(el, "AXValue", text)
 
 
 def _ax_roots() -> list:
@@ -133,9 +152,23 @@ def _ax_label(node: dict) -> str:
     return " ".join(str(node[k]) for k in ("Title", "Description", "Help", "Value") if node.get(k))
 
 
-def _ax_find(rows, words, exclude=()):
-    """First pressable row whose label contains any of `words` and none of `exclude` (case-insensitive)."""
+def _ax_rows() -> list:
+    return _ax_walk(_ax_roots())
+
+
+def _ax_named(rows, name: str):
+    """First row whose Title, Description or Help equals `name` (case-insensitive)."""
     for row in rows:
+        if any(str(row[1].get(k) or "").lower() == name for k in ("Title", "Description", "Help")):
+            return row
+    return None
+
+
+def _ax_find(rows, words, exclude=()):
+    """First pressable non-text row whose label contains any of `words` and none of `exclude` (case-insensitive)."""
+    for row in rows:
+        if row[1]["Role"] in _TEXT_ROLES:
+            continue
         label = _ax_label(row[1]).lower()
         if "AXPress" in row[1]["Actions"] and any(w in label for w in words) and not any(x in label for x in exclude):
             return row
@@ -152,29 +185,41 @@ def _ax_summary(rows) -> str:
 def _check_accessibility() -> None:
     if not AXIsProcessTrusted():
         raise PermissionError(
-            "parachute needs Accessibility permission to send keystrokes. Open System Settings > "
+            "parachute needs Accessibility permission to control Skydive. Open System Settings > "
             "Privacy & Security > Accessibility, enable the app you run parachute from (Terminal, "
             "iTerm, Nimbalyst, ...), then restart that app."
         )
 
 
-def _post(key: int, down: bool, flags: int = 0, text: str | None = None) -> None:
+def _post(key: int, down: bool, flags: int = 0) -> None:
     ev = Quartz.CGEventCreateKeyboardEvent(None, key, down)
     Quartz.CGEventSetFlags(ev, flags)  # explicit flags so a held physical modifier can't leak in
-    if text is not None:
-        Quartz.CGEventKeyboardSetUnicodeString(ev, len(text.encode("utf-16-le")) // 2, text)
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)  # HID tap so global shortcuts (Control+Space) fire
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)  # HID tap so the global Control+Space hotkey fires
 
 
 def _press(key: int, flags: int = 0) -> None:
+    """System-wide key press. Only Control+Space is allowed: Skydive never has keyboard focus."""
+    if (key, flags) != (_SPACE, _CTRL):
+        raise RuntimeError("refusing system-wide keystroke other than Control+Space: Skydive never has "
+                           "keyboard focus, so it would land in the user's app")
     _check_accessibility()
     _post(key, True, flags)
     _post(key, False, flags)
     time.sleep(0.03)
 
 
+def _return_to_skydive() -> None:
+    """Return delivered only to Skydive's own process (CGEventPostToPid), never system-wide."""
+    pid = _apps()[0].processIdentifier()
+    for down in (True, False):
+        ev = Quartz.CGEventCreateKeyboardEvent(None, _RETURN, down)
+        Quartz.CGEventSetFlags(ev, 0)
+        Quartz.CGEventPostToPid(pid, ev)
+
+
 def open() -> None:
     """Launch Skydive if needed and make its panel visible (Control+Space only if not visible)."""
+    _check_accessibility()
     if not is_running():
         ws = NSWorkspace.sharedWorkspace()
         url = ws.URLForApplicationWithBundleIdentifier_(APP_BUNDLE_ID)
@@ -183,55 +228,83 @@ def open() -> None:
         ws.openApplicationAtURL_configuration_completionHandler_(url, NSWorkspaceOpenConfiguration.configuration(), None)
         if not _wait(is_running, 10):
             raise RuntimeError("Skydive did not start within 10 s")
-        if _wait(is_visible, 2):  # it may show its panel by itself on launch
-            return
+        _wait(is_visible, 2)  # it may show its panel by itself on launch
     if not is_visible():
         _press(_SPACE, _CTRL)
         if not _wait(is_visible, 2):
             raise RuntimeError("Skydive panel did not appear after Control+Space")
-
-
-def _toggle_mode(want_mic: bool, timeout_s: float) -> bool:
-    if mic_active() == want_mic:
-        return True
-    if not is_visible():
-        open()  # Command+D only works with the panel showing; Control+Space is skipped if visible
-    _press(_D, _CMD)
-    return _wait(lambda: mic_active() == want_mic, timeout_s)
+    _wait(lambda: _ax_named(_ax_rows(), INSTRUCTIONS) is not None, 2)  # the panel renders its controls lazily
 
 
 def ensure_typing(timeout_s: float = 1.5) -> bool:
-    """If Skydive's mic is on, press Command+D and wait for it to go off. True if mic is off."""
-    return _toggle_mode(False, timeout_s)
+    """If Skydive's mic is on, AXPress its stop-listening control and wait for the mic to go off. True if off."""
+    if not mic_active():
+        return True
+    if not is_visible():
+        open()
+    row = _ax_find(_ax_rows(), STOP_LISTENING_WORDS, STOP_LISTENING_EXCLUDE)
+    if row is None or _ax_press(row[2]) != 0:
+        return False
+    return _wait(lambda: not mic_active(), timeout_s)
 
 
 def ensure_voice(timeout_s: float = 1.5) -> bool:
-    """If Skydive's mic is off, press Command+D and wait for it to come on. True if mic is on."""
-    return _toggle_mode(True, timeout_s)
+    """If Skydive's mic is off, AXPress "Speak to Skydive" and wait for the mic to come on. True if on."""
+    if mic_active():
+        return True
+    if not is_visible():
+        open()
+    row = _ax_named(_ax_rows(), SPEAK)
+    if row is None or _ax_press(row[2]) != 0:
+        return False
+    return _wait(mic_active, timeout_s)
+
+
+def _submit(method: str, rows, field) -> bool:
+    """Try one submit method. True if it applied and reported success."""
+    if method == "confirm":
+        return "AXConfirm" in field[1]["Actions"] and _ax_press(field[2], "AXConfirm") == 0
+    if method == "send_button":
+        row = _ax_find(rows, SEND_WORDS)
+        return row is not None and _ax_press(row[2]) == 0
+    if method == "return":
+        _return_to_skydive()
+        return True
+    raise ValueError(f"unknown submit method {method!r}")
 
 
 def send_command(text: str) -> None:
-    """Type `text` into Skydive's text field and press Return."""
-    # shortcut: keys go to whatever has keyboard focus; we only check the panel is up. Tighten once the probe
-    # tells us whether Skydive becomes the frontmost app after open().
+    """Put `text` into Skydive's Instructions field (AXValue) and submit it. No system-wide keystrokes."""
     if not is_visible():
         raise RuntimeError("Skydive panel is not visible; call open() first")
-    _check_accessibility()
-    for i in range(0, len(text), 20):  # macOS drops characters past ~20 per event
-        chunk = text[i:i + 20]
-        _post(0, True, text=chunk)
-        _post(0, False, text=chunk)
-        time.sleep(0.01)
-    _press(_RETURN)
+    rows = _ax_rows()
+    field = _ax_named(rows, INSTRUCTIONS)
+    if field is None:
+        raise RuntimeError("Skydive's Instructions field not found in its Accessibility tree")
+    err = _ax_set_value(field[2], text)
+    if err:
+        raise RuntimeError(f"setting Skydive's Instructions text failed (AX error {err})")
+    if not any(_submit(m, rows, field) for m in SUBMIT_ORDER):
+        raise RuntimeError("no submit method worked")
 
 
 def stop_task() -> None:
-    """Esc twice within 1 s: stops the running task without closing Skydive."""
-    if not is_visible():
-        return  # Esc would go to whatever app has focus
-    _press(_ESC)
-    time.sleep(0.2)
-    _press(_ESC)
+    """Stop the running task without closing Skydive."""
+    # shortcut: does nothing until probe v2 shows whether AXPress on "Stop Skydive" stops the task or closes
+    # Skydive; then press it here. Callers follow with end_session(), which stops billing anyway.
+    return
+
+
+def state() -> str:
+    """Best effort: hidden, idle_typing, listening, muted, voice_paused, working or review (AX labels + micwatch)."""
+    mic = mic_active()
+    if not is_visible() and not mic:
+        return "hidden"
+    labels = " | ".join(_ax_label(n).lower() for _, n, _ in _ax_rows() if n["Role"] not in _TEXT_ROLES)
+    for name, words in STATE_LABELS:
+        if any(w in labels for w in words):
+            return name
+    return "listening" if mic else "idle_typing"
 
 
 def _minimize() -> None:
