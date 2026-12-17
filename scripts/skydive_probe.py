@@ -1,5 +1,5 @@
-"""Probe v3: Skydive's listening states, the voice pill, task end, and minimize. THE USER RUNS THIS
-(about 70 s of Skydive time, worst case ~116 s).
+"""Probe v3.1: Skydive's listening states, the voice pill, task end, and minimize. THE USER RUNS THIS
+(about 81 s of Skydive time, worst case ~173 s; --auto skips f: ~72 s, worst ~164 s).
 
     uv run python scripts/skydive_probe.py                 # interactive: Enter runs a step, s skips it
     uv run python scripts/skydive_probe.py --auto          # unattended: no prompts, step f skipped
@@ -19,12 +19,17 @@ import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from AppKit import NSRunningApplication  # noqa: E402
+
 from parachute import skydive  # noqa: E402
 
 TASK = "What is 2 plus 2?"
 STOP_TASK = "Open Calculator and compute 12345 times 678"
-# Estimated Skydive seconds (listening or acting) per prompt; worst case adds ~46 s if the task timeline hits 60 s.
-COST = {"a": 3, "bc": 16, "de": 22, "f": 9, "g": 14, "h": 6}
+CALCULATOR = "com.apple.calculator"  # read-only: the probe only checks whether it runs
+# Estimated Skydive seconds (listening or acting) per prompt: typical, and worst case (task timeline / idle wait
+# hitting their caps).
+COST = {"a": 3, "bc": 18, "de": 25, "f": 9, "g": 18, "h": 8}
+WORST = {**COST, "de": 65, "g": 70}
 
 STEPS = "abcdefgh"
 OUT_DIR = Path.home() / ".parachute"
@@ -92,16 +97,19 @@ def step(keys: str, prompt: str) -> bool:
             log("\nf: skipped (needs voice)")
         return False
     total = sum(c for k, c in COST.items() if runnable(k))
-    log(f"\n{keys}. {prompt}\n  cost: ~{COST[keys]}s of Skydive time (running total ~{spent + COST[keys]}s of ~{total}s)")
+    worst = sum(c for k, c in WORST.items() if runnable(k))
+    log(f"\n{keys}. {prompt}\n  cost: ~{COST[keys]}s of Skydive time, worst ~{WORST[keys]}s "
+        f"(running total ~{spent + COST[keys]}s of ~{total}s; worst ~{worst}s)")
     run = AUTO or input("  Enter to run, s to skip: ").strip().lower() != "s"
     log(f"  -> {'run' if run else 'skipped'}", console=False)
     spent += COST[keys] if run else 0
     return run
 
 
-def watch(label: str, seconds: float, stop=None) -> list[str]:
-    """Sample every 0.5 s for `seconds` (or until stop(t, sig) is true). Returns the distinct states."""
-    t0, last, seen = time.monotonic(), None, []
+def watch(label: str, seconds: float, stop=None, t0: float | None = None) -> list[str]:
+    """Sample every 0.5 s from t0 (default now) for `seconds`, or until stop(t, sig) is true. Every sample goes to
+    the log, changes also to the console. Returns the distinct states."""
+    t0, last, seen = time.monotonic() if t0 is None else t0, None, []
     while (t := round(time.monotonic() - t0, 1)) < seconds:
         sig = sample()
         log(f"  {label} t={t:4.1f}s {fmt(sig)}", console=sig != last)
@@ -114,24 +122,65 @@ def watch(label: str, seconds: float, stop=None) -> list[str]:
     return seen
 
 
-def settled(t: float, last_busy: float, last_change: float) -> bool:
-    """Task timeline end: not busy for 3 s and nothing changed for 15 s; or the 60 s cap."""
-    return t >= 60 or (t - last_busy >= 3 and t - last_change >= 15)
+def task_done(t: float, last_change: float) -> bool:
+    """Task timeline end: at least 10 s, and nothing changed for 15 s; or the 60 s cap."""
+    return t >= 60 or (t >= 10 and t - last_change >= 15)
 
 
-def submit(text: str) -> float | str | None:
-    """Stop listening, set the Instructions text, Return to Skydive's pid. Seconds until busy() (max 8 s),
-    None if it never got busy, or an error string."""
+def idle(t: float, last_change: float, busy: bool) -> bool:
+    """Idle: not busy, and labels and window count unchanged for 5 s."""
+    return not busy and t - last_change >= 5
+
+
+def calc_running() -> bool:
+    return bool(NSRunningApplication.runningApplicationsWithBundleIdentifier_(CALCULATOR))
+
+
+def field_value():
+    row = skydive._ax_named(skydive._ax_rows(), skydive.INSTRUCTIONS)
+    return row[1]["Value"] if row else None
+
+
+def submit(prefix: str, text: str) -> tuple | None:
+    """Stop listening, set the Instructions text, Return to Skydive's pid; no waiting. Returns the sample taken
+    just before Return, or None (with <prefix>_submit_err recorded) if the text couldn't be set."""
     skydive.open()
     skydive.ensure_typing()
     field = skydive._ax_named(skydive._ax_rows(), skydive.INSTRUCTIONS)
     err = skydive._ax_set_value(field[2], text) if field else "no Instructions field"
     log(f"  set Instructions={text!r}: err={err}")
     if err:
-        return f"set_value_err={err}"
+        summary[f"{prefix}_submit_err"] = err
+        return None
+    before = sample()
     skydive._return_to_skydive()
+    return before
+
+
+def follow(prefix: str, before: tuple, seconds: float, until) -> list[str]:
+    """Watch from Return until until(t, last_change) or `seconds`. Records <prefix>_field_after_return,
+    _field_after_1s, _first_change_s and _busy_seen; dumps the AX tree on the first label change and whenever
+    the AX window count changes (Skydive's on-screen notes may be extra windows)."""
     t0 = time.monotonic()
-    return round(time.monotonic() - t0, 1) if skydive._wait(skydive.busy, 8, 0.25) else None
+    summary[f"{prefix}_field_after_return"] = field_value()
+    summary[f"{prefix}_first_change_s"], summary[f"{prefix}_busy_seen"] = None, False
+    m = {"change": 0.0, "last": None, "windows": before[2]}
+
+    def stop(t, sig):
+        if t >= 1 and f"{prefix}_field_after_1s" not in summary:
+            summary[f"{prefix}_field_after_1s"] = field_value()
+        if sig[3] == "working":
+            summary[f"{prefix}_busy_seen"] = True
+        if sig[4] != before[4] and summary[f"{prefix}_first_change_s"] is None:
+            summary[f"{prefix}_first_change_s"] = t
+            ax_dump(f"{prefix} first change t={t}s")
+        if sig[2] != m["windows"]:
+            m["windows"] = sig[2]
+            ax_dump(f"{prefix} window count {sig[2]} t={t}s")
+        if sig != m["last"]:
+            m["change"], m["last"] = t, sig
+        return until(t, m["change"])
+    return watch(prefix, seconds, stop, t0)
 
 
 def main() -> int:
@@ -182,21 +231,15 @@ def main() -> int:
         summary["c_stopped"] = skydive.ensure_typing()
         summary["c_pressed"] = list(pressed)
         summary["c_state_after"] = skydive._state(ax_dump("after ensure_typing"))
+        watch("muted", 4)  # does replayd drop to 0 while muted?
+        summary["c_replayd_after_mute_4s"] = sample()[1]
 
-    if step("de", f"Submit {TASK!r} (AXValue + Return to Skydive's pid), then a task timeline until it settles "
-                  "(max 60 s). Don't touch the mouse while Skydive works."):
-        summary["d_busy_after_s"] = submit(TASK)
-        if isinstance(summary["d_busy_after_s"], float):
+    if step("de", f"Submit {TASK!r} (AXValue + Return to Skydive's pid), then a task timeline from Return "
+                  "(at least 10 s, until nothing changes for 15 s, max 60 s). Don't touch the mouse."):
+        before = submit("d", TASK)
+        if before:
             t0 = time.monotonic()
-            marks = {"busy": 0.0, "change": 0.0, "last": None}
-
-            def done(t, sig):
-                if sig[3] == "working":
-                    marks["busy"] = t
-                if sig != marks["last"]:
-                    marks["change"], marks["last"] = t, sig
-                return settled(t, marks["busy"], marks["change"])
-            summary["e_timeline"] = watch("task", 61, done)
+            summary["e_timeline"] = follow("d", before, 61, task_done)
             summary["e_seconds"] = round(time.monotonic() - t0, 1)
             final = sample()
             summary["e_state_after"], summary["e_replayd_after"], summary["e_ax_windows_after"] = (
@@ -214,25 +257,40 @@ def main() -> int:
         skydive.ensure_typing()
         summary["f_cleanup_pressed"] = list(pressed)
 
-    if step("g", f"Stop control: submit {STOP_TASK!r}, AXPress 'Stop and hide composer' 2 s into the task, "
-                 "sample 5 s. Don't touch the mouse."):
-        summary["g_busy_after_s"] = submit(STOP_TASK)
-        if isinstance(summary["g_busy_after_s"], float):
-            time.sleep(2)
-            row = skydive._ax_named(ax_dump("working, before Stop and hide composer"), skydive.STOP_AND_HIDE)
-            summary["g_press_err"] = skydive._ax_press(row[2]) if row else "not found"  # probe-only press
-            summary["g_timeline"] = watch("after stop", 5)
-            final = sample()
-            summary["g_busy_cleared"] = final[3] != "working"
-            summary["g_panel_hidden"] = final[2] == 0
-            summary["g_state_after"], summary["g_listening_after"], summary["g_replayd_after"] = (
-                final[3], final[0], final[1])
+    if step("g", f"Stop control: wait until Skydive is idle (max 40 s), submit {STOP_TASK!r}, and once it is "
+                 "busy AXPress 'Stop and hide composer' and sample 8 s. Don't touch the mouse."):
+        t0, m = time.monotonic(), {"change": 0.0, "last": None}
 
-    if step("h", "Minimize while listening: start listening, Control+Space, sample 3 s (does it keep listening?)."):
+        def settled_idle(t, sig):
+            if (sig[2], sig[4]) != m["last"]:
+                m["change"], m["last"] = t, (sig[2], sig[4])
+            return idle(t, m["change"], sig[3] == "working")
+        watch("idle wait", 40, settled_idle)
+        summary["g_waited_s"] = round(time.monotonic() - t0, 1)
+        summary["g_calc_before"] = calc_before = calc_running()
+        before = submit("g", STOP_TASK)
+        if before:
+            summary["g_timeline"] = follow("g", before, 20,
+                                           lambda t, c: summary["g_busy_seen"] or (calc_running() and not calc_before))
+            summary["g_calc_started"] = calc_running() and not calc_before
+            if summary["g_busy_seen"]:
+                time.sleep(2)
+                row = skydive._ax_named(ax_dump("working, before Stop and hide composer"), skydive.STOP_AND_HIDE)
+                summary["g_press_err"] = skydive._ax_press(row[2]) if row else "not found"  # probe-only press
+                summary["g_after_stop"] = watch("after stop", 8)
+                final = sample()
+                summary["g_busy_cleared"] = final[3] != "working"
+                summary["g_panel_hidden"] = final[2] == 0
+                summary["g_state_after"], summary["g_listening_after"], summary["g_replayd_after"] = (
+                    final[3], final[0], final[1])
+            elif summary["g_calc_started"]:
+                summary["g_busy_signal_missing"] = True
+
+    if step("h", "Minimize while listening: start listening, Control+Space, sample 5 s (does it keep listening?)."):
         skydive.open()
         summary["h_voice_on"] = skydive.ensure_voice(timeout_s=4)
         skydive._minimize()
-        summary["h_timeline"] = watch("minimized", 3)
+        summary["h_timeline"] = watch("minimized", 5)
         summary["h_replayd_any"] = any(" replayd=1 " in s for s in summary["h_timeline"])
         summary["h_ax_windows_while_minimized"] = any(" windows=0 " not in s for s in summary["h_timeline"])
     return 0

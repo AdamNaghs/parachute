@@ -56,7 +56,7 @@ class FakeSkydive:
                       ("connecting", "Cancel voice connection"): "typing",
                       ("muted", "Unmute microphone"): "listening", ("typing", "Speak to Skydive"): "listening"}
         self.minimize_stops_listening, self.set_value_err = minimize_stops_listening, set_value_err
-        self.keys, self.rows_calls, self.replayd_calls = [], 0, 0
+        self.keys, self.rows_calls, self.replayd_calls, self.value = [], 0, 0, None
         if panel == "hidden":
             self.last = "typing"
         monkeypatch.setattr(skydive, "is_visible", lambda: self.panel != "hidden")
@@ -76,7 +76,8 @@ class FakeSkydive:
         if self.panel == "hidden":
             return []
         window = node("AXWindow", title="Skydive Launcher")
-        return [(0, window, "window")] + [(1, n, n["Description"] or n["Value"]) for n in PANELS[self.panel]]
+        nodes = [{**n, "Value": self.value} if n is FIELD else n for n in PANELS[self.panel]]
+        return [(0, window, "window")] + [(1, n, n["Description"] or n["Value"]) for n in nodes]
 
     def replayd_input(self):
         self.replayd_calls += 1
@@ -99,6 +100,7 @@ class FakeSkydive:
 
     def set_value(self, el, value):
         self.keys.append(("set", el, value))
+        self.value = value
         return self.set_value_err
 
     def quit(self):
@@ -341,12 +343,15 @@ def _probe():
     return mod
 
 
-def test_probe_task_timeline_settles():
-    settled = _probe().settled
-    assert not settled(t=10, last_busy=9, last_change=0)  # busy 1 s ago
-    assert not settled(t=20, last_busy=5, last_change=10)  # changed 10 s ago
-    assert settled(t=30, last_busy=5, last_change=14)
-    assert settled(t=60, last_busy=59, last_change=59)  # hard cap
+def test_probe_task_done_and_idle():
+    probe = _probe()
+    assert not probe.task_done(t=8, last_change=0)  # under 10 s
+    assert not probe.task_done(t=20, last_change=10)  # changed 10 s ago
+    assert probe.task_done(t=15, last_change=0) and probe.task_done(t=30, last_change=14)
+    assert probe.task_done(t=60, last_change=59)  # hard cap
+    assert not probe.idle(t=6, last_change=0, busy=True)
+    assert not probe.idle(t=6, last_change=2, busy=False)
+    assert probe.idle(t=6, last_change=1, busy=False)
 
 
 def test_probe_pill_detection():
@@ -398,7 +403,7 @@ def test_probe_auto_never_prompts_and_skips_voice_step(probe, monkeypatch, fast_
     monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("input() called"))
     assert probe.run(["--auto"]) == 0
     assert probe.summary["f"] == "skipped (needs voice)"
-    assert {"a_state", "c_stopped", "d_busy_after_s", "g_busy_after_s", "h_voice_on"} <= set(probe.summary)
+    assert {"a_state", "c_stopped", "c_replayd_after_mute_4s", "d_busy_seen", "g_waited_s", "h_voice_on"} <= set(probe.summary)
     assert not any(k.startswith("f_") for k in probe.summary)
     lines, last = _done(tmp_path)
     assert last == "PROBE DONE exit=0" and "Hands off mouse and keyboard until PROBE DONE" in lines
@@ -411,7 +416,7 @@ def test_probe_steps_filter_and_cost(probe, monkeypatch, fast_clock, tmp_path):
     assert probe.run(["--auto", "--steps", "ah"]) == 0
     assert {k[0] for k in probe.summary if k != "cleanup"} == {"a", "h"}
     lines, _ = _done(tmp_path)
-    assert any("running total ~9s of ~9s" in line for line in lines)  # a 3 + h 6
+    assert any("running total ~11s of ~11s; worst ~11s" in line for line in lines)  # a 3 + h 8
 
 
 def test_probe_interactive_prompts_and_skips(probe, monkeypatch, fast_clock, tmp_path):
@@ -428,3 +433,42 @@ def test_probe_finishes_log_on_ctrl_c(probe, monkeypatch, tmp_path):
     monkeypatch.setattr(probe.skydive, "_check_accessibility", interrupt)
     assert probe.run(["--auto"]) == 130
     assert _done(tmp_path)[1] == "PROBE DONE exit=130"
+
+
+def test_probe_submit_does_not_wait_and_logs_the_field(probe, monkeypatch, fast_clock):
+    FakeSkydive(monkeypatch, "typing")
+    monkeypatch.setattr(skydive, "busy", lambda: pytest.fail("submit waited on busy()"))
+    monkeypatch.setattr(probe, "calc_running", lambda: False)
+    assert probe.run(["--auto", "--steps", "d"]) == 0
+    sm = probe.summary
+    assert sm["d_field_after_return"] == sm["d_field_after_1s"] == "What is 2 plus 2?"
+    assert sm["d_busy_seen"] is False and sm["d_first_change_s"] is None
+    assert 10 <= sm["e_seconds"] <= 20 and sm["e_state_after"] == "idle_typing"
+
+
+def test_probe_deg_waits_idle_and_skips_press_without_busy(probe, monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    calc = iter([False] + [True] * 1000)  # not running before submit, starts after (read-only fake)
+    monkeypatch.setattr(probe, "calc_running", lambda: next(calc))
+    assert probe.run(["--auto", "--steps", "deg"]) == 0
+    sm = probe.summary
+    assert {k[0] for k in sm if k != "cleanup"} == {"d", "e", "g"}
+    assert sm["g_waited_s"] >= 5 and sm["g_calc_before"] is False and sm["g_calc_started"] is True
+    assert sm["g_busy_seen"] is False and sm["g_busy_signal_missing"] is True and "g_press_err" not in sm
+    assert "Stop and hide composer" not in f.keys
+
+
+def test_probe_g_presses_stop_and_hide_only_when_busy(probe, monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    f.moves[("working", "Stop and hide composer")] = "typing"
+
+    def start_task():
+        f.keys.append("return_to_pid")
+        f.panel = "working"
+    monkeypatch.setattr(skydive, "_return_to_skydive", start_task)
+    monkeypatch.setattr(probe, "calc_running", lambda: False)
+    assert probe.run(["--auto", "--steps", "g"]) == 0
+    sm = probe.summary
+    assert sm["g_busy_seen"] and sm["g_first_change_s"] <= 0.5 and sm["g_press_err"] == 0
+    assert sm["g_busy_cleared"] and f.keys.count("Stop and hide composer") == 1
+    assert not {"Stop Skydive", "Dismiss usage notice"} & {k for k in f.keys if isinstance(k, str)}
