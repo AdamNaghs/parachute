@@ -35,3 +35,4 @@ silent_listen_s = 15.0                  # Skydive's mic on while you're silent t
 
 [log]
 ledger = "~/.parachute/ledger.jsonl"
+debug = false  # true: the log also records what Whisper heard and why each wake was accepted or rejected (menu: Debug logging)

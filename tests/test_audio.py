@@ -110,3 +110,25 @@ def test_wait_for_speech_counts_audio_not_wall_time():
     stream = iter([silence] * 100)
     assert not wait_for_speech(FakeMic(np.zeros(0, np.float32), stream), LoudVad(), wait_s=0.5)
     assert len(list(stream)) == 100 - int(0.5 * SAMPLE_RATE / BLOCK)  # stopped after exactly 0.5 s of audio
+
+
+def test_capture_and_followup_debug_lines(capsys, debug_on):
+    speech, silence = np.ones(BLOCK, np.float32), np.zeros(BLOCK, np.float32)
+    lead = np.zeros(SAMPLE_RATE // 2, np.float32)
+    record_utterance(FakeMic(lead, [silence, speech, speech] + [silence] * 20), LoudVad(), 1.0, 15)
+    record_utterance(FakeMic(lead, [speech] * 200), LoudVad(), 1.0, 2.0)
+    wait_for_speech(FakeMic(np.zeros(0, np.float32), [silence] * 3 + [speech]), LoudVad(), wait_s=1.0)
+    wait_for_speech(FakeMic(np.zeros(0, np.float32), iter([silence] * 100)), LoudVad(), wait_s=0.5)
+    assert capsys.readouterr().out.splitlines() == [
+        "debug: capture: 1.80 s with 0.5 s lookback; speech 0.6-0.8 s; ended by silence",
+        "debug: capture: 2.00 s with 0.5 s lookback; speech 0.5-2.0 s; ended by max length",
+        "debug: followup: speech after 0.3 s (limit 1.0 s; VAD gives no probability)",
+        "debug: followup: no speech in 0.5 s",
+    ]
+
+
+def test_capture_logs_nothing_with_debug_off(capsys):
+    speech = np.ones(BLOCK, np.float32)
+    record_utterance(FakeMic(np.zeros(0, np.float32), [speech] * 200), LoudVad(), 1.0, 2.0)
+    wait_for_speech(FakeMic(np.zeros(0, np.float32), [speech]), LoudVad(), wait_s=1.0)
+    assert capsys.readouterr().out == ""

@@ -69,3 +69,19 @@ def test_open_log_appends_and_rolls_over_once_past_the_cap(tmp_path):
     os.write(fd, b"new\n")
     os.close(fd)
     assert path.read_text() == "older\nnew\n"
+
+
+def test_debug_prints_only_while_the_live_config_says_so(capsys, debug_on):
+    calls = []
+    config.debug(lambda: calls.append(1) or "heard 'x'")
+    config.debug("plain")
+    debug_on.log.debug = False  # the menu turns it off mid-run: the very next call is silent
+    config.debug(lambda: calls.append(1) or "never")
+    assert capsys.readouterr().out == "debug: heard 'x'\ndebug: plain\n" and calls == [1]  # off: lambda never built
+
+
+def test_debug_is_silent_with_no_live_config_or_the_default(capsys):
+    config.debug(lambda: 1 / 0)  # no controller yet: nothing, not even the message
+    config.set_live(config.Config())
+    config.debug(lambda: 1 / 0)
+    assert capsys.readouterr().out == "" and config.Config().log.debug is False

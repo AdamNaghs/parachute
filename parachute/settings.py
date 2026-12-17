@@ -43,6 +43,7 @@ VALID = {
     "stt.initial_prompt": lambda v: isinstance(v, str) and len(v) <= 300 and v.isprintable(),  # no newlines
     "stt.app_vocab": _bool,
     "guard.enabled": _bool,
+    "log.debug": _bool,  # debug: lines include transcripts; real booleans only
     "paused": _bool,
     **{key: _one_of(values) for key, values in TIMINGS.items()},
 }

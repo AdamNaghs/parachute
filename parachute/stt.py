@@ -1,4 +1,5 @@
 """Local speech-to-text with Whisper large-v3-turbo via mlx-whisper. OWNER: task T2."""
+import time
 from pathlib import Path
 
 import mlx_whisper
@@ -7,7 +8,7 @@ from huggingface_hub import snapshot_download
 from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 from mlx_whisper.tokenizer import get_tokenizer
 
-from parachute.config import Stt
+from parachute.config import Stt, debug
 
 APP_DIRS = ("/Applications", "~/Applications")
 # Whisper keeps only the LAST 223 prompt tokens (n_text_ctx // 2 - 1), so a longer prompt would
@@ -69,10 +70,15 @@ class Transcriber:
     def transcribe(self, audio: np.ndarray) -> str:
         """16 kHz mono float32 audio -> stripped text."""
         # mlx-whisper caches the loaded model per repo, so repeated calls don't reload weights.
-        return mlx_whisper.transcribe(
+        t0 = time.monotonic()
+        result = mlx_whisper.transcribe(
             audio.astype(np.float32, copy=False),
             path_or_hf_repo=self.cfg.model,
             initial_prompt=self._prompt() or None,
             language=self.cfg.language or None,  # "" = auto-detect
             condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
-        )["text"].strip()
+        )
+        text = result["text"].strip()
+        debug(lambda: f"whisper: {text!r} (language {result.get('language')}, {time.monotonic() - t0:.2f} s, "
+                      f"{len(audio) / 16000:.2f} s of audio)")
+        return text

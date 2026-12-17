@@ -9,7 +9,7 @@ import numpy as np
 import sherpa_onnx
 import sounddevice as sd
 
-from parachute.config import models_dir
+from parachute.config import debug, models_dir
 
 SAMPLE_RATE = 16_000
 BLOCK = 1_600  # 0.1 s of float32 mono samples per block
@@ -122,10 +122,14 @@ def wait_for_speech(mic: Mic, vad: Vad, wait_s: float) -> bool:
     heard = 0
     for block in mic.blocks():
         if vad.is_speech(block):
+            debug(lambda: f"followup: speech after {heard / SAMPLE_RATE:.1f} s (limit {wait_s} s; VAD gives no "
+                          "probability)")
             return True
         heard += len(block)
         if heard >= wait_s * SAMPLE_RATE:
+            debug(lambda: f"followup: no speech in {heard / SAMPLE_RATE:.1f} s")
             return False
+    debug(lambda: f"followup: audio ended after {heard / SAMPLE_RATE:.1f} s without speech")
     return False
 
 
@@ -136,12 +140,19 @@ def record_utterance(mic: Mic, vad: Vad, end_silence_s: float, max_s: float) -> 
     """mic.lookback() + following blocks until `end_silence_s` of non-speech or `max_s` total, minus trailing
     non-speech beyond TRAIL_KEEP_S: Whisper invents words from it (live: "Since 12." was never said)."""
     out = [mic.lookback()]
-    total, silent = len(out[0]), 0
+    total, silent, first, last, why = len(out[0]), 0, None, None, "audio ended"
     for block in mic.blocks():
         out.append(block)
         total += len(block)
-        silent = 0 if vad.is_speech(block) else silent + len(block)
+        if vad.is_speech(block):
+            silent, first, last = 0, total - len(block) if first is None else first, total
+        else:
+            silent += len(block)
         if silent >= end_silence_s * SAMPLE_RATE or total >= max_s * SAMPLE_RATE:
+            why = "silence" if silent >= end_silence_s * SAMPLE_RATE else "max length"
             break
     audio = np.concatenate(out)
+    debug(lambda: f"capture: {total / SAMPLE_RATE:.2f} s with {len(out[0]) / SAMPLE_RATE:.1f} s lookback; speech "
+                  + (f"{first / SAMPLE_RATE:.1f}-{last / SAMPLE_RATE:.1f} s" if first is not None else "none after the "
+                     "lookback") + f"; ended by {why}")
     return audio[:len(audio) - max(0, silent - int(TRAIL_KEEP_S * SAMPLE_RATE))]

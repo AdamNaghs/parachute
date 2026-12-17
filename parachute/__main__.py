@@ -48,6 +48,7 @@ class Controller:
 
     def __init__(self, cfg, mic, spotter, vad, transcriber, sky, ledger, clock=time.monotonic, chime=_chime):
         self.cfg, self.mic, self.spotter, self.vad = cfg, mic, spotter, vad
+        config.set_live(cfg)  # config.debug() reads log.debug from this live object at every call
         self.stt, self.sky, self.ledger, self.clock, self.chime = transcriber, sky, ledger, clock, chime
         now = clock()
         self.wake = copy.copy(cfg.wake)  # the running wake word: the spotter was built with it; a new one needs a restart
@@ -656,6 +657,8 @@ def main(argv: list[str] | None = None) -> None:
     ctl = Controller(cfg, mic, spotter, vad, stt, DryRun() if args.dry_run else skydive,
                      Ledger(cfg.log.ledger))
     ctl.paused = overrides.get("paused", False)  # a pause survives a restart
+    if cfg.log.debug:
+        print("parachute: debug logging on (the log now records what you say)", flush=True)  # as the menu says it
     banner = f"parachute listening for '{cfg.wake.word}'" + (" (dry run)" if args.dry_run else "")
     if cmd == "run":
         return ctl.warm_then_run(banner)
