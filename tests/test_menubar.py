@@ -41,7 +41,7 @@ def test_icon_asset_ships_with_the_package():
 
 
 @pytest.mark.parametrize("status, line, dimmed", [
-    ({}, 'Listening for "computah"', False),
+    ({}, "Listening for “computah”", False),
     ({"state": "loading", "loading": "Loading speech model…"}, "Loading speech model…", True),
     ({"state": "session"}, "Skydive session open", False),
     ({"state": "busy"}, "Skydive working…", False),
@@ -52,7 +52,7 @@ def test_icon_asset_ships_with_the_package():
 def test_status_line_and_dimmed_icon(status, line, dimmed, tmp_path):
     ctl = FakeController(**status)
     v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW)
-    assert (v["status"], v["dimmed"]) == (line, dimmed)
+    assert (v["status"][0], v["dimmed"]) == (line, dimmed)
 
 
 @pytest.mark.parametrize("error, ts, line", [
@@ -63,31 +63,55 @@ def test_status_line_and_dimmed_icon(status, line, dimmed, tmp_path):
 def test_stopped_line_persists_and_dims_the_icon(error, ts, line, tmp_path):
     ctl = FakeController(state="stopped", last_error=error, last_error_ts=ts)
     v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW)
-    assert (v["status"], v["dimmed"], v["paused"]) == (line, True, False)
+    assert (v["status"][0], v["status"][2], v["dimmed"], v["paused"]) == (line, "red", True, False)
 
 
-def test_view_stats_and_check_marks(tmp_path):
+def test_menu_model_status_usage_and_check_marks(tmp_path):
     path = tmp_path / "l.jsonl"
     events = [{"ts": NOW - 1, "event": "command"}] * 3 + [
         {"ts": NOW - 1, "event": "session_end", "open_s": 318, "skydive_mic_s": 0, "billed_s": 66},
-        {"ts": NOW - 1, "event": "mic", "s": 24}]
+        {"ts": NOW - 1, "event": "mic", "s": 24},
+        {"ts": NOW - 3 * 86400, "event": "session_end", "open_s": 2460, "skydive_mic_s": 0, "billed_s": 60}]
     path.write_text("".join(json.dumps(e) + "\n" for e in events))
     ctl = FakeController(state="paused")
-    ctl.cfg.skydive.busy_wake, ctl.cfg.skydive.reply_linger_s = "queue", 5.0
-    ctl.cfg.capture.end_silence_s, ctl.cfg.capture.followup_wait_s, ctl.cfg.skydive.done_grace_s = 1.2, 12.0, 1.0
-    ctl.cfg.stt.language, ctl.cfg.stt.app_vocab, ctl.cfg.guard.enabled = "", True, False
-    v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(path), NOW), NOW)
-    assert v["today"] == "Today:  3 commands · saved 4.2 min · billed 1.5 min"
-    assert v["week"].startswith("7 days:  3 commands")
-    assert v["outside"] == "Skydive listening outside Parachute today: 0.4 min"
-    assert v["wake"] == 'Wake word: "computah"…'
-    checked = {k for k, x in v.items() if x is True}
-    assert checked == {"dimmed", "paused", "app_vocab", "skydive.busy_wake=queue", "stt.language=",
-                       "capture.end_silence_s=1.2", "capture.followup_wait_s=12", "skydive.done_grace_s=1",
-                       "skydive.reply_linger_s=5", "skydive.delivery=voice"}
-    assert {"mic_busy", "prewarm", "guard", "debug", "skydive.busy_wake=listen", "stt.language=en",
-            "skydive.delivery=text",
-            "capture.end_silence_s=0.8", "skydive.reply_linger_s=10"} <= {k for k, x in v.items() if x is False}
+    ctl.cfg.stt.model = "mlx-community/parakeet-tdt-0.6b-v3"
+    v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(path), NOW), NOW, FakeSetup())
+    assert v["status"] == ("Paused", "Voice delivery · Parakeet v3", "grey")
+    assert (v["head"], v["today"], v["week"]) == ("\tCommands\tSaved\tBilled", "Today\t3\t4 min\t2 min",
+                                                  "7 days\t3\t44 min\t2 min")
+    assert v["setup"] is None and v["delivery"] == ("Delivery", "Voice") and v["model"] == ("Speech Model", "Parakeet v3")
+    assert {k for k, x in v.items() if x is True} == {
+        "dimmed", "paused", "skydive.delivery=voice", "stt.model=mlx-community/parakeet-tdt-0.6b-v3"}
+    assert v["stt.model=mlx-community/whisper-large-v3-turbo"] is False
+
+
+def test_the_two_speech_models_and_their_labels():
+    assert list(menubar.MODELS.values()) == ["Parakeet v3 (faster)", "Whisper large-v3-turbo (more languages)"]
+    assert [menubar.model_name(m) for m in menubar.MODELS] == ["Parakeet v3", "Whisper large-v3-turbo"]
+    assert menubar.model_name("/Users/me/models/my-whisper") == "my-whisper"  # a config.toml path: just its name
+    assert set(menubar.MODELS) == set(getattr(config, "STT_MODELS", menubar.MODELS))  # S1a's whitelist
+
+
+def test_a_new_speech_model_saves_then_restarts_and_the_same_one_does_nothing():
+    ctl = FakeController()
+    menubar.set_model(ctl, ctl.cfg.stt.model)
+    assert ctl.calls == [] and not settings.PATH.exists()
+    menubar.set_model(ctl, "mlx-community/parakeet-tdt-0.6b-v3")
+    assert ctl.calls == [("apply", {"stt.model": "mlx-community/parakeet-tdt-0.6b-v3"}), ("restart",)]
+
+
+@pytest.mark.parametrize("left, needs, row", [
+    (1, ["Accessibility"], ("Setup needed", "Parachute can't open Skydive yet", "orange")),
+    (2, ["Microphone", "keyboard helper"], ("Setup needed", "Parachute can't hear you yet", "orange")),
+    (1, ["keyboard helper"], ("Setup needed", "Typed delivery needs the keyboard helper", "orange")),
+])
+def test_setup_needed_shows_finish_setup_hides_usage_and_dims_pause(left, needs, row, tmp_path):
+    ctl = FakeController()
+    v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW,
+                     FakeSetup(needs, left=left))
+    assert v["status"] == row and v["dimmed"] is True
+    assert v["setup"] == ("Finish Setup…", f"{left} step{'s' if left > 1 else ''} left")
+    assert v["head"] is v["today"] is v["week"] is None
 
 
 def test_change_writes_settings_then_tells_the_controller():
@@ -99,22 +123,6 @@ def test_change_writes_settings_then_tells_the_controller():
     with pytest.raises(ValueError):
         menubar.change(ctl, "wake.word", "")
     assert ctl.applied == 2
-
-
-@pytest.mark.parametrize("value, checked", [("on", True), ("off", False)])
-def test_mic_while_busy_check_mark(value, checked, tmp_path):
-    ctl = FakeController()
-    ctl.cfg.skydive.mic_while_busy = value
-    assert menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW)["mic_busy"] \
-        is checked
-
-
-def test_mic_while_busy_toggle_saves_then_applies():
-    ctl = FakeController()  # its apply_settings re-reads settings.json, so cfg only changes if save came first
-    menubar.toggle_mic_while_busy(ctl)
-    assert (ctl.applied, ctl.cfg.skydive.mic_while_busy, settings.load()) == (1, "on", {"skydive.mic_while_busy": "on"})
-    menubar.toggle_mic_while_busy(ctl)
-    assert (ctl.applied, ctl.cfg.skydive.mic_while_busy, settings.load()) == (2, "off", {"skydive.mic_while_busy": "off"})
 
 
 def test_parse_list_strips_drops_empties_and_repeats():
@@ -193,18 +201,14 @@ def test_save_and_restart_writes_nothing_and_never_restarts_on_a_bad_value():
     assert not settings.PATH.exists() and ctl.calls == []
 
 
-def test_debug_logging_item_toggles_the_setting_live_and_logs_one_fixed_line(capsys, tmp_path):
+def test_debug_logging_sets_the_setting_live_and_logs_one_fixed_line(capsys):
     ctl = FakeController()
-    rep = ledger.report(str(tmp_path / "none.jsonl"), NOW)
-    assert menubar.view(ctl.status(), ctl.cfg, rep, NOW)["debug"] is False
-    menubar.toggle_debug(ctl)
+    menubar.set_debug(ctl, True)
     assert (ctl.calls, ctl.cfg.log.debug) == ([("apply", {"log.debug": True})], True)  # saved, applied, no restart
-    assert menubar.view(ctl.status(), ctl.cfg, rep, NOW)["debug"] is True
     assert capsys.readouterr().out.splitlines()[-1] == "parachute: debug logging on (the log now records what you say)"
-    menubar.toggle_debug(ctl)
+    menubar.set_debug(ctl, False)
     assert (ctl.calls[-1], ctl.cfg.log.debug, settings.load()) == (("apply", {"log.debug": False}), False,
                                                                     {"log.debug": False})
-    assert menubar.view(ctl.status(), ctl.cfg, rep, NOW)["debug"] is False
     assert capsys.readouterr().out == "parachute: debug logging off\n"
     assert menubar.DEBUG_LABEL == "Debug logging (records what you say)"
 
@@ -215,7 +219,7 @@ LIVE_ITEMS = {  # the menu action each live item runs -> what it saves
     "English": (lambda ctl: menubar.change(ctl, "stt.language", "en"), {"stt.language": "en"}),
     "Detect automatically": (lambda ctl: menubar.change(ctl, "stt.language", ""), {"stt.language": ""}),
     "words": (lambda ctl: menubar.set_words(ctl, "  Jarvis. Figma, Linear. "), {"stt.initial_prompt": "Jarvis. Figma, Linear."}),
-    "app names": (menubar.toggle_app_vocab, {"stt.app_vocab": True}),
+    "app names": (lambda ctl: menubar.change(ctl, "stt.app_vocab", True), {"stt.app_vocab": True}),
 }
 
 
@@ -274,35 +278,41 @@ class FakeSetup:
     """Stands in for parachute.setup.Setup (its own tests cover it): what's missing, a finished job, `open`."""
 
     restart_hint = False
+    login, team, job, waiting, approved = None, "ABCDE12345", None, False, False
 
-    def __init__(self, needs=(), done=None):
-        self._needs, self.done, self.opened = list(needs), done, []
+    def __init__(self, needs=(), done=None, left=0, helper=None):
+        self._needs, self.done, self.opened, self._left, self.helper = list(needs), done, [], left, helper
         self.sys = SimpleNamespace(open=lambda *args: self.opened.append(args))
 
     def needs(self):
         return self._needs
 
+    def steps_left(self):
+        return self._left
+
     def view(self):
-        return {"ax": "Allow Accessibility…" if "Accessibility" in self._needs else None, "login": None}
+        return {"install": "Install keyboard helper…" if self.helper is False else None,
+                "uninstall": "Uninstall keyboard helper…" if self.helper else None, "login": None}
 
 
-@pytest.mark.parametrize("status, line", [
+@pytest.mark.parametrize("status, title", [
     ({"state": "stopped", "last_error": "mic error"}, "Stopped: mic error. Choose Restart Parachute."),
-    ({"state": "loading", "loading": "Loading speech model…"}, "Setup needed: Accessibility, keyboard helper"),
-    ({"state": "paused"}, "Setup needed: Accessibility, keyboard helper"),
-    ({"last_error": "focus lost", "last_error_ts": NOW - 1}, "Setup needed: Accessibility, keyboard helper"),
+    ({"state": "loading", "loading": "Loading speech model…"}, "Setup needed"),
+    ({"state": "paused"}, "Setup needed"),
+    ({"last_error": "focus lost", "last_error_ts": NOW - 1}, "Setup needed"),
 ])
-def test_setup_needed_ranks_below_stopped_and_above_everything_else(status, line, tmp_path):
+def test_setup_needed_ranks_below_stopped_and_above_everything_else(status, title, tmp_path):
     ctl = FakeController(**status)
     v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW,
-                     FakeSetup(["Accessibility", "keyboard helper"]))
-    assert v["status"] == line and v["ax"] == "Allow Accessibility…" and v["login"] is None
+                     FakeSetup(["Accessibility", "keyboard helper"], left=2))
+    assert v["status"][0] == title and (v["setup"] is None) == (status.get("state") == "stopped")
 
 
 def test_nothing_missing_leaves_the_status_line_alone(tmp_path):
     ctl = FakeController()
     v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW, FakeSetup())
-    assert v["status"] == 'Listening for "computah"' and v["ax"] is None
+    assert v["status"] == ("Listening for “computah”", "Voice delivery · Whisper large-v3-turbo", "green")
+    assert v["setup"] is None and v["today"].startswith("Today\t0\t")
 
 
 @pytest.mark.parametrize("done, alert, press, opened", [
@@ -437,10 +447,10 @@ def test_couldnt_relaunch_asks_for_a_restart_below_stopped_only(tmp_path):
     s = FakeSetup(["keyboard helper"])
     s.restart_hint = True
     rep = ledger.report(str(tmp_path / "none.jsonl"), NOW)
-    assert menubar.view(FakeController().status(), FakeController().cfg, rep, NOW, s)["status"] == (
-        "Restart Parachute to finish setup")
+    assert menubar.view(FakeController().status(), FakeController().cfg, rep, NOW, s)["status"][:3:2] == (
+        "Restart Parachute to finish setup", "orange")
     stopped = FakeController(state="stopped", last_error="mic error")
-    assert menubar.view(stopped.status(), stopped.cfg, rep, NOW, s)["status"].startswith("Stopped:")
+    assert menubar.view(stopped.status(), stopped.cfg, rep, NOW, s)["status"][0].startswith("Stopped:")
 
 
 @pytest.mark.parametrize("can, spawned, calls", [
@@ -509,9 +519,10 @@ def test_the_delivery_check_mark_follows_the_setting(tmp_path):
 
 def test_typed_needs_a_signed_build():
     assert menubar.typed_item(SimpleNamespace(team="ABCDE12345")) == (
-        "Typed: Parachute types it (needs the keyboard helper)", True)
-    assert menubar.typed_item(SimpleNamespace(team=None)) == ("Typed: Parachute types it (needs a signed build)", False)
-    assert menubar.DELIVERY["voice"] == "Voice: Skydive hears your command (no install)"
+        ("Typed", "Parachute types it. Needs the keyboard helper."), True)
+    assert menubar.typed_item(SimpleNamespace(team=None)) == (("Typed", "Parachute types it. Needs a signed build."),
+                                                             False)
+    assert menubar.DELIVERY["voice"] == ("Voice", "Skydive hears your command. No install.")
 
 
 def typed_setup(helper, check_helper=True, job=None):
@@ -554,3 +565,13 @@ def test_a_successful_typed_install_switches_once_on_the_main_thread():
     ctl.cfg.skydive.delivery = "voice"  # the user went back to Voice: no second switch
     menubar._switch_when_installed(ctl, s)
     assert ctl.cfg.skydive.delivery == "voice"
+
+
+def test_reset_all_settings_applies_config_toml_live(tmp_path):
+    (tmp_path / "config.toml").write_text("[guard]\nenabled = false\n")
+    ctl = FakeController()
+    menubar.change(ctl, "paused", True)
+    menubar.change(ctl, "skydive.prewarm", True)
+    assert menubar.reset_settings(ctl, tmp_path / "config.toml") is False
+    assert not settings.PATH.exists() and ctl.calls[-1] == ("apply", {})  # applied: "paused" is off again
+    assert ctl.cfg.skydive.prewarm is False

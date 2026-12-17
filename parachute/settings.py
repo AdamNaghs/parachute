@@ -93,6 +93,21 @@ def save_many(changes: dict) -> None:
     os.replace(f.name, PATH)
 
 
+RESTART_KEYS = ("wake.word", "wake.aliases", "stt.model")  # read once at startup
+
+
+def reset(cfg, defaults) -> bool:
+    """Reset all settings: delete settings.json (nothing else) and put each value it overrode back to `defaults`
+    (config.toml's, from config.load). True if one of them only takes effect after a restart."""
+    gone = load()
+    PATH.unlink(missing_ok=True)
+    for key in gone:
+        if "." in key:
+            section, name = key.split(".")
+            setattr(getattr(cfg, section), name, getattr(getattr(defaults, section), name))
+    return any(key in RESTART_KEYS for key in gone)
+
+
 def apply_overrides(cfg) -> dict:
     """Set cfg's <section>.<name> values from settings.json. Returns the overrides; 'paused' is the caller's."""
     overrides = load()
