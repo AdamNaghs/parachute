@@ -194,6 +194,8 @@ class Controller:
             warm, warm_at = self.pool.submit(self._prewarm), self.clock()
         text = self._listen()
         parsed = parse_command(text, w)
+        if parsed == ("wake", "short_command"):  # "Compute a": a bare wake (reason only; the text is debug-only)
+            self.ledger.log("short_command")
         if parsed and parsed[0] == "wake" and not heard_by_skydive:  # bare "Computah": chime, then the command
             if not sky_busy and self.sky.is_visible():  # never take focus from a task Skydive is doing
                 self.sky.focus_composer()  # AX only; never raises. send_command regrabs again before typing
@@ -700,6 +702,8 @@ def main(argv: list[str] | None = None) -> None:
     if cfg.log.debug:
         print("parachute: debug logging on (the log now records what you say)", flush=True)  # as the menu says it
     banner = f"parachute listening for '{cfg.wake.word}'" + (" (dry run)" if args.dry_run else "")
+    ctl.loading = load_message(cfg.stt.model)  # the menu's status until warm() returns; the log says it too
+    print(f"parachute: {ctl.loading}", flush=True)
     if cmd == "run":
         return ctl.warm_then_run(banner)
     from Foundation import NSUserName
@@ -707,7 +711,6 @@ def main(argv: list[str] | None = None) -> None:
     from parachute.menubar import run_menubar  # lazy: AppKit, only for the menu bar
     from parachute.setup import Setup, System, team_id
 
-    ctl.loading = load_message(cfg.stt.model)
     ctl.thread = threading.Thread(target=ctl.warm_then_run, args=(banner,), name="parachute-loop", daemon=True)
     ctl.thread.start()
     # a dry run never touches the helper's socket or the login item
