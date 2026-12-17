@@ -1374,3 +1374,10 @@ def test_a_source_dry_run_never_asks_the_helper(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "parachute.stt", None)
     with pytest.raises(ImportError):  # went on to load the speech model: past the helper check
         m.main(["run", "--dry-run", "--config", str(tmp_path / "c.toml")])
+
+
+def test_voice_pill_error_reaches_the_menu_and_ends_the_session(env):
+    env.sky.send_command = boom(m.skydive.NoComposer())
+    env.say("Computah, open Safari")
+    assert env.ctl.status()["last_error"] == "Skydive opened as the voice pill; Parachute couldn't reach its text box"
+    assert names(env.sky)[-1] == "end_session" and ended(env)[-1]["end_reason"] == "error"  # end_action mutes/hides

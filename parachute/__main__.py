@@ -273,7 +273,8 @@ class Controller:
 
     def _error(self, step: str, e: Exception, **flags) -> None:
         self.ledger.log("skydive_error", step=step, error=str(e), **flags)
-        self.last_error, self.last_error_ts = f"Skydive {step} failed ({type(e).__name__})", time.time()
+        fixed = str(e) if isinstance(e, skydive.NoComposer) else f"Skydive {step} failed ({type(e).__name__})"
+        self.last_error, self.last_error_ts = fixed, time.time()  # never str(e) of other errors: may hold text
         hint = f" {AX_HINT}" if isinstance(e, PermissionError) and "Accessibility" not in str(e) else ""
         print(f"parachute: Skydive {step} failed: {e}{hint}", file=sys.stderr, flush=True)
 

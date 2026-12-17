@@ -515,10 +515,9 @@ def test_send_command_errors_type_nothing(monkeypatch, fast_clock):
     f.set_value_err, f.keys = 0, []
     with pytest.raises(RuntimeError, match="empty"):
         skydive.send_command("\U0001F680\n")
-    for panel in ("pill", "hidden"):  # no Instructions field / panel hidden
-        f.panel = panel
-        with pytest.raises(RuntimeError):
-            skydive.send_command("x")
+    f.panel = "hidden"  # the voice pill: test_send_command_on_a_pill_that_stays_gives_up_once
+    with pytest.raises(RuntimeError):
+        skydive.send_command("x")
     assert f.keys == []
 
 
@@ -802,7 +801,7 @@ def test_probe_interactive_prompts_and_skips(probe, monkeypatch, fast_clock, tmp
     asked = []
     monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "s")
     assert probe.run([]) == 0
-    assert len(asked) == len(probe.COST) and f.keys == [MIN]  # every step offered and skipped; cleanup minimizes
+    assert len(asked) == len(probe.COST) - 1 and f.keys == [MIN]  # every default step (not p) offered and skipped
 
 
 def test_probe_finishes_log_on_ctrl_c(probe, monkeypatch, tmp_path):
@@ -855,3 +854,69 @@ def test_probe_g_presses_stop_and_hide_only_when_busy(probe, monkeypatch, fast_c
     assert sm["g_busy_seen"] and sm["g_first_change_s"] <= 0.5 and sm["g_press_err"] == 0
     assert sm["g_busy_cleared"] and f.keys.count("Stop and hide composer") == 1
     assert not {"Stop Skydive", "Dismiss usage notice"} & {k for k in f.keys if isinstance(k, str)}
+
+
+def test_send_command_expands_the_voice_pill_then_types(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "pill")  # Expand brings the listening composer
+    skydive.send_command("open Safari")
+    assert f.keys[:2] == ["Expand voice input", "Mute microphone"] and f.keys[-1] == ("key", "return")
+    assert f.value == "open Safari" and not skydive.mic_active()
+
+
+def test_send_command_on_a_pill_that_stays_gives_up_once(monkeypatch, fast_clock, capsys):
+    f = FakeSkydive(monkeypatch, "pill")
+    f.moves = {}  # Expand does nothing
+    with pytest.raises(skydive.NoComposer, match="voice pill"):
+        skydive.send_command("secret plan")
+    assert set(f.keys) == {"Expand voice input"}  # ensure_typing's cleanup tried too; no keys, no clipboard
+    assert not FORBIDDEN & set(f.keys) and f.value is None
+    err = capsys.readouterr().err
+    assert "skydive: no_composer labels=[" in err and "Stop Skydive" in err and "secret" not in err
+
+
+def test_send_command_with_a_composer_presses_nothing_extra(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    skydive.send_command("open Safari")
+    assert f.keys == REGRAB + REST
+
+
+def test_ensure_composer_never_on_a_busy_skydive(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "pill", layers=[105])  # busy: send_command refuses before ensure_composer
+    with pytest.raises(RuntimeError, match="busy"):
+        skydive.send_command("open Safari")
+    assert f.keys == []
+
+
+def test_probe_step_p_refuses_while_parachute_app_runs(probe, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(probe, "app_running", lambda: True)
+    monkeypatch.setattr(probe.skydive, "_check_accessibility", lambda: pytest.fail("touched Skydive"))
+    assert probe.run(["--steps", "p"]) == 2
+    out = capsys.readouterr().out
+    assert "Quit Parachute.app first (menu → Quit Parachute)." in out and "still running" in out
+    assert not list(tmp_path.iterdir())  # no log, nothing run
+
+
+@pytest.mark.parametrize("expand_works", [True, False])
+def test_probe_step_p_stops_at_the_first_action_that_shows_the_composer(probe, monkeypatch, fast_clock, tmp_path,
+                                                                        expand_works):
+    f = FakeSkydive(monkeypatch, "pill")
+    if not expand_works:
+        f.moves = {}
+    monkeypatch.setattr(probe, "app_running", lambda: False)
+    monkeypatch.setattr("builtins.input", lambda *a: "")
+    assert probe.run(["--steps", "p"]) == 0
+    sm = probe.summary
+    assert sm["p_pill"] is True and sm["p_mic_active"] is True
+    if expand_works:
+        assert sm["p_works"] == "R1" and "p_R2" not in sm and sm["p_left_listening"] is False
+    else:
+        assert sm["p_works"] is None and {"p_R1", "p_R2", "p_R3", "p_R4", "p_R5"} <= set(sm)
+        assert sm["p_R2"] == "AXPress Expand #2 err=0" and sm["p_R4"].endswith("reopened_as=pill")
+    assert not FORBIDDEN & {k for k in f.keys if isinstance(k, str)}
+    assert {k[0] for k in sm if k != "cleanup"} == {"p"}
+
+
+def test_probe_step_p_skipped_in_auto(probe, monkeypatch, fast_clock):
+    FakeSkydive(monkeypatch, "typing")
+    monkeypatch.setattr(probe, "app_running", lambda: False)
+    assert probe.run(["--auto", "--steps", "p"]) == 0 and not any(k.startswith("p_") for k in probe.summary)

@@ -4,6 +4,8 @@
     uv run python scripts/skydive_probe.py                 # interactive: Enter runs a step, s skips it
     uv run python scripts/skydive_probe.py --auto          # unattended: no prompts, step f skipped
     uv run python scripts/skydive_probe.py --steps abch    # only these steps (works with --auto too)
+    uv run python scripts/skydive_probe.py --steps p       # voice pill recovery (P1): you open Skydive as the pill;
+                                                           # Parachute.app must be quit; not in the default run
 
 Uses Control+Space, Accessibility (AX) actions on Skydive's own elements, and skydive.send_command, which types
 through the virtual-keyboard helper into whatever has keyboard focus (it checks the field first).
@@ -14,6 +16,7 @@ The full log, with AX tree dumps, goes to ~/.parachute/probe-<timestamp>.txt; ~/
 holds its path, and its last line is "PROBE DONE exit=<code>" (2 = no Accessibility permission).
 """
 import argparse
+import subprocess
 import sys
 import time
 import traceback
@@ -29,10 +32,12 @@ STOP_TASK = "Open Calculator and compute 12345 times 678"
 CALCULATOR = "com.apple.calculator"  # read-only: the probe only checks whether it runs
 # Estimated Skydive seconds (listening or acting) per prompt: typical, and worst case (task timeline / idle wait
 # hitting their caps).
-COST = {"a": 3, "bc": 18, "de": 25, "f": 9, "g": 18, "h": 8}
-WORST = {**COST, "de": 65, "g": 70}
+COST = {"p": 20, "a": 3, "bc": 18, "de": 25, "f": 9, "g": 18, "h": 8}
+WORST = {**COST, "p": 75, "de": 65, "g": 70}  # p: the pill listens from when you open it until the end of p
 
-STEPS = "abcdefgh"
+STEPS = "abcdefgh"  # the default run; "p" only when asked for (it needs you to open the pill)
+EXTRA = "p"
+APP_PROCESS = "/Applications/Parachute.app/Contents/MacOS/Parachute"
 OUT_DIR = Path.home() / ".parachute"
 AUTO = False  # --auto: never call input()
 SELECTED = set(STEPS)  # --steps
@@ -85,8 +90,66 @@ def ax_dump(label: str) -> list:
 
 
 def runnable(keys: str) -> bool:
-    """A step group runs if any of its letters was selected; --auto can't run the voice step f."""
-    return bool(set(keys) & SELECTED) and not (AUTO and keys == "f")
+    """A step group runs if any of its letters was selected; --auto can't run the voice steps f and p."""
+    return bool(set(keys) & SELECTED) and not (AUTO and keys in ("f", "p"))
+
+
+def app_running() -> bool:
+    """Parachute.app would fight the probe over Skydive. Read-only: never kills it."""
+    return subprocess.run(["pgrep", "-f", APP_PROCESS], capture_output=True).returncode == 0
+
+
+def pill_dump(label: str) -> list:
+    """ax_dump without text-field values (they can hold what the user typed)."""
+    rows = skydive._ax_rows()
+    log(f"--- AX snapshot: {label} ({len(rows)} nodes) ---", console=False)
+    for depth, node, _ in rows:
+        log(ax_line(depth, {**node, "Value": None} if node["Role"] in skydive._TEXT_ROLES else node), console=False)
+    labels = [lb[:40] for _, n, _ in rows if n["Role"] not in skydive._TEXT_ROLES and (lb := skydive._ax_label(n))]
+    log(f"  [{label}] listening={skydive._ax_listening(rows)} replayd={int(skydive._replayd_input())} "
+        f"composer={skydive._ax_named(rows, skydive.INSTRUCTIONS) is not None} pill={is_pill(rows)} labels={labels}")
+    return rows
+
+
+def expand_buttons(rows) -> list:
+    """Every "Expand voice input" element, in tree order (the pill has two)."""
+    return [el for _, n, el in rows if skydive.EXPAND in (str(n.get(k) or "").lower() for k in ("Title", "Description",
+                                                                                                 "Help", "Value"))]
+
+
+def press_expand(index: int) -> str:
+    buttons = expand_buttons(skydive._ax_rows())
+    if len(buttons) <= index:
+        return f"no Expand #{index + 1} (found {len(buttons)})"
+    return f"AXPress Expand #{index + 1} err={skydive._ax_press(buttons[index])}"
+
+
+def hide_and_reopen() -> str:
+    if skydive.busy():
+        return "skipped: Skydive busy (never Control+Space it)"
+    hidden = skydive._hide() and skydive._wait(lambda: not skydive.is_visible(), 1.5)
+    skydive.open()
+    rows = skydive._ax_rows()
+    return f"hidden={hidden} reopened_as={'composer' if skydive._ax_named(rows, skydive.INSTRUCTIONS) else 'pill' if is_pill(rows) else skydive._state(rows)}"
+
+
+def show_menu() -> str:
+    buttons = expand_buttons(skydive._ax_rows())
+    if not buttons:
+        return "no Expand to open a menu on"
+    err = skydive._ax_press(buttons[0], "AXShowMenu")
+    time.sleep(0.5)
+    rows = skydive._ax_rows()
+    items = [(n["Role"], skydive._ax_label(n), n["Actions"]) for _, n, _ in rows if "Menu" in str(n["Role"])]
+    log(f"  menu items: {items}")
+    for _, n, el in rows:
+        if n["Role"] == "AXMenu":
+            skydive._ax_press(el, "AXCancel")  # AX only: no Escape key
+    return f"AXShowMenu err={err} items={len(items)}"
+
+
+RECOVERY = (("R1", lambda: press_expand(0)), ("R2", lambda: press_expand(1)), ("R3", lambda: press_expand(0)),
+            ("R4", hide_and_reopen), ("R5", show_menu))
 
 
 def step(keys: str, prompt: str) -> bool:
@@ -207,6 +270,31 @@ def main() -> int:
         log("Hands off mouse and keyboard until PROBE DONE")
         time.sleep(5)
     log(f"Accessibility: OK. running={skydive.is_running()} visible={skydive.is_visible()} {fmt(sample())}")
+
+    if step("p", "Voice pill recovery: you open Skydive as the voice pill; then one action at a time "
+                 "(R1 Expand, R2 2nd Expand, R3 Expand again, R4 hide + reopen, R5 AXShowMenu) until its text box "
+                 "shows."):
+        log("  If Skydive is showing, hide it now (press Control+Space yourself). Then open it AS THE VOICE PILL: "
+            "the small 'Listening' pill, by your own Control+Space or by voice. Waiting up to 60 s...")
+        if not skydive._wait(lambda: is_pill(skydive._ax_rows()), 60, 0.5):
+            summary["p_pill"] = "not seen in 60 s"
+            log("  no pill within 60 s: skipping the recovery actions")
+        else:
+            summary["p_pill"] = True
+            pill_dump("pill")
+            summary["p_mic_active"], summary["p_replayd"] = skydive.mic_active(), skydive._replayd_input()
+            summary["p_works"] = None
+            for name, action in RECOVERY:
+                summary[f"p_{name}"] = action()
+                watch(f"p {name}", 2)
+                rows = pill_dump(f"after {name}")
+                if skydive._ax_named(rows, skydive.INSTRUCTIONS):
+                    summary["p_works"] = name
+                    break
+        pressed.clear()
+        summary["p_ensure_typing"] = skydive.ensure_typing()
+        summary["p_pressed"] = list(pressed)
+        summary["p_left_listening"] = skydive.mic_active()
 
     if step("a", "Open Skydive, snapshot, report the state it opened in, then stop it listening if it is."):
         t = time.monotonic()
@@ -333,10 +421,15 @@ def run(argv: list[str] | None = None) -> int:
     global AUTO, SELECTED, ready, spent, log_file
     p = argparse.ArgumentParser(description="Probe how Skydive reacts to parachute (the user runs this).")
     p.add_argument("--auto", action="store_true", help="no prompts; skip the voice step f")
-    p.add_argument("--steps", default=STEPS, help=f"letters of the steps to run (default {STEPS})")
+    p.add_argument("--steps", default=STEPS, help=f"letters of the steps to run (default {STEPS}; p = voice pill)")
     args = p.parse_args(argv)
-    if set(args.steps) - set(STEPS):
-        p.error(f"--steps takes letters from {STEPS}")
+    if set(args.steps) - set(STEPS + EXTRA):
+        p.error(f"--steps takes letters from {STEPS + EXTRA}")
+    if "p" in args.steps:
+        print("Quit Parachute.app first (menu → Quit Parachute).")
+        if app_running():
+            print("Parachute.app is still running: quit it from its menu, then run this again.")
+            return 2
     AUTO, SELECTED, ready, spent = args.auto, set(args.steps), False, 0
     summary.clear()
     OUT_DIR.mkdir(parents=True, exist_ok=True)

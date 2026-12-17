@@ -343,6 +343,32 @@ def ensure_voice(timeout_s: float = 1.5) -> bool:
     return _wait(lambda: _ax_listening(_ax_rows()), timeout_s)
 
 
+class NoComposer(RuntimeError):
+    """The panel came up as the voice pill and Expand didn't bring the text box. Fixed text: safe for the menu."""
+
+    def __init__(self):
+        super().__init__("Skydive opened as the voice pill; Parachute couldn't reach its text box")
+
+
+def ensure_composer(timeout_s: float = 1.5) -> bool:
+    """True if the Instructions field is there. On the voice pill: AXPress the first Expand once, wait for the
+    field, then stop Skydive listening if it still is (the pill listens). No retry loop. Never while busy:
+    send_command checks that first."""
+    rows = _ax_rows()
+    if _ax_named(rows, INSTRUCTIONS):
+        return True
+    if _press_named(rows, EXPAND):
+        _wait(lambda: _ax_named(_ax_rows(), INSTRUCTIONS) is not None, timeout_s)
+    if mic_active():
+        ensure_typing()
+    rows = _ax_rows()
+    if _ax_named(rows, INSTRUCTIONS):
+        return True
+    labels = [lb[:40] for _, n, _ in rows if n["Role"] not in _TEXT_ROLES and (lb := _ax_label(n))]  # never text
+    print(f"skydive: no_composer labels={labels}", file=sys.stderr, flush=True)
+    return False
+
+
 def _field_text() -> str | None:
     """The Instructions field's full text, read fresh (a stale AX element can't be trusted); None if absent."""
     row = _ax_named(_ax_rows(), INSTRUCTIONS)
@@ -386,6 +412,8 @@ def send_command(text: str) -> None:
         raise RuntimeError("Skydive is busy; not typing")
     if not is_visible():
         raise RuntimeError("Skydive panel is not visible; call open() first")
+    if not ensure_composer():  # the voice pill has no text box; the caller ends the session (end_action)
+        raise NoComposer()
     last_send["regrab_failed"] = not focus_composer()  # the user may have clicked elsewhere since it opened
     if not _type_first(text[0]):
         last_send["focus_retry"] = True
