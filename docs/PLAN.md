@@ -67,6 +67,15 @@ Every design choice is judged by one question: **does it reduce the seconds Skyd
   - Submit tests run by the planner, twice, with the user watching:
     - Keyboard events posted with `CGEventPostToPid`, unicode chars or Return, **never reach the Instructions field** while another app (Terminal) is active. The AX-set text appears and stays unsent.
     - Earlier "successes" happened only when the panel happened to have keyboard focus.
+  - **Submit rounds 2–5 (2026-12-17 01:37–01:50, planner ad-hoc scripts in Terminal, the user watching): nothing submitted.**
+    - `AXSelectedText` insert works and shows the text. An inserted "\n" just adds a newline.
+    - `AXFocused=True` on the field returns 0, but the field stays unfocused.
+    - Control+Space then Return to the pid: no effect.
+    - **System-wide AXFocusedUIElement stays the front app's control (Terminal's shell) even right after a synthetic Control+Space opens Skydive.**
+    - A system-wide HID Return sent then **landed in Terminal** (an extra shell prompt), not in Skydive.
+    - The user says that after a *physical* Control+Space, their typing goes straight into Skydive's box and Enter sends it. So either Skydive takes key focus only for a real keypress, or it reads only real (non-synthetic) keyboard input. A computer-use agent that tells its own input apart from the user's would plausibly filter by event source.
+  - **A second Control+Space hides the panel.** When the panel is visible but unfocused, the first press focuses it (or does nothing visible) and the second hides it. End sessions with up to two presses.
+  - `micwatch` timed out after 5 s once (binary on the SMB share). `_replayd_input()` raised `subprocess.TimeoutExpired`, which crashed the caller. It must return False on SubprocessError/OSError.
   - Focus-free routes still untested. The field's settable AX attributes are `AXFocused`, `AXSelectedText`, `AXSelectedTextRange` and `AXValue`; its parameterized ones include `AXReplaceRangeWithText`. Actions: AXPress, AXShowMenu. The Launcher window allows only AXRaise, and its `AXFocused`/`AXMain` aren't settable.
   - **Control+Space doesn't hide the panel after a task:** it was visible at the end of every planner test.
   - **AXPress 'Stop Skydive' while idle (Typing composer) did nothing** (err 0). There was no change in 6 s and the panel stayed visible. It is probably a task-stop only.
