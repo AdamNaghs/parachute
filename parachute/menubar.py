@@ -50,6 +50,8 @@ def status_line(status: dict, now: float, needs: list[str] = (), restart: bool =
         return f"Setup needed: {', '.join(needs)}"
     if status["state"] == "loading":
         return status["loading"]
+    if status.get("notice"):  # e.g. "Say your command again after the chime": fixed text, while it applies
+        return status["notice"]
     if err := _error(status, now):
         return f"Error: {err}"[:80]
     return {"paused": "Paused", "busy": "Skydive working…", "session": "Skydive session open"}.get(

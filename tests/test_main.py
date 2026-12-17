@@ -916,7 +916,8 @@ def test_session_end_turns_off_the_mic_we_turned_on(env, action):
 
 def test_status_is_cached_and_never_asks_skydive(env):
     st = env.ctl.status
-    assert st() == {"state": "idle", "last_error": None, "last_error_ts": None, "wake_word": "computah", "loading": None}
+    assert st() == {"state": "idle", "last_error": None, "last_error_ts": None, "wake_word": "computah", "loading": None,
+                    "notice": None}
     env.say("Computah, uninstall Ollama")
     assert st()["state"] == "session"
     env.sky.working = True
@@ -1471,11 +1472,21 @@ class ScriptMic:
 
 @pytest.fixture
 def voice(env, monkeypatch):
+    """delivery = voice. env.helper: what the keyboard helper's ping says (None: it doesn't answer); it never types
+    here (send_command is the fake Sky's). env.sky.draft: what Skydive's field holds (its length)."""
     env.cfg.skydive.delivery = "voice"
     env.ctl.vad = LoudVad()
     env.ctl.chime = lambda: env.sky.calls.append(("chime",))
-    for name in ("ping", "type_text", "key"):
+    env.helper, env.pings, env.sky.draft = None, [], 0
+    for name in ("type_text", "key"):
         monkeypatch.setattr(keyboard, name, lambda *a, name=name: pytest.fail(f"voice mode called keyboard.{name}"))
+
+    def ping(timeout_s=None):
+        env.pings.append(timeout_s)
+        if env.helper is None:
+            raise RuntimeError(keyboard.NOT_RUNNING)
+        return env.helper
+    monkeypatch.setattr(keyboard, "ping", ping)
 
     def ensure_voice():
         env.sky.calls.append(("ensure_voice",))
@@ -1486,32 +1497,52 @@ def voice(env, monkeypatch):
         env.sky.calls.append(("ensure_typing", getattr(env.ctl.mic, "read", None)))
         env.sky.mic = False
         return True
-    env.sky.ensure_voice, env.sky.ensure_typing = ensure_voice, ensure_typing
 
-    def run(text, script):
+    def clear_draft():
+        env.sky.calls.append(("clear_draft",))
+        held, env.sky.draft = env.sky.draft, 0
+        return held
+    env.sky.ensure_voice, env.sky.ensure_typing, env.sky.clear_draft = ensure_voice, ensure_typing, clear_draft
+
+    def run(texts, script):
+        """texts: what Whisper hears, the wake utterance first; script: 0.1 s blocks after Skydive opens."""
         env.ctl.mic = ScriptMic(env, script)
-        env.say(*([text] if text else []))
+        env.say(*texts)
         return env.ctl.mic
     env.run = run
     return env
 
 
 VOICE_SPEECH = [0] * 5 + [1] * 10 + [0] * 10  # 0.5 s pause after the chime, 1 s of speech, then silence
+LISTENED = ["open", "ensure_composer", "clear_draft", "ensure_voice", "chime"]
 
 
-def test_voice_opens_listens_chimes_then_mutes_at_the_end_of_speech(voice):
-    voice.run("Computah, open Safari", VOICE_SPEECH)
+def test_voice_bare_wake_clears_the_draft_then_listens_then_chimes_then_mutes(voice):
+    voice.sky.draft = 17  # "What is 7 plus 5?" left from an earlier session
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
     end = 5 + 10 + int(voice.cfg.capture.end_silence_s * 10)  # muted the moment the VAD heard end_silence_s
-    assert voice.sky.calls == [("open",), ("ensure_composer",), ("ensure_voice",), ("chime",), ("ensure_typing", end)]
-    cmd = voice.events()[-1]
+    assert voice.sky.calls == [(n,) for n in LISTENED] + [("ensure_typing", end)]
+    assert voice.stt.seen[0] == []  # nothing opened or pressed before the wake was classified
+    ev = voice.events()
+    assert ev[1] == {"ts": ev[1]["ts"], "event": "voice_cleared_draft", "chars": 17}  # length only, never the text
+    cmd = ev[-1]
     assert cmd["event"] == "command" and cmd["text"] == "open Safari" and cmd["delivery"] == "voice"
     assert cmd["voice_listen_s"] == pytest.approx(end / 10) and cmd["voice_overlap_s"] == 0.0
-    assert voice.ctl.active and not voice.sky.mic and not voice.ctl.voice_window
+    assert voice.ctl.active and not voice.sky.mic and not voice.ctl.voice_window and voice.pings == []
     assert voice.ctl.billed_s == voice.ctl.mic_s_session == pytest.approx(end / 10)  # billed: Skydive listened
 
 
-def test_voice_no_speech_mutes_and_ends(voice):
-    voice.run(None, [0] * 80)
+def test_voice_an_empty_draft_logs_nothing_and_a_failed_clear_still_listens(voice):
+    voice.run(["Computah"], [])
+    assert "voice_cleared_draft" not in [e["event"] for e in voice.events()]
+    voice.sky.clear_draft = lambda: (_ for _ in ()).throw(RuntimeError("couldn't clear"))
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
+    ev = [e for e in voice.events() if e["event"] in ("voice_clear_failed", "command")]
+    assert [(e["event"], e.get("error")) for e in ev] == [("voice_clear_failed", "RuntimeError"), ("command", None)]
+
+
+def test_voice_no_speech_after_the_chime_mutes_and_ends(voice):
+    voice.run(["Computah"], [0] * 80)
     wait = int(voice.cfg.capture.followup_wait_s * 10)
     assert voice.sky.calls[-3:] == [("chime",), ("ensure_typing", wait), ("end_session", "minimize_verified")]
     ev = voice.events()
@@ -1519,27 +1550,61 @@ def test_voice_no_speech_mutes_and_ends(voice):
     assert ev[-1]["end_reason"] == "no_speech" and not voice.ctl.active and not voice.sky.mic
 
 
-def test_voice_stop_phrase_still_stops(voice):
-    voice.ctl.active = True
-    voice.run("Computah stop", VOICE_SPEECH)
-    assert names(voice.sky)[-3:] == ["ensure_typing", "stop_task", "end_session"]
-    assert ended(voice)[-1]["end_reason"] == "stop"
+@pytest.mark.parametrize("texts", [["Computah stop"], ["Computah", "stop"]])
+def test_voice_stop_phrase_still_stops_in_one_breath_or_after_the_chime(voice, texts):
+    voice.ctl.active = voice.sky.visible = True
+    voice.run(texts, VOICE_SPEECH)
+    assert names(voice.sky)[-2:] == ["stop_task", "end_session"] and ended(voice)[-1]["end_reason"] == "stop"
+    assert ("ensure_voice" in names(voice.sky)) == (len(texts) == 2)  # one breath: Skydive's mic never went on
 
 
-def test_voice_one_breath_logs_the_overlap(voice):
-    def ensure_voice():  # Skydive's mic opens 0.5 s after the wake word, mid-sentence
+def test_voice_one_breath_with_the_helper_is_typed_and_never_presses_speak(voice):
+    voice.helper = "OK ready"
+    voice.run(["Computah, open Safari"], [])
+    assert names(voice.sky) == ["open", "ensure_typing", "send_command"] and voice.sky.calls[-1][1] == "open Safari"
+    assert voice.pings == [m.HELPER_PING_S]  # asked at delivery time, with a short timeout
+    cmd = voice.events()[-1]
+    assert cmd["event"] == "command" and cmd["delivery"] == "typed_fallback" and cmd["text"] == "open Safari"
+
+
+@pytest.mark.parametrize("helper", [None, "ERR not trusted"])
+def test_voice_one_breath_without_the_helper_asks_again_after_the_chime(voice, helper):
+    from parachute import menubar
+    voice.helper = helper
+    seen = []
+    voice.ctl.chime = lambda: (voice.sky.calls.append(("chime",)),
+                               seen.append(menubar.status_line(voice.ctl.status(), time.time())))
+    voice.run(["Computah, open Safari", "open Safari"], VOICE_SPEECH)
+    assert voice.stt.seen[0] == []  # the one-breath speech had ended (and was transcribed) before any press
+    assert names(voice.sky)[:5] == LISTENED and "send_command" not in names(voice.sky)
+    assert seen == ["Say your command again after the chime"] and voice.ctl.status()["notice"] is None
+    assert [e["event"] for e in voice.events()] == ["wake", "voice_repeat_asked", "command"]
+    assert voice.events()[-1]["delivery"] == "voice"
+
+
+@pytest.mark.parametrize("texts", [["Computah, open Safari"], ["Computah", "open Safari"]])
+def test_voice_prewarm_opens_in_typing_and_never_presses_speak(voice, texts):
+    voice.cfg.skydive.prewarm, voice.helper = True, "OK ready"
+    voice.run(texts, VOICE_SPEECH)
+    assert "ensure_voice" not in voice.stt.seen[0]  # the prewarm ran while Whisper read the wake utterance
+    pressed = names(voice.sky)
+    assert pressed[:2] == ["open", "ensure_typing"]  # the prewarm: Typing, no listening
+    assert ("ensure_voice" in pressed) == (len(texts) == 2) and pressed.count("chime") == (len(texts) == 2)
+
+
+def test_voice_overlap_counts_speech_before_skydive_listened(voice):
+    def ensure_voice():  # Skydive's mic opens 0.5 s after the bare wake was classified
         voice.sky.calls.append(("ensure_voice",))
         voice.clock.t += 0.5
         return True
     voice.sky.ensure_voice = ensure_voice
-    voice.run("Computah, open Safari", [1] * 12 + [0] * 10)
+    voice.run(["Computah", "open Safari"], [1] * 3 + [0] * 2 + [1] * 10 + [0] * 10)
     cmd = voice.events()[-1]
-    assert cmd["event"] == "command" and cmd["voice_overlap_s"] == pytest.approx(0.5)
-    assert voice.sky.calls[-1] == ("ensure_typing", 12 + int(voice.cfg.capture.end_silence_s * 10))
+    assert cmd["event"] == "command" and cmd["voice_overlap_s"] == pytest.approx(0.3)
 
 
 def test_voice_never_types_focuses_or_sends(voice):
-    voice.run("Computah, open Safari", VOICE_SPEECH)
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
     assert not {"send_command", "focus_composer"} & set(names(voice.sky))  # keyboard.* fail in the fixture
 
 
@@ -1555,14 +1620,14 @@ def test_guard_leaves_our_own_listen_window_alone(voice):
 def test_voice_busy_queue_listens_instead(voice):
     voice.cfg.skydive.busy_wake = "queue"
     voice.sky.working = voice.sky.visible = True
-    voice.run("Computah, also delete its models", [])
+    voice.run(["Computah, also delete its models"], [])
     assert names(voice.sky) == ["ensure_voice", "chime"] and voice.ctl.held is None
     assert voice.events()[-1]["event"] == "busy_listen"
 
 
 def test_voice_busy_without_skydive_listening_drops_the_command(voice):
     voice.sky.working, voice.sky.visible = True, False  # hidden: ensure_voice would need Control+Space
-    voice.run("Computah, also delete its models", [])
+    voice.run(["Computah, also delete its models"], [])
     assert voice.sky.calls == [] and voice.ctl.held is None and voice.events()[-1]["event"] == "busy_dropped"
     st = voice.ctl.status()  # never silent: the menu's error line says so (no chime: that means "talk now")
     assert st["last_error"] == "Skydive was busy and couldn't listen; say it again when it's done"
@@ -1574,8 +1639,8 @@ def test_voice_dry_run_presses_nothing(voice, monkeypatch, capsys):
     fake = SimpleNamespace(**{k: (lambda v=v: v) for k, v in reads.items()})  # no action exists: any would fail
     monkeypatch.setattr(m, "skydive", fake)
     voice.ctl.sky = m.DryRun()
-    voice.run("Computah, open Safari", VOICE_SPEECH)
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
     out = capsys.readouterr().out
-    for action in ("open()", "ensure_composer()", "ensure_voice()", "ensure_typing()"):
+    for action in ("open()", "ensure_composer()", "clear_draft()", "ensure_voice()", "ensure_typing()"):
         assert f"[dry-run] skydive.{action}" in out
     assert voice.events()[-1]["event"] == "command"

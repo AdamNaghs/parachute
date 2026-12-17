@@ -1016,3 +1016,16 @@ def test_ax_diagnostic_shows_the_raw_windows_error(monkeypatch, err):
     assert skydive._ax_diagnostic() == (
         f"trusted=True uptime_s=5 roots=0 com.openai.sky.dive pid=4242 windows_err={err} n_windows=0 titles=[]; "
         f"com.openai.sky.dive.agent pid=4242 windows_err={err} n_windows=0 titles=[]")
+
+
+def test_clear_draft_empties_the_field_and_returns_only_its_length(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    f.value = "What is 7 plus 5?"
+    assert skydive.clear_draft() == 17 and f.value == "" and f.keys == [CLEAR]  # the same AX clear send_command uses
+    assert skydive.clear_draft() == 0
+    FakeSkydive(monkeypatch, "typing", set_value_err=-25200).value = "x"
+    with pytest.raises(RuntimeError, match="couldn't clear"):
+        skydive.clear_draft()
+    FakeSkydive(monkeypatch, "pill")
+    with pytest.raises(RuntimeError, match="not found"):
+        skydive.clear_draft()

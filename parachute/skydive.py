@@ -448,15 +448,23 @@ def _field_text() -> str | None:
     return None if row is None else str(_ax_attr(row[2], "AXValue") or "")
 
 
-def _type_first(c: str) -> bool:
-    """AX-clear the Instructions field and type `c`. True if it landed there; else Backspace (it went to the
-    front app) and False."""
+def clear_draft() -> int:
+    """AX-clear the Instructions field (drafts survive hide and open). Returns how many characters it held, never
+    the text; RuntimeError if the field is missing or won't clear."""
     field = _ax_named(_ax_rows(), INSTRUCTIONS)
     if field is None:  # e.g. the voice pill; ensure_typing() expands it
         raise RuntimeError("Skydive's Instructions field not found in its Accessibility tree")
+    held = len(str(_ax_attr(field[2], "AXValue") or ""))
     err = _ax_set_value(field[2], "")
     if err or not _wait(lambda: _field_text() == "", 0.5):
         raise RuntimeError(f"couldn't clear Skydive's Instructions field (AX error {err})")
+    return held
+
+
+def _type_first(c: str) -> bool:
+    """AX-clear the Instructions field and type `c`. True if it landed there; else Backspace (it went to the
+    front app) and False."""
+    clear_draft()
     keyboard.type_text(c)
     if _wait(lambda: _field_text() == c, 1):
         return True
