@@ -36,7 +36,7 @@ git clone https://github.com/AdamNaghs/parachute && cd parachute
 uv sync
 scripts/fetch_models.sh        # wake-word and VAD models into models/
 scripts/build_helpers.sh       # builds helpers/bin/micwatch (reads which apps use the mic)
-cp config.example.toml config.toml
+cp parachute/config.example.toml config.toml
 ```
 
 The Whisper model (about 1.5 GB) downloads on the first run.
