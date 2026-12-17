@@ -398,7 +398,7 @@ class _Window:
     def sync(self, texts=()):
         """Every control from values(); text fields only when asked (never while you type)."""
         v = values(self.ctl.cfg, self.ctl.status(), self.setup, self.stats.get(time.time()),
-                   getattr(self.ctl.stt, "supports_language", True))
+                   self.ctl.stt.supports_language)
         off = v.pop("disabled")
         for kind, key, _, _ in rows():
             if kind == "buttons":

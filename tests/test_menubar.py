@@ -89,7 +89,7 @@ def test_the_two_speech_models_and_their_labels():
     assert list(menubar.MODELS.values()) == ["Parakeet v3 (faster)", "Whisper large-v3-turbo (more languages)"]
     assert [menubar.model_name(m) for m in menubar.MODELS] == ["Parakeet v3", "Whisper large-v3-turbo"]
     assert menubar.model_name("/Users/me/models/my-whisper") == "my-whisper"  # a config.toml path: just its name
-    assert set(menubar.MODELS) == set(getattr(config, "STT_MODELS", menubar.MODELS))  # S1a's whitelist
+    assert set(menubar.MODELS) == set(config.STT_MODELS)  # S1a's whitelist, nothing else
 
 
 def test_a_new_speech_model_saves_then_restarts_and_the_same_one_does_nothing():
