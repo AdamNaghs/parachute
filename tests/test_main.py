@@ -486,6 +486,82 @@ def test_bare_wake_while_visible_regrabs_focus_at_the_chime(env):
     assert names(env.sky) == ["chime", "open", "ensure_typing", "send_command"]
 
 
+def busy_task(env, mode):
+    """An active session whose task Skydive is still doing (panel up); Skydive calls recorded from here on."""
+    env.cfg.skydive.busy_wake = mode
+    env.ctl.chime = lambda: env.sky.calls.append(("chime",))
+    env.say("Computah, uninstall Ollama")
+    env.sky.working = env.sky.visible = True
+    poll(env, 3)
+    env.sky.calls.clear()
+    return len(env.events())
+
+
+def test_busy_wake_listen_opens_skydive_mic_before_transcribing(env):
+    n = busy_task(env, "listen")
+    env.say("Computah, also delete its models")
+    assert env.stt.seen[-1] == ["ensure_voice", "chime"]  # Skydive was listening before Whisper ran
+    assert names(env.sky) == ["ensure_voice", "chime"]  # Skydive heard it by voice: nothing typed or pasted
+    assert [(e["event"], e.get("listening")) for e in env.events()[n:]] == [("wake", None), ("busy_listen", True)]
+    assert env.ctl.active
+
+
+def test_busy_wake_listen_still_hears_stop(env):
+    busy_task(env, "listen")
+    env.say("Computah stop")
+    assert names(env.sky) == ["ensure_voice", "chime", "stop_task", "end_session"]
+
+
+@pytest.mark.parametrize("why", ["ensure_voice_false", "ensure_voice_raises", "panel_hidden"])
+def test_busy_wake_listen_failure_queues_the_command(env, why):
+    n = busy_task(env, "listen")
+    if why == "panel_hidden":
+        env.sky.visible = False  # ensure_voice would Control+Space it open: not while busy
+    else:
+        env.sky.ensure_voice = (lambda: False) if why == "ensure_voice_false" else boom(RuntimeError("no Speak"))
+    env.say("Computah, also delete its models")
+    ev = [e["event"] for e in env.events()[n:]]
+    assert ev[-2:] == ["busy_listen", "queued"] and env.events()[-2]["listening"] is False
+    assert "chime" not in names(env.sky) and "send_command" not in names(env.sky)
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s))
+    assert env.sky.calls[-1] == ("send_command", "also delete its models") and env.ctl.active
+
+
+def test_busy_wake_queue_sends_the_newest_command_when_done(env):
+    n = busy_task(env, "queue")
+    env.say("Computah, also delete its models")
+    env.say("Computah, actually open Finder")  # replaces the held one
+    assert env.sky.calls == []  # no ensure_voice, no focus, no keys while busy
+    queued = [e for e in env.events()[n:] if e["event"] == "queued"]
+    assert len(queued) == 2 and all(e.keys() == {"event", "ts"} for e in queued)  # never the text
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s) - 1)
+    assert "send_command" not in names(env.sky)
+    poll(env)
+    assert names(env.sky) == ["ensure_typing", "send_command"] and env.sky.calls[-1][1] == "actually open Finder"
+    assert env.ctl.active and env.events()[-1]["event"] == "command" and not ended(env)
+    assert env.ctl.busy_seen is False  # a new command: new done/idle timers
+
+
+def test_held_command_is_dropped_when_the_session_ends(env):
+    busy_task(env, "queue")
+    env.say("Computah, also delete its models")
+    env.say("Computah stop")
+    assert names(env.sky) == ["stop_task", "end_session"] and env.ctl.held is None
+    env.sky.working = False
+    poll(env, 20)
+    assert "send_command" not in names(env.sky)
+
+
+@pytest.mark.parametrize("mode", ["listen", "queue"])
+def test_busy_wake_never_grabs_focus_or_types(env, mode):
+    busy_task(env, mode)
+    env.say("Computah", "also delete its models")  # bare wake too: no regrab at the chime
+    env.say("Computah, and empty the trash")
+    assert set(names(env.sky)) <= {"ensure_voice", "chime"}  # not focus_composer/open/ensure_typing/send_command
+
+
 def test_guard_fires_only_after_silence(env):
     env.sky.mic = True
     silent = env.cfg.guard.silent_listen_s

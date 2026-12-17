@@ -43,6 +43,7 @@ class Controller:
         self.session_start = self.last_command = self.last_busy = 0.0
         self.busy_seen = False  # Skydive looked busy since the last command
         self.linger_until = None  # reply linger deadline
+        self.held = None  # busy_wake "queue": the command to send when Skydive is done (memory only, never logged)
         self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
         self.mic_s_session = self.mic_s_outside = 0.0
@@ -81,6 +82,18 @@ class Controller:
         w = self.cfg.wake
         self.ledger.log("wake")
         self.linger_until = None  # never hide the reply while the user may be answering it
+        busy = self.active and self.sky.busy() and self.cfg.skydive.busy_wake  # "listen" | "queue" | False
+        if busy == "listen":  # open Skydive's mic now, while the user is still talking
+            try:  # ensure_voice would Control+Space a hidden panel: never while busy
+                listening = self.sky.is_visible() and bool(self.sky.ensure_voice())
+            except (RuntimeError, PermissionError) as e:
+                self._error("ensure_voice", e)
+                listening = False
+            self.ledger.log("busy_listen", listening=listening)
+            if listening:
+                self.chime()
+            else:
+                busy = "queue"
         warm = warm_at = None
         if self.cfg.skydive.prewarm and not self.active and not self.sky.is_visible():
             self._flush_mic()
@@ -88,59 +101,71 @@ class Controller:
         text = self._listen()
         parsed = parse_command(text, w)
         if parsed and parsed[0] == "wake":  # bare "Computah": chime, then the next utterance is the command
-            if self.sky.is_visible():
+            if not busy and self.sky.is_visible():  # never take focus from a task Skydive is doing
                 self.sky.focus_composer()  # AX only; never raises. send_command regrabs again before typing
-            self.chime()
+            if busy != "listen":  # listen already chimed
+                self.chime()
             text = self._listen(followup=True)
             parsed = None if text is None else parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
         times = {"open_s": 0.0, "ensure_typing_s": 0.0, "type_s": 0.0}  # where latency_s went (no text)
-
-        def timed(key, fn, *args):
-            t0 = self.clock()
+        if warm:
             try:
-                return fn(*args)
-            finally:
-                times[key] = round(self.clock() - t0, 2)
-        step = "prewarm"
-        try:
-            if warm:
-                timed("open_s", warm.result)  # re-raises a prewarm error here; the wait is what latency sees
-            if text is None:  # "Computah", then nothing: quietly back to listening for the wake word
-                self.ledger.log("no_followup")
-                return self._waste(warm_at)
-            if parsed is None or parsed[0] == "wake":
-                self.ledger.log("false_trigger", text=text)
-                return self._waste(warm_at)
-            kind, cmd = parsed
-            if kind == "stop" and warm:  # nothing was open before the prewarm: no task to stop
-                return self._waste(warm_at)
-            if kind == "stop":
-                if not self.active and not self.sky.is_visible():  # nothing to stop
-                    self.ledger.log("stop_ignored")
-                    return
-                try:
-                    self.sky.stop_task()
-                except (RuntimeError, PermissionError) as e:
-                    self._error("stop_task", e)  # still end the session: that's what "stop" asks for
-                self._end("stop")
+                self._timed(times, "open_s", warm.result)  # re-raises a prewarm error; the wait is what latency sees
+            except (RuntimeError, PermissionError) as e:
+                self._error("prewarm", e)
+                return self._end("error")
+        if text is None:  # "Computah", then nothing: quietly back to listening for the wake word
+            self.ledger.log("no_followup")
+            return self._waste(warm_at)
+        if parsed is None or parsed[0] == "wake":
+            self.ledger.log("false_trigger", text=text)
+            return self._waste(warm_at)
+        kind, cmd = parsed
+        if kind == "stop" and warm:  # nothing was open before the prewarm: no task to stop
+            return self._waste(warm_at)
+        if kind == "stop":
+            if not self.active and not self.sky.is_visible():  # nothing to stop
+                self.ledger.log("stop_ignored")
                 return
+            try:
+                self.sky.stop_task()
+            except (RuntimeError, PermissionError) as e:
+                self._error("stop_task", e)  # still end the session: that's what "stop" asks for
+            return self._end("stop")
+        if busy == "listen":  # Skydive heard it by voice: typing it too would deliver it twice
+            return
+        if busy == "queue":  # sent when the done rule fires; a newer command replaces it
+            self.held = cmd
+            self.ledger.log("queued")
+            return
+        self._command(cmd, times, warm, warm_at)
+
+    def _timed(self, times: dict, key: str, fn, *args):
+        t0 = self.clock()
+        try:
+            return fn(*args)
+        finally:
+            times[key] = round(self.clock() - t0, 2)
+
+    def _command(self, cmd: str, times: dict | None = None, warm=None, warm_at: float | None = None) -> None:
+        """Open Skydive if needed, stop its listening, type and submit `cmd`, log it. Skydive must not be busy."""
+        times = times or {"open_s": 0.0, "ensure_typing_s": 0.0, "type_s": 0.0}
+        step = "open"
+        try:
             if not self.active:
                 self.active, self.session_start = True, warm_at or self.clock()
                 if not warm:
                     self._flush_mic()
-                    step = "open"
-                    timed("open_s", self.sky.open)
+                    self._timed(times, "open_s", self.sky.open)
             step = "ensure_typing"
-            if warm or timed("ensure_typing_s", self.sky.ensure_typing):  # the prewarm already ran ensure_typing
+            if warm or self._timed(times, "ensure_typing_s", self.sky.ensure_typing):  # prewarm ran ensure_typing
                 self.we_muted = True
             step = "send_command"
-            timed("type_s", self.sky.send_command, cmd)  # first char + paste + exact match + Return
+            self._timed(times, "type_s", self.sky.send_command, cmd)  # first char + paste + exact match + Return
         except (RuntimeError, PermissionError) as e:
             self._error(step, e, **({"clipboard_restore_failed": True} if step == "send_command" and
                                     self.sky.last_send["clipboard_restore_failed"] else {}))
-            if self.active or warm:
-                self._end("error")
-            return
+            return self._end("error")
         self.last_command, self.busy_seen = self.clock(), False
         self.ledger.log("command", text=cmd, latency_s=round(self.last_command - self.heard_at, 2),
                         stt_s=round(self.stt_s, 2), **times, **self.sky.last_send)
@@ -168,6 +193,7 @@ class Controller:
             return "error"
 
     def _end(self, reason: str) -> None:
+        self.held = None  # a held command never outlives its session, and "stop" drops it
         step = self._end_session()
         if step == "busy" and reason != "exit":  # nothing was pressed: keep watching, the done rule ends it
             # shortcut: no cap if busy never clears (e.g. a stuck overlay); add one if the ledger ever shows it
@@ -210,6 +236,9 @@ class Controller:
         if self.active and not busy:
             done = ("done" if self.busy_seen and now - self.last_busy >= sd.done_grace_s else
                     "idle" if not self.busy_seen and now - self.last_command >= sd.idle_timeout_s else None)
+            if done and self.held:  # the command said while Skydive was busy: send it now, keep the session
+                cmd, self.held = self.held, None
+                return self._command(cmd)
             if done:
                 reply = self.sky.reply_on_screen()
                 if reply and self.linger_until is None:

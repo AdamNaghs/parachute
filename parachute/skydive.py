@@ -378,6 +378,8 @@ def send_command(text: str) -> None:
     text = keyboard.normalize(text)
     if not text:
         raise RuntimeError("command is empty after converting it to plain ASCII")
+    if busy():  # it's driving another app: no focus grab, no keys, no clipboard
+        raise RuntimeError("Skydive is busy; not typing")
     if not is_visible():
         raise RuntimeError("Skydive panel is not visible; call open() first")
     last_send["regrab_failed"] = not focus_composer()  # the user may have clicked elsewhere since it opened

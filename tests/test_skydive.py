@@ -454,8 +454,20 @@ def test_send_command_focus_retry_only_once(monkeypatch, fast_clock):
     assert f.keys.count(("key", "backspace")) == 2 and ("key", "return") not in f.keys
 
 
-def test_send_command_never_presses_for_focus_while_busy(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, "typing", focus=False, regrab_works=False, unfocused=True, layers=[105])
+@pytest.mark.parametrize("panel, layers", [("working", []), ("typing", [105, 106])])
+def test_send_command_refuses_while_busy_before_touching_anything(monkeypatch, fast_clock, panel, layers):
+    f = FakeSkydive(monkeypatch, panel, layers=layers)
+    f.pb.seed({"public.utf8-plain-text": b"the user's copy"})
+    with pytest.raises(RuntimeError, match="Skydive is busy"):
+        skydive.send_command("open Safari")
+    assert f.keys == []  # no regrab (AXFrontmost/AXFocused), no TYPE, no KEY, no clipboard, no Control+Space
+    assert f.pb.changeCount() == 0 and f.pb.text() == "the user's copy"
+
+
+def test_send_command_never_presses_for_focus_when_busy_starts_at_the_miss(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", focus=False, regrab_works=False, unfocused=True)
+    type_text = f.type_text
+    monkeypatch.setattr(skydive.keyboard, "type_text", lambda t: (type_text(t), f.layers.append(105)))
     with pytest.raises(RuntimeError, match="keyboard focus"):
         skydive.send_command("open Safari")
     assert f.keys == REGRAB + MISS
@@ -781,10 +793,12 @@ def test_probe_finishes_log_on_ctrl_c(probe, monkeypatch, tmp_path):
 
 def test_probe_submit_does_not_wait_and_logs_the_field(probe, monkeypatch, fast_clock):
     FakeSkydive(monkeypatch, "typing")
-    monkeypatch.setattr(skydive, "busy", lambda: pytest.fail("submit waited on busy()"))
+    busy_calls = []
+    monkeypatch.setattr(skydive, "busy", lambda: busy_calls.append(1) and False)  # send_command checks it once
     real_cleanup = probe.cleanup
 
     def cleanup():  # cleanup's hide may check busy() before it presses
+        assert len(busy_calls) == 1, "submit waited on busy()"
         monkeypatch.setattr(skydive, "busy", lambda: False)
         real_cleanup()
     monkeypatch.setattr(probe, "cleanup", cleanup)
