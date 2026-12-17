@@ -1,5 +1,6 @@
 """parachute.setup with a fake System: never real osascript, admin prompts, TCC, SMAppService or the helper socket."""
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -428,8 +429,8 @@ def test_rows_tick_off_as_permissions_come_in_and_done_needs_microphone_and_acce
     assert marks(s)[0] == ("mic", "✓", "Allowed", None) and not s.can_finish() and s.default_button() == "ax"
     s.sys.is_trusted = True
     s.tick()
-    assert marks(s)[1] == ("ax", "✓", "Allowed", None) and s.can_finish() and s.default_button() == "done"
-    assert s.steps_left() == 1  # Typed: the helper is still a step left, but Done works
+    assert marks(s)[1] == ("ax", "✓", "Allowed", None) and s.can_finish() and s.default_button() == "helper"
+    assert s.steps_left() == 1  # Typed: the helper is still the next step, but Done works
     s.helper = True
     assert marks(s)[2] == ("helper", "✓", "Installed", None) and s.steps_left() == 0
 
@@ -446,6 +447,52 @@ def test_the_keyboard_helper_row_is_optional_in_voice_and_a_required_step_in_typ
     s.sys.mic_status, s.sys.is_trusted = AUTHORIZED, True
     s.tick()
     assert s.steps_left() == 0 and s.can_finish() and s.default_button() == "done"  # never the optional Install…
+
+
+def returns(s):
+    """The one button Return presses; Escape stays on Later."""
+    keys = s.key_equivalents()
+    assert list(keys.values()).count("\r") == 1 and keys["later"] == "\x1b"
+    return next(key for key, k in keys.items() if k == "\r")
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_return_presses_the_next_step_then_done(typed):
+    s = make(trusted=False, mic=DENIED, helper=False, typed=typed)
+    s.poll(0)
+    assert returns(s) == "mic"
+    s.sys.mic_status = AUTHORIZED
+    s.tick()
+    assert returns(s) == "ax"  # Allow… while Accessibility is missing
+    s.sys.is_trusted = True
+    s.tick()
+    assert returns(s) == ("helper" if typed else "done")  # Voice: the optional Install… never takes Return
+    s.job = "install"  # Typed: no Install… button while it runs, so Done
+    assert returns(s) == "done"
+    s.job, s.helper = None, True
+    assert returns(s) == "done"
+
+
+def test_an_unsigned_typed_build_gives_return_to_done():
+    s = make(team=None, helper=False)
+    s.poll(0)
+    assert not s.rows()[2].enabled and returns(s) == "done"
+
+
+def test_the_window_icon_is_the_packages_icns(monkeypatch):
+    assert setup.APP_ICON == Path(setup.__file__).parent / "assets" / "parachute.icns" and setup.APP_ICON.exists()
+    asked = []
+
+    class Spy:
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def initWithContentsOfFile_(self, path):
+            asked.append(path)
+            return "icon"
+    monkeypatch.setattr(setup, "NSImage", Spy)
+    assert setup.app_icon() == "icon" and asked == [str(setup.APP_ICON)]
 
 
 def test_the_window_timer_reads_accessibility_and_microphone_without_prompting():

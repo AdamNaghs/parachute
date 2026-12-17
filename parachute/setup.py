@@ -27,6 +27,7 @@ HERE = Path(__file__).parent
 HELPER = HERE / "bin" / "parachute-keyboard"  # scripts/build_app.sh puts the release helper and both scripts here
 SETUP_SH = HERE / "scripts" / "setup_keyboard.sh"
 UNINSTALL_SH = HERE / "scripts" / "uninstall_keyboard.sh"
+APP_ICON = HERE / "assets" / "parachute.icns"  # Briefcase ships the whole package, assets included
 PRIVACY = "x-apple.systempreferences:com.apple.preference.security?Privacy_"
 DRIVER_PANE = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"  # Login Items & Extensions
 NOT_DETERMINED, AUTHORIZED = 0, 3  # AVAuthorizationStatus (1 restricted, 2 denied)
@@ -77,25 +78,6 @@ APPROVE = ("Approve the keyboard driver",
 GUIDE_APPROVE = ("Approve the keyboard driver",  # the guide opens the pane itself
                  "System Settings is open at Login Items & Extensions. Under Driver Extensions, turn on "
                  f"Karabiner-DriverKit-VirtualHIDDevice. {FINISHES}")
-WELCOME_TITLE = "Set up Parachute"
-WELCOME_ITEMS = {
-    "Accessibility": "Accessibility: lets Parachute open Skydive and press its buttons.",
-    "Microphone": "Microphone: lets Parachute hear your wake word. It's turned off for Parachute; Set Up opens "
-                  "System Settings at Microphone so you can turn it on.",
-    "keyboard helper": f"Keyboard helper: {HELPER_WHY} This installs:\n{HELPER_BULLETS}\n{HELPER_ASKS}",
-}
-WELCOME_END = "Set Up asks for each in turn. You'll also find them in Parachute's menu."
-LOGIN_BOX = "Open Parachute when you log in"  # LOGIN_BOX, ASK_LOGIN, welcome_text, ready_text: menubar's R6 alerts
-ASK_LOGIN = ("Open Parachute when you log in?", "You can change this later with Open at login in Parachute's menu.")
-
-
-def welcome_text(items: list[str]) -> str:
-    return "\n\n".join(["Parachute needs a few things before it can work:", *map(WELCOME_ITEMS.get, items),
-                         WELCOME_END])
-
-
-def ready_text(word: str) -> tuple[str, str]:
-    return "Parachute is ready", f'Say "{word}" and your command, e.g. "{word[:1].upper() + word[1:]}, open Safari".'
 
 
 # The setup window (G3), word for word from the approved mockup
@@ -370,11 +352,16 @@ class Setup:
         """Done: once Microphone and Accessibility are allowed (in Typed too; the menu keeps Finish Setup…)."""
         return self.mic == AUTHORIZED and self.trusted
 
-    def default_button(self) -> str | None:
-        """What Return presses: Done once it's enabled, else the first required row's button."""
-        if self.can_finish():
-            return "done"
-        return next((r.key for r in self.rows() if r.button), None)  # Microphone or Accessibility: always enabled
+    def default_button(self) -> str:
+        """What Return presses: the next step's button, the first required row still missing (Microphone,
+        Accessibility, then the helper in Typed), else Done. A helper installing or waiting for approval: Done."""
+        missing = next((r for r in self.rows() if r.mark.isdigit()), None)  # a number: required and not done
+        return missing.key if missing and missing.button and missing.enabled else "done"
+
+    def key_equivalents(self) -> dict[str, str]:
+        """Each button's key: Return on the default one only (the blue one), Escape on Later."""
+        default = self.default_button()
+        return {**{key: "\r" if key == default else "" for key in ("mic", "ax", "helper", "done")}, "later": "\x1b"}
 
     def press(self, key: str) -> None:
         """A row's button: the menu's own Allow…/Install paths (Accessibility: its prompt and its pane)."""
@@ -580,6 +567,13 @@ def _fill(parent, frame, radius, color, border=None):
     return box
 
 
+def app_icon() -> NSImage:
+    """Parachute's icon from the package, so source runs and offscreen renders show it too; the app's own icon only
+    if the file is missing."""
+    icon = NSImage.alloc().initWithContentsOfFile_(str(APP_ICON))
+    return icon if icon is not None else NSApplication.sharedApplication().applicationIconImage()
+
+
 def _text(part: str, weight) -> NSAttributedString:
     return NSAttributedString.alloc().initWithString_attributes_(part, {
         NSFontAttributeName: NSFont.systemFontOfSize_weight_(12.5, weight),
@@ -595,8 +589,8 @@ class SetupWindow(NSObject):
         self.setup, self.actions, self.widgets, self.switch, self.last_err = setup, [], {}, None, None
         secondary, word = NSColor.secondaryLabelColor(), setup.word()
         view = _Flipped.alloc().initWithFrame_(NSMakeRect(0, 0, W, 1000))
-        icon = NSImageView.imageViewWithImage_(NSApplication.sharedApplication().applicationIconImage())
-        icon.setFrame_(NSMakeRect((W - 72) / 2, 34, 72, 72))
+        icon = NSImageView.imageViewWithImage_(app_icon())
+        icon.setFrame_(NSMakeRect((W - 90) / 2, 25, 90, 90))  # Apple's grid: a 72 pt square, as in the mockup
         view.addSubview_(icon)
         _label(view, TITLE, NSMakeRect(20, 116, W - 40, 26), 20, NSFontWeightBold, align=NSTextAlignmentCenter)
         _label(view, subtitle(word), NSMakeRect(30, 146, W - 60, 36), color=secondary, align=NSTextAlignmentCenter,
@@ -642,7 +636,7 @@ class SetupWindow(NSObject):
         text.appendAttributedString_(_text(rest, 0.0))  # 0.0: NSFontWeightRegular
         _label(view, "", NSMakeRect(62, y + 7, W - 98, 34), wrap=True).setAttributedStringValue_(text)
         y += 48 + 18
-        self.button(view, NSMakeRect(W - 198, y, 84, 28), setup.later, "Later").setKeyEquivalent_("\x1b")
+        self.later = self.button(view, NSMakeRect(W - 198, y, 84, 28), setup.later, "Later")
         self.done = self.button(view, NSMakeRect(W - 106, y, 84, 28), lambda: setup.finish(
             None if self.switch is None else bool(self.switch.state())), "Done")
         height = y + 28 + 20
@@ -675,7 +669,7 @@ class SetupWindow(NSObject):
     def update(self):
         s, green, blue, secondary = self.setup, NSColor.systemGreenColor(), NSColor.systemBlueColor(), \
             NSColor.secondaryLabelColor()
-        default = s.default_button()
+        keys = s.key_equivalents()
         for r in s.rows():
             w = self.widgets[r.key]
             done, step = r.mark == "✓", r.mark.isdigit()
@@ -691,9 +685,10 @@ class SetupWindow(NSObject):
                 w["button"].setHidden_(r.button is None)
                 w["button"].setTitle_(r.button or "")
                 w["button"].setEnabled_(r.enabled)
-                w["button"].setKeyEquivalent_("\r" if default == r.key else "")  # the blue one
+                w["button"].setKeyEquivalent_(keys[r.key])
         self.done.setEnabled_(s.can_finish())
-        self.done.setKeyEquivalent_("\r" if default == "done" else "")
+        self.done.setKeyEquivalent_(keys["done"])
+        self.later.setKeyEquivalent_(keys["later"])
 
     @objc.python_method
     def show(self):
