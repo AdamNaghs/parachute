@@ -114,8 +114,11 @@ In Skydive's settings:
 
   > When you've finished a task, stop listening. I'll wake you when I need you again.
 
-Two parachute options in `config.toml`:
+Three parachute options in `config.toml`:
 
+- `busy_wake` (`[skydive]`): what "Computah" does while Skydive is still working on a task.
+  - `"listen"` (default) turns on Skydive's microphone, so you can add to the task out loud. "Computah, stop" still stops it.
+  - `"queue"` holds your command and sends it as soon as the task finishes.
 - `prewarm` (`[skydive]`): opens Skydive in Typing mode while Whisper transcribes, so the command is sent sooner. It is off by default because a false wake-word trigger would also open Skydive; parachute closes it again and logs `prewarm_wasted`, which `parachute report` counts. It is safe to enable after the calibration step below.
 - `app_vocab` (`[stt]`, off by default): adds the names of the apps in `/Applications` and `~/Applications` to Whisper's prompt, so it can spell unusual app names. On the built-in accent test it raised the word error rate from 1.5% to 4.1% (Whisper copies the list's Title Case and runs words together, e.g. "OpenSafari"), so turn it on only if Whisper keeps mishearing one of your apps.
 
