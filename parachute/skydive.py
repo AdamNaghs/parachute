@@ -12,8 +12,9 @@ Skydive facts (verified 2026-12-16 on this Mac, Skydive 26.1214.1002552):
 - Probe v2: micwatch never sees Skydive's mic (it likely records via ScreenCaptureKit, shown as
   com.apple.replayd), so "listening" is read from the AX tree. Panel states (window "Skydive Launcher"):
   typing composer, voice connecting, voice listening, voice muted, and a voice pill the listening
-  composer collapses into by itself after a few seconds. A task adds "Stop and hide composer"; when it
-  finishes, every Skydive window disappears.
+  composer collapses into by itself after a few seconds. A task adds "Stop and hide composer".
+- Live runs 1-3 (T10): 'Working' covers only planning; while Skydive acts, on-screen windows at CGWindow layers
+  105/106 are up. Control+Space is ignored while busy; after a task ONE press hides the panel (~0.75 s).
 NEVER post mouse events: any mouse movement hands control back from Skydive to the user.
 """
 import subprocess
@@ -36,6 +37,10 @@ from parachute import keyboard
 
 BUNDLE_PREFIX = "com.openai.sky."
 APP_BUNDLE_ID = "com.openai.sky.dive"
+BUNDLE_IDS = (APP_BUNDLE_ID, APP_BUNDLE_ID + ".agent")  # the app and its SharedSupport/SkydiveHelper.app
+# CGWindow layers of Skydive's on-screen windows (live runs 1-3, 2026-12-17). No AX or Screen Recording needed.
+AGENT_LAYERS = (105, 106)  # agent cursor (28x40) and full-screen overlay: on screen exactly while Skydive acts
+REPLY_LAYER = 102  # full-screen text overlay with answers/questions ("2+2=4"); hiding the panel removes it
 
 _ROOT = Path(__file__).resolve().parent.parent
 _MICWATCH = _ROOT / "helpers/bin/micwatch"
@@ -74,8 +79,9 @@ def _wait(pred, timeout_s: float, step_s: float = 0.1) -> bool:
     return True
 
 
-def _apps():
-    return list(NSRunningApplication.runningApplicationsWithBundleIdentifier_(APP_BUNDLE_ID))
+def _apps(bundle_id: str = APP_BUNDLE_ID) -> list:
+    # Fresh without a run loop (T10 check: it saw a launch and a quit); NSWorkspace.runningApplications() doesn't.
+    return list(NSRunningApplication.runningApplicationsWithBundleIdentifier_(bundle_id))
 
 
 def is_running() -> bool:
@@ -91,10 +97,20 @@ def _windows() -> list[dict]:
     return [dict(w) for w in infos or [] if w.get(Quartz.kCGWindowOwnerPID) in pids]
 
 
+def _on_screen(layers) -> bool:
+    return any(w.get(Quartz.kCGWindowLayer) in layers for w in _windows())
+
+
+def reply_on_screen() -> bool:
+    """True while Skydive's text overlay (an answer or question drawn on the screen) is up."""
+    return _on_screen((REPLY_LAYER,))
+
+
 def is_visible() -> bool:
-    """True if a Skydive window is on screen (CGWindowList, no Screen Recording needed)."""
-    # shortcut: any on-screen window counts; if the probe shows a persistent minimized orb, filter by size/layer.
-    return bool(_windows())
+    """True while AX shows the "Skydive Launcher" window (the panel). Other on-screen windows (overlays, the hide
+    animation) don't count: they outlive the panel, and counting them made a second Control+Space re-open it.
+    Always False without Accessibility permission."""
+    return any(str(_ax_attr(w, "AXTitle") or "").lower() == LAUNCHER for w in _ax_roots())
 
 
 def _parse_micwatch(text: str, prefix: str = BUNDLE_PREFIX) -> bool:
@@ -151,13 +167,12 @@ def _ax_set_value(el, text: str) -> int:
 
 
 def _ax_roots() -> list:
-    """Windows (and menu-bar extras) of every com.openai.sky.* process."""
+    """Windows (and menu-bar extras) of Skydive and its helper."""
     roots = []
-    for app in NSWorkspace.sharedWorkspace().runningApplications():
-        if (app.bundleIdentifier() or "").startswith(BUNDLE_PREFIX):
-            el = AXUIElementCreateApplication(app.processIdentifier())
-            AXUIElementSetMessagingTimeout(el, 1.0)  # a busy Skydive must not hang us
-            roots += list(_ax_attr(el, "AXWindows") or []) + [x for x in [_ax_attr(el, "AXExtrasMenuBar")] if x]
+    for app in (a for b in BUNDLE_IDS for a in _apps(b)):
+        el = AXUIElementCreateApplication(app.processIdentifier())
+        AXUIElementSetMessagingTimeout(el, 1.0)  # a busy Skydive must not hang us
+        roots += list(_ax_attr(el, "AXWindows") or []) + [x for x in [_ax_attr(el, "AXExtrasMenuBar")] if x]
     return roots
 
 
@@ -206,7 +221,10 @@ def _ax_listening(rows) -> bool:
 
 
 def _busy(rows) -> bool:
-    return _ax_named(rows, STOP_AND_HIDE) is not None or _ax_named(rows, WORKING) is not None
+    """Planning ('Working' / 'Stop and hide composer' in AX) or acting (agent windows on screen). 'Working' alone
+    misses acting: live it dropped 0.2 s before the agent windows came up, and some tasks never showed it."""
+    return _ax_named(rows, STOP_AND_HIDE) is not None or _ax_named(rows, WORKING) is not None or \
+        _on_screen(AGENT_LAYERS)
 
 
 def _press_named(rows, name: str) -> bool:
@@ -352,7 +370,7 @@ def stop_task() -> None:
 
 
 def busy() -> bool:
-    """True while Skydive is acting ("Stop and hide composer" or "Working" in its AX tree)."""
+    """True while Skydive plans or acts ('Working'/'Stop and hide composer' in AX, or its agent windows)."""
     return _busy(_ax_rows())
 
 
@@ -375,21 +393,31 @@ def state() -> str:
     return _state(_ax_rows())
 
 
-def _minimize() -> None:
-    if is_visible():
+def _hide() -> bool:
+    """Control+Space until the launcher is gone, at most twice. Never presses while the launcher is gone (that
+    re-opens it) or while Skydive is busy (it ignores Control+Space then). The 2nd press is for an unfocused
+    panel, which the 1st press only focuses. False if Skydive stayed busy for 5 s (nothing pressed then)."""
+    for busy_wait_s in (5, 0):
+        if not is_visible():
+            return True
+        if not _wait(lambda: not busy(), busy_wait_s):
+            return False
         _press(_SPACE, _CTRL)
-        _wait(lambda: not is_visible(), 1)
+        _wait(lambda: not is_visible(), 1.5)  # live: one press hides it in ~0.75 s
+    return True
 
 
 def end_session(end_action: str) -> str:
     """Stop Skydive from billing. Returns the step that ended it.
 
     minimize: Control+Space if visible -> "minimize".
-    minimize_verified: stop listening (AX needs the panel visible), then Control+Space (twice if the first
-        didn't hide it). Hidden: "minimize" once AX/replayd show it not listening, else quit -> "quit".
+    minimize_verified: stop listening (AX needs the panel visible), then Control+Space (a 2nd time only if the
+        panel is still up and Skydive isn't busy). Hidden: "minimize" once AX/replayd show it not listening,
+        else quit -> "quit".
         Still visible: quit -> "quit" if the voice session is open (replayd), else "visible_idle" (an idle
         Typing composer; usage starts only when you type or it listens).
         Without Accessibility permission nothing can be pressed -> "no_accessibility".
+    Both minimize actions: Skydive still busy after 5 s -> "busy", nothing pressed; call again later.
     quit: terminate com.openai.sky.dive -> "quit".
     """
     if end_action == "quit":
@@ -401,14 +429,10 @@ def end_session(end_action: str) -> str:
         return "no_accessibility"
     if end_action == "minimize_verified":
         ensure_typing()
-    _minimize()
+    if not _hide():
+        return "busy"
     if end_action == "minimize":
         return "minimize"
-    if is_visible():
-        # shortcut: hypothesis that the 1st press only focuses the panel; the planner is testing it
-        time.sleep(0.5)
-        _press(_SPACE, _CTRL)
-        _wait(lambda: not is_visible(), 1)
     if not is_visible():
         if _wait(lambda: not mic_active(), 1.5):
             return "minimize"

@@ -22,6 +22,7 @@ class Clock:
 class Sky:
     def __init__(self):
         self.calls, self.mic, self.visible, self.working, self.busy_reads = [], False, False, False, 0
+        self.reply, self.end_step = False, "minimize"  # reply: Skydive's answer overlay is on screen
 
     def mic_active(self):
         return self.mic
@@ -33,9 +34,12 @@ class Sky:
     def is_visible(self):
         return self.visible
 
+    def reply_on_screen(self):
+        return self.reply
+
     def end_session(self, action):
         self.calls.append(("end_session", action))
-        return "minimize"
+        return self.end_step
 
     def __getattr__(self, name):
         return lambda *a: self.calls.append((name, *a)) or True
@@ -96,7 +100,7 @@ def env(tmp_path, monkeypatch):
         spotter.fire = True
         ctl.on_block(BLOCK)
     e.say = say
-    e.events = lambda: [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+    e.events = lambda: [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
     return e
 
 
@@ -173,6 +177,84 @@ def test_new_command_resets_busy_seen(env):
     assert env.ctl.active
     poll(env, int(env.cfg.skydive.idle_timeout_s))
     assert env.events()[-1]["end_reason"] == "idle"
+
+
+def test_short_gap_in_busy_is_not_done(env):
+    env.say("Computah, open Calculator")
+    for working in [True] * 3 + [False] + [True] * 5:  # 'Working' ends just before the agent windows appear
+        env.sky.working = working
+        poll(env)
+    assert env.ctl.active and "end_session" not in names(env.sky)
+
+
+def ended(env):
+    return [e for e in env.events() if e["event"] == "session_end"]
+
+
+def test_reply_lingers_then_ends(env):
+    env.say("Computah, what is 2 plus 2")
+    env.sky.reply = True  # "2+2=4" drawn on screen
+    poll(env, int(env.cfg.skydive.idle_timeout_s))
+    last = env.events()[-1]
+    assert env.ctl.active and last["event"] == "linger" and last["s"] == env.cfg.skydive.reply_linger_s
+    poll(env, int(env.cfg.skydive.reply_linger_s) - 1)
+    assert env.ctl.active and not ended(env)
+    poll(env)
+    assert not env.ctl.active and ended(env)[-1]["end_reason"] == "idle"
+    assert [e["event"] for e in env.events()].count("linger") == 1
+
+
+def test_linger_ends_early_when_the_reply_goes(env):
+    env.say("Computah, open Calculator")
+    env.sky.working, env.sky.reply = True, True
+    poll(env, 3)
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s) + 2)
+    assert env.ctl.active
+    env.sky.reply = False
+    poll(env)
+    assert not env.ctl.active and ended(env)[-1]["end_reason"] == "done"
+
+
+def test_wake_word_during_linger_cancels_the_end(env):
+    env.say("Computah, what is my favorite color? Ask me")
+    env.sky.reply = True  # the question is on screen
+    poll(env, int(env.cfg.skydive.idle_timeout_s) + 5)
+    env.say("hmm")  # a false trigger mid-linger: the linger restarts rather than ending underneath it
+    poll(env, int(env.cfg.skydive.reply_linger_s) - 1)
+    assert env.ctl.active and not ended(env)
+    env.say("Computah, banana")  # the answer: a new command, new done/idle timers
+    poll(env, int(env.cfg.skydive.idle_timeout_s) - 1)
+    assert env.ctl.active and not ended(env)
+    assert names(env.sky)[-1] == "send_command"
+
+
+def test_busy_end_keeps_the_session_and_retries(env):
+    env.say("Computah, open Calculator")
+    env.sky.end_step = "busy"  # Skydive stayed busy: end_session pressed nothing
+    env.say("Computah stop")
+    assert env.ctl.active and not ended(env)
+    poll(env, 2)
+    assert names(env.sky).count("end_session") == 3 and not ended(env)
+    env.sky.end_step = "minimize"
+    poll(env)
+    assert not env.ctl.active and ended(env)[-1]["end_reason"] == "stop" and ended(env)[-1]["end_step"] == "minimize"
+
+
+def test_busy_end_retries_are_bounded(env):
+    env.say("Computah, open Calculator")
+    env.sky.end_step = "busy"
+    env.say("Computah stop")
+    poll(env, m.END_RETRIES + 5)
+    assert names(env.sky).count("end_session") == m.END_RETRIES + 1
+    assert not env.ctl.active and ended(env)[-1]["end_step"] == "busy" and len(ended(env)) == 1
+
+
+def test_shutdown_does_not_wait_on_busy(env):
+    env.say("Computah, open Calculator")
+    env.sky.end_step = "busy"
+    env.ctl.shutdown()
+    assert not env.ctl.active and ended(env)[-1]["end_reason"] == "exit" and ended(env)[-1]["end_step"] == "busy"
 
 
 def test_busy_not_read_when_idle_and_mic_off(env):
@@ -319,7 +401,7 @@ def test_report_sums(tmp_path):
         {"ts": now - 10 * 86400, "event": "session_end", "open_s": 999, "skydive_mic_s": 999},
     ]
     path = tmp_path / "l.jsonl"
-    path.write_text("".join(json.dumps(l) + "\n" for l in lines))
+    path.write_text("".join(json.dumps(e) + "\n" for e in lines))
     r = report(str(path), now)
     assert r["today"] == {"sessions": 1, "open_min": 2.0, "listen_min": 1.0, "guard": 1, "false_triggers": 1}
     assert r["last 7 days"] == {"sessions": 2, "open_min": 3.0, "listen_min": 1.0, "guard": 1, "false_triggers": 2}

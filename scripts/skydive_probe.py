@@ -298,7 +298,7 @@ def main() -> int:
     if step("h", "Minimize while listening: start listening, Control+Space, sample 5 s (does it keep listening?)."):
         skydive.open()
         summary["h_voice_on"] = skydive.ensure_voice(timeout_s=4)
-        skydive._minimize()
+        skydive._hide()
         summary["h_timeline"] = watch("minimized", 5)
         summary["h_replayd_any"] = any(" replayd=1 " in s for s in summary["h_timeline"])
         summary["h_ax_windows_while_minimized"] = any(" windows=0 " not in s for s in summary["h_timeline"])
@@ -320,7 +320,7 @@ def cleanup() -> None:
     if attempt("visible", skydive.is_visible) is False and attempt("replayd", skydive._replayd_input):
         attempt("open", skydive.open)  # AX can only stop listening on a visible panel
     attempt("stop listening", skydive.ensure_typing)
-    attempt("minimize", skydive._minimize)
+    attempt("minimize", skydive._hide)
     if attempt("verify", lambda: skydive._wait(lambda: not skydive.mic_active(), 1.5)):
         summary["cleanup"] = "stopped listening, minimized"
         return

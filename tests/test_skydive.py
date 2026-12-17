@@ -48,11 +48,13 @@ VOICE_ONLY = {"Speak to Skydive", "Unmute microphone"}  # only ensure_voice may 
 
 class FakeSkydive:
     """A panel state machine. `panel` is the current state, or "hidden" with `last` the state Control+Space
-    restores (Skydive resumes its last mode). `replayd` models micwatch's com.apple.replayd line."""
+    restores (Skydive resumes its last mode). `replayd` models micwatch's com.apple.replayd line. `layers` are
+    the CGWindow layers of Skydive's other on-screen windows (105/106 agent, 102 reply overlay)."""
 
     def __init__(self, monkeypatch, panel, expand_to="listening", minimize_stops_listening=True, set_value_err=0,
-                 sticky=False, focus=True, mangle=False):
-        self.sticky = sticky  # Control+Space doesn't hide the panel (seen after a task)
+                 sticky=False, focus=True, mangle=False, unfocused=False, layers=()):
+        self.sticky = sticky  # Control+Space never hides the panel
+        self.unfocused, self.layers = unfocused, list(layers)  # unfocused: the 1st Control+Space only focuses it
         self.focus, self.mangle, self.on_return = focus, mangle, None  # fake virtual keyboard
         self.panel, self.last, self.running, self.replayd = panel, panel, True, False
         self.moves = {("pill", "Expand voice input"): expand_to, ("listening", "Mute microphone"): "muted",
@@ -64,6 +66,7 @@ class FakeSkydive:
             self.last = "typing"
         monkeypatch.setattr(skydive, "is_visible", lambda: self.panel != "hidden")
         monkeypatch.setattr(skydive, "is_running", lambda: self.running)
+        monkeypatch.setattr(skydive, "_windows", lambda: [{skydive.Quartz.kCGWindowLayer: n} for n in self.layers])
         monkeypatch.setattr(skydive, "_replayd_input", self.replayd_input)
         monkeypatch.setattr(skydive, "_check_accessibility", lambda: None)
         monkeypatch.setattr(skydive, "AXIsProcessTrusted", lambda: True)
@@ -94,13 +97,17 @@ class FakeSkydive:
     def press(self, key, flags=0):
         assert (key, flags) == MIN  # only Control+Space ever goes system-wide
         self.keys.append(MIN)
-        if self.sticky:
+        if self.sticky or self.panel.startswith("working") or {105, 106} & set(self.layers):
+            return  # live: Skydive ignores Control+Space while busy
+        if self.unfocused and self.panel != "hidden":
+            self.unfocused = False
             return
         if self.panel == "hidden":
             self.panel, self.replayd = self.last, False
         else:
             listening = self.panel in ("listening", "pill", "connecting", "working_listening")
             self.last, self.panel = self.panel, "hidden"
+            self.layers = [n for n in self.layers if n != skydive.REPLY_LAYER]  # hiding removes the overlay
             self.replayd = listening and not self.minimize_stops_listening
 
     def ax_press(self, el, action="AXPress"):
@@ -141,6 +148,7 @@ def fast_clock(monkeypatch):
 
 
 MIN = (skydive._SPACE, skydive._CTRL)
+REAL_IS_VISIBLE = skydive.is_visible
 
 
 def test_press_refuses_everything_but_control_space(monkeypatch):
@@ -352,6 +360,86 @@ def test_end_session_visible_after_two_presses(monkeypatch, fast_clock):
     assert f.keys == [MIN, MIN, "quit"]
 
 
+def test_is_visible_only_from_the_launcher_window(monkeypatch):
+    titles = {"panel": "Skydive Launcher", "overlay": None, "anim": ""}
+    monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: titles[el] if name == "AXTitle" else None)
+    monkeypatch.setattr(skydive, "_windows", lambda: pytest.fail("on-screen windows don't make it visible"))
+    roots = ["overlay", "anim", "panel"]
+    monkeypatch.setattr(skydive, "_ax_roots", lambda: roots)
+    assert skydive.is_visible()
+    roots.remove("panel")  # live: the hide animation (L104) outlives the launcher by ~0.7 s
+    assert not skydive.is_visible()
+    roots.clear()  # hidden, or no Accessibility permission (AX shows nothing)
+    assert not skydive.is_visible()
+
+
+def test_agent_windows_mean_busy_without_working(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", layers=[104])
+    assert not skydive.busy() and skydive.state() == "idle_typing" and not skydive.reply_on_screen()
+    for layers in ([105], [106], [102, 104, 105, 106]):
+        f.layers = layers
+        assert skydive.busy() and skydive.state() == "working"
+    f.layers = [102, 104]
+    assert not skydive.busy() and skydive.reply_on_screen()
+    f.layers = [104, 105]
+    skydive.stop_task()  # acting counts as busy for Stop too
+    assert f.keys == ["Stop Skydive"]
+
+
+@pytest.mark.parametrize("action", ["minimize", "minimize_verified"])
+def test_end_session_never_presses_while_busy(monkeypatch, fast_clock, action):
+    f = FakeSkydive(monkeypatch, "working")
+    assert skydive.end_session(action) == "busy" and MIN not in f.keys
+    f = FakeSkydive(monkeypatch, "typing", layers=[105, 106])  # acting: no 'Working' in AX
+    assert skydive.end_session(action) == "busy" and f.keys == []
+    fake_windows, calls = skydive._windows, iter(range(100))
+
+    def windows():
+        if next(calls) == 5:
+            f.layers = []  # acting ends within the 5 s wait
+        return fake_windows()
+    monkeypatch.setattr(skydive, "_windows", windows)
+    assert skydive.end_session(action) == "minimize" and f.keys == [MIN]
+
+
+def test_end_session_never_presses_when_the_launcher_is_gone(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "hidden", layers=[102, 104])  # leftover overlay/animation windows
+    assert skydive.end_session("minimize") == "minimize"
+    assert skydive.end_session("minimize_verified") == "minimize"
+    assert f.keys == []
+
+
+def test_end_session_second_press_only_for_an_unfocused_idle_panel(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", layers=[102])
+    assert skydive.end_session("minimize_verified") == "minimize"
+    assert f.keys == [MIN] and f.panel == "hidden" and f.layers == []  # one press hides it and its reply
+    f = FakeSkydive(monkeypatch, "typing", unfocused=True)
+    assert skydive.end_session("minimize_verified") == "minimize" and f.keys == [MIN, MIN]
+    f = FakeSkydive(monkeypatch, "typing", unfocused=True)
+    real = f.press
+
+    def press(key, flags=0):
+        real(key, flags)
+        f.layers = [105]  # Skydive started acting again: still up, but busy
+    monkeypatch.setattr(skydive, "_press", press)
+    assert skydive.end_session("minimize_verified") == "busy" and f.keys == [MIN]
+
+
+def test_no_accessibility_never_presses_control_space(monkeypatch, fast_clock):
+    check = skydive._check_accessibility
+    f = FakeSkydive(monkeypatch, "hidden")
+    monkeypatch.setattr(skydive, "_check_accessibility", check)
+    monkeypatch.setattr(skydive, "AXIsProcessTrusted", lambda: False)
+    monkeypatch.setattr(skydive, "_ax_roots", lambda: [])  # untrusted: AX shows no windows
+    monkeypatch.setattr(skydive, "is_visible", REAL_IS_VISIBLE)
+    assert not skydive.is_visible()
+    with pytest.raises(PermissionError):
+        skydive.open()
+    for action in ("minimize", "minimize_verified"):
+        assert skydive.end_session(action) == "no_accessibility"
+    assert f.keys == []
+
+
 def test_end_session_hidden_but_replayd_quits(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "muted")
     real = f.press
@@ -531,6 +619,12 @@ def test_probe_finishes_log_on_ctrl_c(probe, monkeypatch, tmp_path):
 def test_probe_submit_does_not_wait_and_logs_the_field(probe, monkeypatch, fast_clock):
     FakeSkydive(monkeypatch, "typing")
     monkeypatch.setattr(skydive, "busy", lambda: pytest.fail("submit waited on busy()"))
+    real_cleanup = probe.cleanup
+
+    def cleanup():  # cleanup's hide may check busy() before it presses
+        monkeypatch.setattr(skydive, "busy", lambda: False)
+        real_cleanup()
+    monkeypatch.setattr(probe, "cleanup", cleanup)
     monkeypatch.setattr(probe, "calc_running", lambda: False)
     assert probe.run(["--auto", "--steps", "d"]) == 0
     sm = probe.summary

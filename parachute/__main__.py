@@ -14,6 +14,7 @@ from parachute.ledger import Ledger, report
 from parachute.wake import WakeSpotter, parse_command
 
 POLL_S = 1.0
+END_RETRIES = 12  # end_session "busy" (Skydive ignores Control+Space while busy): retry each poll, then give up
 AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessibility, "
            "for the app parachute runs in (e.g. Terminal).")
 
@@ -24,8 +25,11 @@ def _chime() -> None:
 
 class Controller:
     """IDLE until a command opens Skydive (ACTIVE). The session ends on "Computah, stop", on shutdown, when
-    Skydive is done ('Working' gone for done_grace_s), or when it never showed 'Working' for idle_timeout_s
-    after the command (trivial answers never do). While Skydive works, time never ends the session.
+    Skydive is done (not busy for done_grace_s after it was busy), or when it never looked busy for
+    idle_timeout_s after the command (trivial answers never do). While Skydive works, time never ends the session.
+    If an answer or question is drawn on screen when it's done, the panel stays up reply_linger_s first (less if
+    the overlay goes; a wake word cancels it). If end_session reports "busy", the session stays ACTIVE and the
+    end is retried each poll, at most END_RETRIES times; then session_end is logged with end_step "busy".
 
     Every POLL_S it also polls Skydive's mic: counts listening seconds and runs the guard. Skydive errors are
     logged and never stop the daemon.
@@ -37,7 +41,9 @@ class Controller:
         now = clock()
         self.active = False
         self.session_start = self.last_command = self.last_busy = 0.0
-        self.busy_seen = False  # 'Working' seen since the last command
+        self.busy_seen = False  # Skydive looked busy since the last command
+        self.linger_until = self.pending_end = None  # reply linger deadline; end reason waiting on a busy Skydive
+        self.end_tries = 0
         self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
         self.mic_s_session = self.mic_s_outside = 0.0
@@ -66,6 +72,7 @@ class Controller:
     def _on_wake(self) -> None:
         w = self.cfg.wake
         self.ledger.log("wake")
+        self.linger_until = None  # never hide the reply while the user may be answering it
         warm = warm_at = None
         if self.cfg.skydive.prewarm and not self.active and not self.sky.is_visible():
             self._flush_mic()
@@ -112,7 +119,7 @@ class Controller:
             if self.active or warm:
                 self._end("error")
             return
-        self.last_command, self.busy_seen = self.clock(), False
+        self.last_command, self.busy_seen, self.pending_end, self.end_tries = self.clock(), False, None, 0
         self.ledger.log("command", text=cmd, latency_s=round(self.last_command - self.heard_at, 2))
 
     def _prewarm(self) -> None:
@@ -139,10 +146,15 @@ class Controller:
 
     def _end(self, reason: str) -> None:
         step = self._end_session()
+        if step == "busy" and reason != "exit" and self.end_tries < END_RETRIES:
+            self.pending_end, self.end_tries = reason, self.end_tries + 1  # nothing was pressed: retry next poll
+            return
         open_s = self.clock() - self.session_start if self.active else 0.0
         self.ledger.log("session_end", open_s=round(open_s, 1), skydive_mic_s=round(self.mic_s_session, 1),
                         end_reason=reason, end_step=step)
         self.active, self.mic_s_session = False, 0.0
+        self.linger_until = self.pending_end = None
+        self.end_tries = 0
 
     def _flush_mic(self) -> None:
         """Log Skydive listening that happened outside our sessions (e.g. opened by hand)."""
@@ -168,13 +180,20 @@ class Controller:
         self.mic_on, self.we_muted = on, False
         busy = (self.active or on) and self.sky.busy()  # skip the AX walk when nothing can be happening
         if busy:
-            self.busy_seen, self.last_busy = True, now
+            self.busy_seen, self.last_busy, self.linger_until = True, now, None
         sd = self.cfg.skydive
+        if self.pending_end:
+            return self._end(self.pending_end)
         if self.active and not busy:
-            if self.busy_seen and now - self.last_busy >= sd.done_grace_s:
-                return self._end("done")
-            if not self.busy_seen and now - self.last_command >= sd.idle_timeout_s:
-                return self._end("idle")
+            done = ("done" if self.busy_seen and now - self.last_busy >= sd.done_grace_s else
+                    "idle" if not self.busy_seen and now - self.last_command >= sd.idle_timeout_s else None)
+            if done:
+                reply = self.sky.reply_on_screen()
+                if reply and self.linger_until is None:
+                    self.linger_until = now + sd.reply_linger_s
+                    self.ledger.log("linger", s=sd.reply_linger_s)
+                if not reply or now >= self.linger_until:
+                    return self._end(done)
         g = self.cfg.guard
         # Listening while Skydive works costs nothing extra and keeps voice redirects, so never mute then.
         # max(.., last_guard): wait a full silent period between presses so the guard can't flip-flop.
@@ -206,7 +225,7 @@ def _prewarm_wasted(path: str, now: float | None = None) -> dict[str, int]:
 class DryRun:
     """Wraps the skydive module: reads pass through, actions are printed instead of performed."""
 
-    READS = {"is_running", "is_visible", "mic_active", "busy", "state"}
+    READS = {"is_running", "is_visible", "mic_active", "busy", "state", "reply_on_screen"}
     RESULTS = {"ensure_typing": True, "ensure_voice": True, "end_session": "dry-run"}
 
     def __getattr__(self, name):
