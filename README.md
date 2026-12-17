@@ -65,7 +65,22 @@ Every event goes to `~/.parachute/ledger.jsonl`. To see the totals:
 uv run parachute report
 ```
 
-This prints, for today and the last 7 days: sessions, minutes Skydive was open, minutes Skydive was listening (inside and outside parachute's sessions), guard interventions and false triggers.
+This prints, for today and the last 7 days: sessions, minutes Skydive was open, minutes Skydive was listening (inside and outside parachute's sessions), guard interventions, false triggers, and prewarms that were wasted (Skydive opened for a false trigger).
+
+## Recommended Skydive settings
+
+In Skydive's settings:
+
+- **Model speed: Default.** Fastest costs about 10x as much per minute (about 500 credits a minute, against 50 at Default).
+- **Action speed: try Fast.** Shorter tasks mean fewer billed seconds. Switch back if it starts making mistakes.
+- **Custom instructions** (Skydive settings → Custom instructions → Edit), paste exactly:
+
+  > When you've finished a task, stop listening. I'll wake you when I need you again.
+
+Two parachute options in `config.toml`:
+
+- `prewarm` (`[skydive]`, off by default until the focus guard lands): opens Skydive in Typing mode while Whisper transcribes, so the command is sent sooner. If the transcript turns out to be a false trigger or "stop", parachute closes Skydive again and logs `prewarm_wasted`, which `parachute report` counts.
+- `app_vocab` (`[stt]`, on by default): adds the names of the apps in `/Applications` and `~/Applications` to Whisper's prompt, so it can spell unusual app names. On the built-in accent test it raised the word error rate from 1.5% to 4.1% (Whisper copies the list's Title Case and runs words together, e.g. "OpenSafari"), so set `app_vocab = false` unless Whisper keeps mishearing one of your apps.
 
 ## Changing the wake word
 

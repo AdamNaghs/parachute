@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 
 import numpy as np
@@ -53,9 +54,10 @@ class Vad:
 
 class Stt:
     def __init__(self):
-        self.texts = []
+        self.texts, self.seen, self.sky = [], [], None
 
     def transcribe(self, audio):
+        self.seen.append(names(self.sky))  # Skydive calls made before this transcript was ready
         return self.texts.pop(0)
 
 
@@ -72,7 +74,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "record_utterance", lambda *a: BLOCK)
     monkeypatch.setattr(m, "parse_command", fake_parse)
     cfg = Config()
+    cfg.skydive.prewarm = False  # tests below the prewarm section cover the plain flow
     clock, sky, spotter, stt = Clock(), Sky(), Spotter(), Stt()
+    stt.sky = sky
     path = tmp_path / "ledger.jsonl"
     chimes = []
     ctl = m.Controller(cfg, None, spotter, Vad(), stt, sky, Ledger(str(path), now=time.time), clock,
@@ -99,6 +103,7 @@ def names(sky):
 def test_command_opens_types_and_logs(env):
     env.say("Computah, open Safari")
     assert env.sky.calls == [("open",), ("ensure_typing",), ("send_command", "open Safari")]
+    assert env.stt.seen == [[]]  # prewarm off: nothing opens until the transcript is ready
     assert env.ctl.active
     ev = env.events()
     assert [e["event"] for e in ev] == ["wake", "command"]
@@ -255,3 +260,65 @@ def test_own_mute_is_not_self_mute(env):
     env.sky.mic = False
     poll(env, 2)
     assert "self_mute" not in [e["event"] for e in env.events()]
+
+
+# --- prewarm: open Skydive (Typing) while Whisper transcribes
+
+
+@pytest.fixture
+def warm(env):
+    env.cfg.skydive.prewarm = True
+    opened = threading.Event()
+    env.sky.open = lambda: env.sky.calls.append(("open",)) or opened.set()
+    transcribe = env.stt.transcribe
+
+    def slow_transcribe(audio):  # returns only once the prewarm thread has opened Skydive
+        assert opened.wait(2), "open() did not run while transcribing"
+        return transcribe(audio)
+    env.stt.transcribe = slow_transcribe
+    return env
+
+
+def test_prewarm_overlaps_transcription(warm):
+    warm.say("Computah, open Safari")
+    assert warm.stt.seen[0][:1] == ["open"]
+    assert names(warm.sky) == ["open", "ensure_typing", "send_command"]  # no second ensure_typing
+    assert warm.ctl.active and [e["event"] for e in warm.events()] == ["wake", "command"]
+
+
+@pytest.mark.parametrize("text", ["hey there", "Computah stop"])
+def test_prewarm_wasted_on_false_trigger_or_stop(warm, text):
+    warm.stt.texts.append(text)
+    warm.spotter.fire = True
+    real = warm.stt.transcribe
+    warm.stt.transcribe = lambda a: (setattr(warm.clock, "t", warm.clock.t + 1.5), real(a))[1]
+    warm.ctl.on_block(BLOCK)
+    assert names(warm.sky) == ["open", "ensure_typing", "end_session"]
+    assert not warm.ctl.active
+    ev = warm.events()[-1]
+    assert ev["event"] == "prewarm_wasted" and ev["open_s"] == 1.5 and ev["end_step"] == "minimize"
+
+
+def test_prewarm_skipped_when_session_open(warm):
+    warm.say("Computah, open Safari")
+    warm.say("Computah, go to apple.com")
+    assert names(warm.sky)[3:] == ["ensure_typing", "send_command"]
+
+
+def test_prewarm_error_propagates(env):
+    env.cfg.skydive.prewarm = True
+
+    def boom():
+        raise RuntimeError("no accessibility")
+    env.sky.open = boom
+    with pytest.raises(RuntimeError, match="no accessibility"):
+        env.say("Computah, open Safari")
+    assert "send_command" not in names(env.sky)
+
+
+def test_cli_report_counts_prewarm_wasted(tmp_path, capsys):
+    led = tmp_path / "l.jsonl"
+    led.write_text(json.dumps({"ts": time.time(), "event": "prewarm_wasted", "open_s": 1.2}) + "\n")
+    (tmp_path / "c.toml").write_text(f'[log]\nledger = "{led}"\n')
+    m.main(["report", "--config", str(tmp_path / "c.toml")])
+    assert "0 false triggers, 1 prewarm wasted" in capsys.readouterr().out

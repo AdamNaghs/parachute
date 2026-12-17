@@ -27,3 +27,22 @@ def test_transcribes_command():
     assert text == text.strip()
     for word in ("open", "safari", "apple.com"):
         assert word in text
+
+
+def test_prompt_appends_app_names(tmp_path, monkeypatch):
+    import parachute.stt as stt
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d, apps in ((a, ["Safari", "Brave Browser"]), (b, ["Brave Browser", "Zed"])):
+        for app in apps:
+            (d / f"{app}.app").mkdir(parents=True)
+    (a / "notes.txt").touch()
+    (a / ".Hidden.app").mkdir()
+    (a / "Sub").mkdir()
+    (a / "Sub" / "Nested.app").mkdir()  # only apps directly in the folder count
+    monkeypatch.setattr(stt, "APP_DIRS", (str(a), str(b)))
+    cfg = Stt(initial_prompt="Computah.")
+    assert stt.build_prompt(cfg) == "Computah. Brave Browser, Safari, Zed"
+    assert stt.build_prompt(Stt(initial_prompt="Computah.", app_vocab=False)) == "Computah."
+    monkeypatch.setattr(stt, "PROMPT_CAP_TOKENS", stt._tokens("Computah. Brave Browser, Safari"))
+    assert stt.build_prompt(cfg) == "Computah. Brave Browser, Safari"

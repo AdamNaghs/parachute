@@ -1,7 +1,11 @@
 """Entry point, state machine, usage guard and usage ledger. OWNER: task T4."""
 import argparse
+import json
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from pathlib import Path
 
 from parachute import config, skydive
 from parachute.audio import Mic, Vad, record_utterance
@@ -30,6 +34,7 @@ class Controller:
         self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
         self.mic_s_session = self.mic_s_outside = 0.0
+        self.pool = ThreadPoolExecutor(1)  # prewarm: opens Skydive while Whisper transcribes
 
     def on_block(self, block) -> None:
         if self.vad.is_speech(block):
@@ -56,16 +61,24 @@ class Controller:
     def _on_wake(self) -> None:
         w = self.cfg.wake
         self.ledger.log("wake")
+        warm = warm_at = None
+        if self.cfg.skydive.prewarm and not self.active and not self.sky.is_visible():
+            self._flush_mic()
+            warm, warm_at = self.pool.submit(self._prewarm), self.clock()
         text = self._listen()
         parsed = parse_command(text, w)
         if parsed and parsed[0] == "wake":  # bare "Computah": chime, then the next utterance is the command
             self.chime()
             text = self._listen()
             parsed = parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
+        if warm:
+            warm.result()  # re-raises a prewarm error here
         if parsed is None or parsed[0] == "wake":
             self.ledger.log("false_trigger", text=text)
-            return
+            return self._waste(warm_at)
         kind, cmd = parsed
+        if kind == "stop" and warm:  # nothing was open before the prewarm: no task to stop
+            return self._waste(warm_at)
         if kind == "stop":
             if not self.active and not self.sky.is_visible():  # nothing to stop; Esc would hit the front app
                 self.ledger.log("stop_ignored")
@@ -74,14 +87,26 @@ class Controller:
             self._end("stop")
             return
         if not self.active:
-            self._flush_mic()
-            self.sky.open()
-            self.active, self.session_start = True, self.clock()
-        self.sky.ensure_typing()
+            if not warm:
+                self._flush_mic()
+                self.sky.open()
+            self.active, self.session_start = True, warm_at or self.clock()
+        if not warm:
+            self.sky.ensure_typing()
         self.we_muted = True
         self.sky.send_command(cmd)
         self.last_command = self.clock()
         self.ledger.log("command", text=cmd, latency_s=round(self.last_command - self.heard_at, 2))
+
+    def _prewarm(self) -> None:
+        self.sky.open()
+        self.sky.ensure_typing()
+
+    def _waste(self, warm_at: float | None) -> None:
+        """Close a prewarmed Skydive that got no command; log what the false trigger cost."""
+        if warm_at is not None:
+            step = self.sky.end_session(self.cfg.skydive.end_action)
+            self.ledger.log("prewarm_wasted", open_s=round(self.clock() - warm_at, 1), end_step=step)
 
     def _end(self, reason: str) -> None:
         step = self.sky.end_session(self.cfg.skydive.end_action)
@@ -120,6 +145,19 @@ class Controller:
             self.ledger.log("guard", mic_on_s=round(now - self.mic_on_since, 1))
 
 
+def _prewarm_wasted(path: str, now: float | None = None) -> dict[str, int]:
+    """prewarm_wasted counts for 'today' and 'last 7 days', the same periods as ledger.report."""
+    now = time.time() if now is None else now
+    out = {"today": 0, "last 7 days": 0}
+    path = Path(path).expanduser()
+    for line in path.read_text().splitlines() if path.exists() else []:
+        e = json.loads(line)
+        if e["event"] == "prewarm_wasted":
+            out["last 7 days"] += now - e["ts"] < 7 * 86400
+            out["today"] += date.fromtimestamp(e["ts"]) == date.fromtimestamp(now)
+    return out
+
+
 class DryRun:
     """Wraps the skydive module: reads pass through, actions are printed instead of performed."""
 
@@ -146,10 +184,11 @@ def main(argv: list[str] | None = None) -> None:
     cfg = config.load(args.config)
 
     if args.cmd == "report":
+        wasted = _prewarm_wasted(cfg.log.ledger)
         for period, s in report(cfg.log.ledger).items():
             print(f"{period}: {s['sessions']} sessions, {s['open_min']:.1f} min Skydive open, "
                   f"{s['listen_min']:.1f} min Skydive listening, {s['guard']} guard interventions, "
-                  f"{s['false_triggers']} false triggers")
+                  f"{s['false_triggers']} false triggers, {wasted[period]} prewarm wasted")
         return
 
     from parachute.stt import Transcriber  # lazy: loads MLX, not needed for `report`
