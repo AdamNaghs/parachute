@@ -96,8 +96,8 @@ def test_a_new_speech_model_saves_then_restarts_and_the_same_one_does_nothing():
     ctl = FakeController()
     menubar.set_model(ctl, ctl.cfg.stt.model)
     assert ctl.calls == [] and not settings.PATH.exists()
-    menubar.set_model(ctl, "mlx-community/parakeet-tdt-0.6b-v3")
-    assert ctl.calls == [("apply", {"stt.model": "mlx-community/parakeet-tdt-0.6b-v3"}), ("restart",)]
+    menubar.set_model(ctl, "mlx-community/whisper-large-v3-turbo")  # Parakeet is the default (S1d)
+    assert ctl.calls == [("apply", {"stt.model": "mlx-community/whisper-large-v3-turbo"}), ("restart",)]
 
 
 @pytest.mark.parametrize("left, needs, row", [
@@ -311,7 +311,7 @@ def test_setup_needed_ranks_below_stopped_and_above_everything_else(status, titl
 def test_nothing_missing_leaves_the_status_line_alone(tmp_path):
     ctl = FakeController()
     v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW, FakeSetup())
-    assert v["status"] == ("Listening for “computah”", "Voice delivery · Whisper large-v3-turbo", "green")
+    assert v["status"] == ("Listening for “computah”", "Voice delivery · Parakeet v3", "green")
     assert v["setup"] is None and v["today"].startswith("Today\t0\t")
 
 
