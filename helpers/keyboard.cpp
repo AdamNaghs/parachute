@@ -12,6 +12,7 @@
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <csignal>
 #include <cstdio>
@@ -33,6 +34,7 @@ using pqrs::hid::usage::value_t;
 constexpr size_t max_text = 500;
 constexpr size_t max_line = 5 + max_text;  // "TYPE " + text, without '\n'; longer lines are refused untyped
 constexpr auto key_gap = std::chrono::milliseconds(12);  // spacing the prototype proved in Skydive
+constexpr auto request_timeout = std::chrono::seconds(5);  // to receive one whole request line; typing not counted
 
 struct key {
   value_t usage;
@@ -97,6 +99,8 @@ static std::unique_ptr<vhid::client> client;
 // -1 unknown, 0 false, 1 true. Written on the dispatcher thread, read on the main thread.
 static std::atomic<int> daemon_connected{-1}, driver_activated{-1}, driver_connected{-1},
     version_mismatched{-1}, keyboard_ready{-1};
+// True once this connection to Karabiner's daemon has asked for our keyboard; only .closed clears it.
+static std::atomic<bool> keyboard_requested{false};
 
 static void note(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void note(const char* fmt, ...) {
@@ -169,6 +173,7 @@ static std::string handle(const std::string& line) {
     } else {
       for (unsigned char c : text) {
         if (stop_requested) return "ERR stopping";
+        if (auto reason = not_ready_reason(); !reason.empty()) return "ERR " + reason;  // stop at the first loss
         press(*key_for(c));
       }
     }
@@ -188,12 +193,16 @@ static bool wait_readable(int fd) {
 }
 
 static void serve(int cfd) {
+  timeval send_timeout{2, 0};  // a client that never reads its reply can't block the daemon
+  setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof send_timeout);
   std::string buf;
   char chunk[1024];
+  // A stalled or trickling client gets request_timeout per line in total, then is closed with nothing typed.
+  auto deadline = std::chrono::steady_clock::now() + request_timeout;
   for (;;) {
-    // parachute/keyboard.py sends one request per connection; the timeout stops a stalled client blocking others.
+    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
     pollfd p{cfd, POLLIN, 0};
-    if (stop_requested || poll(&p, 1, 5000) <= 0) return;
+    if (stop_requested || left.count() <= 0 || poll(&p, 1, int(left.count())) <= 0) return;
     ssize_t n = read(cfd, chunk, sizeof chunk);
     if (n <= 0) return;  // EOF or error: a partial line is dropped, nothing typed
     buf.append(chunk, size_t(n));
@@ -202,6 +211,7 @@ static void serve(int cfd) {
       auto reply = handle(buf.substr(0, nl)) + "\n";
       buf.erase(0, nl + 1);
       if (write(cfd, reply.data(), reply.size()) != ssize_t(reply.size())) return;
+      deadline = std::chrono::steady_clock::now() + request_timeout;
     }
     if (buf.size() > max_line) {
       note("request line too long; closing");
@@ -210,6 +220,25 @@ static void serve(int cfd) {
       return;
     }
   }
+}
+
+// The socket's directory must be root-owned and not group/world-writable, and any existing entry must be a socket,
+// so --socket can't make root unlink, chown or chmod something it shouldn't.
+static bool socket_path_safe(const std::string& path) {
+  auto slash = path.rfind('/');
+  std::string parent = slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash);
+  struct stat st;
+  // Group write is allowed only for wheel (0) and daemon (1), whose only member is root: /var/run is root:daemon 0775.
+  if (lstat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & S_IWOTH) ||
+      ((st.st_mode & S_IWGRP) && st.st_gid > 1)) {
+    note("refusing socket dir %s: must be a root-owned directory, not world- or user-group-writable", parent.c_str());
+    return false;
+  }
+  if (lstat(path.c_str(), &st) == 0 && !S_ISSOCK(st.st_mode)) {
+    note("refusing %s: exists and is not a socket (symlink or file)", path.c_str());
+    return false;
+  }
+  return true;
 }
 
 static int listen_on(const char* path, uid_t uid) {
@@ -239,6 +268,7 @@ static int daemon_mode(const char* path, uid_t uid) {
     note("must run as root (Karabiner's daemon socket is root-only)");
     return 2;
   }
+  if (!socket_path_safe(path)) return 2;
   int lfd = listen_on(path, uid);
   if (lfd < 0) return 1;
 
@@ -248,19 +278,31 @@ static int daemon_mode(const char* path, uid_t uid) {
       .warning_reported = [](const std::string& m) { note("warning %s", m.c_str()); },
       .connected = [] {
         set_state(daemon_connected, true, "daemon_connected");
-        // The only keyboard creation: once per connection to Karabiner's daemon (again only if that daemon
-        // restarted, which took the keyboard with it). Each new device can pop Keyboard Setup Assistant.
-        initialize_keyboard();
+        // The only keyboard creation: once per connection to Karabiner's daemon (again only after .closed, i.e.
+        // that daemon restarted and took the keyboard with it). Each new device can pop Keyboard Setup Assistant.
+        if (!keyboard_requested.exchange(true)) initialize_keyboard();
       },
       .connect_failed = [](auto&&) { set_state(daemon_connected, false, "daemon_connected"); },
       .closed = [] {
         set_state(daemon_connected, false, "daemon_connected");
+        set_state(keyboard_ready, false, "virtual_hid_keyboard_ready");
         driver_activated = driver_connected = version_mismatched = -1;
+        keyboard_requested = false;
       },
       .error_occurred = [](const auto& e) { note("error %s", e.message().c_str()); },
-      .driver_activated = [](bool v) { set_state(driver_activated, v, "driver_activated"); },
-      .driver_connected = [](bool v) { set_state(driver_connected, v, "driver_connected"); },
-      .driver_version_mismatched = [](bool v) { set_state(version_mismatched, v, "driver_version_mismatched"); },
+      // A driver problem drops readiness until the daemon itself reports the keyboard ready again.
+      .driver_activated = [](bool v) {
+        set_state(driver_activated, v, "driver_activated");
+        if (!v) set_state(keyboard_ready, false, "virtual_hid_keyboard_ready");
+      },
+      .driver_connected = [](bool v) {
+        set_state(driver_connected, v, "driver_connected");
+        if (!v) set_state(keyboard_ready, false, "virtual_hid_keyboard_ready");
+      },
+      .driver_version_mismatched = [](bool v) {
+        set_state(version_mismatched, v, "driver_version_mismatched");
+        if (v) set_state(keyboard_ready, false, "virtual_hid_keyboard_ready");
+      },
       .virtual_hid_keyboard_ready = [](bool v) { set_state(keyboard_ready, v, "virtual_hid_keyboard_ready"); },
   });
   client->async_start();
@@ -314,6 +356,10 @@ int main(int argc, char** argv) {
   if (ok && map_text) return map_mode(*map_text);
   if (!ok || !uid) {
     std::fprintf(stderr, "usage: parachute-keyboard --uid N [--socket PATH] | --map TEXT\n");
+    return 2;
+  }
+  if (*uid == 0) {
+    std::fprintf(stderr, "refusing --uid 0: the helper serves one ordinary user account, never root\n");
     return 2;
   }
   struct sigaction sa{};

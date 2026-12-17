@@ -18,6 +18,8 @@ if [ ! -d "$SRC" ]; then
   mv "$SRC.tmp" "$SRC"
 fi
 [ "$(git -C "$SRC" rev-parse HEAD)" = "$SHA" ] || { echo "$SRC is not commit $SHA; delete it and re-run" >&2; exit 1; }
+# Build outputs go to helpers/bin/, never into $SRC, so any change there means the pinned sources were altered.
+[ -z "$(git -C "$SRC" status --porcelain)" ] || { echo "$SRC has local changes; delete it and re-run" >&2; exit 1; }
 
 mkdir -p helpers/bin
 # The pool shim is manual-retain-release Objective-C; it fails to build inside the C++23 compile.
