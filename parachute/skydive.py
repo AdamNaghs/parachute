@@ -67,7 +67,7 @@ NEVER_PRESS = (STOP_SKYDIVE, DISMISS, STOP_AND_HIDE)  # _press_named refuses the
 assert not any("unmute" in x or x in NEVER_PRESS + (SPEAK, UNMUTE) for x in STOP_LISTENING)
 REPLAYD = "com.apple.replayd"
 on_press = None  # optional callback(label) for every label this module presses; the probe logs with it
-last_send = {"focus_retry": False, "clipboard_restore_failed": False}  # the last send_command; no text
+last_send = {"focus_retry": False, "paste_fallback": False, "clipboard_restore_failed": False}  # last send; no text
 
 
 def _wait(pred, timeout_s: float, step_s: float = 0.1) -> bool:
@@ -353,10 +353,12 @@ def send_command(text: str) -> None:
     misses (a visible panel left unfocused), one Control+Space focuses the panel (or hides it: then open() brings
     it back focused) and the first char is retried once. Never presses while Skydive is busy. Only then does the
     rest go on the clipboard (this Mac only, marked transient) and get pasted with Command-V, so a command is never
-    pasted into the wrong app; the user's clipboard is put back afterwards. The field must then match exactly, or
-    this raises RuntimeError without pressing Return. Error messages never contain the command text.
+    pasted into the wrong app; the user's clipboard is put back afterwards. If the clipboard holds something that
+    can't be read back (so couldn't be restored), it is left alone and the rest is typed instead. The field must
+    then match exactly, or this raises RuntimeError without pressing Return. Error messages never contain the
+    command text.
     """
-    last_send.update(focus_retry=False, clipboard_restore_failed=False)
+    last_send.update(focus_retry=False, paste_fallback=False, clipboard_restore_failed=False)
     text = keyboard.normalize(text)
     if not text:
         raise RuntimeError("command is empty after converting it to plain ASCII")
@@ -378,10 +380,14 @@ def send_command(text: str) -> None:
                 # shortcut: Command-V goes out at the US V-key position; on other layouts the exact match catches it
                 keyboard.key("paste")
                 matched = _wait(lambda: _field_text() == text, 1.5)  # still holding: Skydive reads it on Command-V
+        except clipboard.Unreadable:  # raised before any clipboard write: type instead (~12 ms/char)
+            last_send["paste_fallback"] = True
+            keyboard.type_text(text[1:])
+            matched = _wait(lambda: _field_text() == text, 1.5)
         finally:
             last_send["clipboard_restore_failed"] = clipboard.restore_failed
         if not matched:
-            raise RuntimeError(f"pasted command ({len(text)} chars) didn't match Skydive's field; not submitted")
+            raise RuntimeError(f"command ({len(text)} chars) didn't match Skydive's field; not submitted")
     keyboard.key("return")
 
 

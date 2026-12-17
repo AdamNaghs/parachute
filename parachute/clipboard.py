@@ -11,6 +11,11 @@ MARKERS = ("org.nspasteboard.TransientType", "org.nspasteboard.ConcealedType")
 restore_failed = False  # set by the last holding(): putting the user's clipboard back raised
 
 
+class Unreadable(Exception):
+    """Part of the user's clipboard can't be read back (e.g. promised data), so it couldn't be restored.
+    Raised by holding() before anything is written: the clipboard is untouched."""
+
+
 def _pasteboard():
     """The only way this module reaches the user's clipboard (tests swap it for a fake)."""
     return NSPasteboard.generalPasteboard()
@@ -20,15 +25,17 @@ def _pasteboard():
 def holding(text: str):
     """Put `text` on the clipboard for the block. Afterwards restore what was there, but only if nobody wrote to
     the clipboard meanwhile (never clobber a copy the user made). A restore error sets `restore_failed` and never
-    masks the block's own exception. Nothing saved (empty, or the save failed) -> the clipboard is just cleared."""
+    masks the block's own exception. An empty clipboard is just cleared afterwards. Raises Unreadable, before
+    writing anything, if any type on it can't be read back: never lose the user's clipboard data."""
     global restore_failed
     restore_failed = False
     pb = _pasteboard()
-    try:  # best effort: every type of every item, as raw data
-        saved = [{str(t): d for t in item.types() if (d := item.dataForType_(t)) is not None}
-                 for item in pb.pasteboardItems() or []]
+    try:  # every type of every item, as raw data
+        saved = [{str(t): item.dataForType_(t) for t in item.types()} for item in pb.pasteboardItems() or []]
     except Exception:
-        saved = []
+        raise Unreadable() from None
+    if any(d is None for item in saved for d in item.values()):
+        raise Unreadable()
     ours = None
     try:
         pb.prepareForNewContentsWithOptions_(NSPasteboardContentsCurrentHostOnly)  # also clears it

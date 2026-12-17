@@ -23,7 +23,7 @@ class Sky:
     def __init__(self):
         self.calls, self.mic, self.visible, self.working, self.busy_reads = [], False, False, False, 0
         self.reply, self.end_step = False, "minimize"  # reply: Skydive's answer overlay is on screen
-        self.last_send = {"focus_retry": False, "clipboard_restore_failed": False}
+        self.last_send = {"focus_retry": False, "paste_fallback": False, "clipboard_restore_failed": False}
 
     def mic_active(self):
         return self.mic
@@ -143,6 +143,7 @@ def test_command_event_times_each_step(env):
     env.say("Computah, go to apple.com")  # already open: no open step
     ev = env.events()[-1]
     assert (ev["open_s"], ev["type_s"], ev["focus_retry"], ev["clipboard_restore_failed"]) == (0.0, 0.5, False, False)
+    assert ev["paste_fallback"] is False
     assert [k for k, v in ev.items() if isinstance(v, str)] == ["event", "text"]  # the only text stays "text"
 
 

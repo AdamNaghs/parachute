@@ -303,7 +303,7 @@ def test_send_command_types_first_char_then_pastes(monkeypatch, fast_clock):
     skydive.send_command("open Safari")
     assert f.keys == [CLEAR, ("type", "o")] + PASTE + ["clipboard_restore", ("key", "return")]
     assert f.value == "open Safari" and f.pb.text() == "the user's copy"
-    assert skydive.last_send == {"focus_retry": False, "clipboard_restore_failed": False}
+    assert skydive.last_send == {"focus_retry": False, "paste_fallback": False, "clipboard_restore_failed": False}
     f.keys.clear()
     f.value = None
     skydive.send_command(" \u201ccaf\u00e9\u201d\n\U0001F680 ")  # normalized to plain ASCII first
@@ -312,6 +312,21 @@ def test_send_command_types_first_char_then_pastes(monkeypatch, fast_clock):
     f.value = None
     skydive.send_command("x")  # one char: nothing to paste, the clipboard is untouched
     assert f.keys == [CLEAR, ("type", "x"), ("key", "return")]
+
+
+def test_send_command_types_the_rest_when_the_clipboard_is_unreadable(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    f.pb.seed({"public.utf8-plain-text": b"the user's copy", "com.example.promised": None})
+    count = f.pb.changeCount()
+    skydive.send_command("open Safari")
+    assert f.keys == [CLEAR, ("type", "o"), ("type", "pen Safari"), ("key", "return")]  # no clipboard calls
+    assert f.pb.changeCount() == count and f.pb.options == [] and f.value == "open Safari"
+    assert skydive.last_send["paste_fallback"] and not skydive.last_send["clipboard_restore_failed"]
+    f.keys.clear()
+    f.value = None
+    f.pb.seed({"public.utf8-plain-text": b"the user's copy"})  # readable again: paste
+    skydive.send_command("open Safari")
+    assert ("key", "paste") in f.keys and not skydive.last_send["paste_fallback"]
 
 
 def test_send_command_paste_mismatch_restores_and_never_returns(monkeypatch, fast_clock):

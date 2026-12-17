@@ -52,7 +52,16 @@ def test_holding_clears_when_nothing_was_saved(fake_pasteboard):
     with clipboard.holding("x"):
         pass
     assert fake_pasteboard.items == [] and fake_pasteboard.log[-1] == "clipboard_clear"
-    fake_pasteboard.pasteboardItems = lambda: 1 / 0  # the save itself fails: still never leaves our text behind
-    with clipboard.holding("x"):
-        pass
-    assert fake_pasteboard.items == []
+
+
+@pytest.mark.parametrize("unreadable", ["promised_type", "save_raises"])
+def test_holding_refuses_an_unreadable_clipboard_before_any_write(fake_pasteboard, unreadable):
+    fake_pasteboard.seed({STR: b"user's copy", "com.example.promised": None})  # dataForType_ -> None
+    if unreadable == "save_raises":
+        fake_pasteboard.seed({STR: b"user's copy"})
+        fake_pasteboard.pasteboardItems = lambda: 1 / 0
+    before = (fake_pasteboard.changeCount(), [dict(i.data) for i in fake_pasteboard.items])
+    with pytest.raises(clipboard.Unreadable), clipboard.holding("x"):
+        pytest.fail("the block must not run")
+    assert (fake_pasteboard.changeCount(), [dict(i.data) for i in fake_pasteboard.items]) == before
+    assert fake_pasteboard.log == [] and fake_pasteboard.options == []  # no prepare, write, clear or restore
