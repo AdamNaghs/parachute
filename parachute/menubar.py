@@ -26,10 +26,16 @@ DEBUG_LOG = {True: "parachute: debug logging on (the log now records what you sa
 DELIVERY = {"voice": ("Voice", "Skydive hears your command. No install."),
             "text": ("Typed", "Parachute types it. Needs the keyboard helper."),
             "unsigned": ("Typed", "Parachute types it. Needs a signed build.")}  # disabled: no helper to install
-MODELS = {  # stt.model -> its label; the name before " (" is the short one the status row shows
-    "mlx-community/parakeet-tdt-0.6b-v3": "Parakeet v3 (faster)",
-    "mlx-community/whisper-large-v3-turbo": "Whisper large-v3-turbo (more languages)",
+MODELS = {  # every speech-model text, menu and Settings, in the order shown; the menu label before " (" is the short name
+    "mlx-community/parakeet-tdt-0.6b-v3": {
+        "menu": "Parakeet v3 (fastest)", "card": "Parakeet v3", "badge": "Default",
+        "line": "NVIDIA · about 3× faster, less accurate with strong accents", "chips": ("2.5 GB download", "1 GB memory"),
+        "language": "Parakeet picks the language by itself (English and 24 European languages)"},
+    "mlx-community/whisper-large-v3-turbo": {
+        "menu": "Whisper (most accurate)", "card": "Whisper large-v3-turbo", "badge": None,
+        "line": "OpenAI · most accurate, 99 languages", "chips": ("1.6 GB download", "1.8 GB memory"), "language": None},
 }
+MODEL_RESTARTS = "Changing the model restarts Parachute"
 SETUP_WHY = {"Accessibility": "Parachute can't open Skydive yet", "Microphone": "Parachute can't hear you yet",
              "": "Typed delivery needs the keyboard helper"}  # the setup-needed subtitle, for the first need
 SYMBOLS = {"paused": "pause", "delivery": "paperplane", "model": "waveform", "settings": "gearshape",
@@ -37,7 +43,7 @@ SYMBOLS = {"paused": "pause", "delivery": "paperplane", "model": "waveform", "se
 
 
 def model_name(model: str) -> str:
-    return MODELS[model].split(" (")[0] if model in MODELS else Path(model).name
+    return MODELS[model]["menu"].split(" (")[0] if model in MODELS else Path(model).name
 
 
 def _get(cfg, key: str):
@@ -142,11 +148,13 @@ def set_debug(ctl, on: bool) -> None:
     print(DEBUG_LOG[on], flush=True)
 
 
-def set_model(ctl, model: str) -> None:
-    """The speech model is loaded once, at startup: a new one restarts Parachute, whose status row then shows
-    "Downloading speech model…" or "Loading speech model…". The model already in use does nothing."""
+def set_model(ctl, model: str, restart) -> None:
+    """The speech model is loaded once, at startup (S1a): another one is saved, then `restart` (Restart Parachute's
+    own action) runs, and the new process's status row shows "Downloading speech model…" or "Loading…". The model
+    already in use does nothing."""
     if model != ctl.cfg.stt.model:
-        save_and_restart(ctl, {"stt.model": model})
+        change(ctl, "stt.model", model)
+        restart()
 
 
 def reset_settings(ctl, config_path) -> bool:
@@ -303,6 +311,14 @@ def _restart(ctl, setup, quit_) -> None:
         ctl.restart()
 
 
+def setup_tick(ctl, setup, quit_) -> None:
+    """Setup's part of every 1 s tick (main thread): a finished job's alert, Typed's switch after its install, and
+    setup.step()/do() (G3: without them the first-run window and the relaunch never happen)."""
+    _finished(setup)
+    _switch_when_installed(ctl, setup)
+    _guide(setup, quit_)
+
+
 def _guide(setup, quit_=None) -> None:
     """setup.step()'s next action (G3): "window" opens the setup window (setup.do does it); "relaunch" restarts
     Parachute for Accessibility, never while one of our alerts is up."""
@@ -407,13 +423,17 @@ def run_menubar(controller, config_path: str, setup) -> None:
     add(sub, "skydive.delivery=text", "", (lambda: choose_typed(ctl, setup)) if enabled else None)
     items["skydive.delivery=text"].setAttributedTitle_(_two_line(*typed))
     sub = submenu(menu, "model", "Speech Model")
-    for model, label in MODELS.items():
-        add(sub, f"stt.model={model}", label, lambda m=model: set_model(ctl, m))
+    def restart():  # Restart Parachute, also after a model change
+        _restart(ctl, setup, quit_)
+
+    for model, texts in MODELS.items():
+        add(sub, f"stt.model={model}", texts["menu"], lambda m=model: set_model(ctl, m, restart))
+    add(sub, "model_note", MODEL_RESTARTS)
     menu.addItem_(sep())
-    add(menu, "settings", "Settings…", lambda: settings_window.show(ctl, setup, config_path), ",")
+    add(menu, "settings", "Settings…", lambda: settings_window.show(ctl, setup, config_path, restart), ",")
     add(menu, "log", "Show Log", lambda: subprocess.Popen(["open", "-t", str(config.LOG)]))
     menu.addItem_(sep())
-    add(menu, "restart", "Restart Parachute", lambda: _restart(ctl, setup, quit_))
+    add(menu, "restart", "Restart Parachute", restart)
     add(menu, "quit", "Quit Parachute", quit_, "q")
 
     status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
@@ -440,9 +460,7 @@ def run_menubar(controller, config_path: str, setup) -> None:
             elif value is not None:
                 item.setAttributedTitle_(_table_row(value, key == "head"))
         settings_window.refresh()
-        _finished(setup)
-        _switch_when_installed(ctl, setup)
-        _guide(setup, quit_)
+        setup_tick(ctl, setup, quit_)
 
     target.refresh = refresh
     _run(refresh)

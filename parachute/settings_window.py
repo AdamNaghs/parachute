@@ -24,11 +24,8 @@ OPTIONS = {  # popup and segment choices: (setting value, label)
     "skydive.busy_wake": (("listen", "Turn on its mic (listen)"), ("queue", "Queue my command")),
     **{key: tuple((v, f"{v:g} s") for v in values) for key, values in settings.TIMINGS.items()},
 }
-MODEL_NOTES = {"mlx-community/parakeet-tdt-0.6b-v3": ("NVIDIA · smaller and faster", "0.6B · European languages"),
-               "mlx-community/whisper-large-v3-turbo": ("OpenAI · most languages", "0.8B · 99 languages")}
 DELIVERY_NOTE = ("Say “{word}”, wait for the chime, then speak. Skydive hears you directly and Parachute mutes it the "
                  "moment you stop. Typed needs the keyboard helper and bills a few seconds less.")
-LANGUAGE_NOTE = "Parakeet picks the language by itself."
 RESET = ("Reset all settings?", "Parachute forgets every change made in Settings and its menu and goes back to "
          "config.toml, which stays as it is.", "Reset")
 RESET_RESTART = ("Restart Parachute?", "The wake word and speech model from config.toml take effect after a restart.")
@@ -139,7 +136,7 @@ def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True) 
             "stt.initial_prompt": prompt_words(cfg.stt.initial_prompt),
             **({} if supports_language else {"stt.language": 1}),  # Parakeet: always "Automatic"
             "delivery_note": DELIVERY_NOTE.format(word=word[:1].upper() + word[1:]),
-            "language_note": "" if supports_language else LANGUAGE_NOTE,
+            "language_note": "" if supports_language else (menubar.MODELS.get(cfg.stt.model, {}).get("language") or ""),
             "week": week_bars(rep),
             "helper": helper_status(setup),
             "disabled": {key for key, off in (
@@ -221,8 +218,8 @@ def _symbol(name):
 
 
 class _Window:
-    def __init__(self, ctl, setup, config_path):
-        self.ctl, self.setup, self.config_path = ctl, setup, config_path
+    def __init__(self, ctl, setup, config_path, restart):
+        self.ctl, self.setup, self.config_path, self.restart = ctl, setup, config_path, restart
         self.controls, self.stats = {}, menubar.Stats(ctl.cfg.log.ledger)
         self.target = menubar._Target.alloc().init()
         self.target.actions = []
@@ -329,12 +326,16 @@ class _Window:
 
     def _models(self, key):
         cards = []
-        for model, (vendor, chips) in MODEL_NOTES.items():
-            radio = NSButton.radioButtonWithTitle_target_action_(menubar.model_name(model), None, None)
+        for model, texts in menubar.MODELS.items():
+            radio = NSButton.radioButtonWithTitle_target_action_(texts["card"], None, None)
             radio.setFont_(NSFont.boldSystemFontOfSize_(13))
-            self._bind(radio, lambda m=model: (menubar.set_model(self.ctl, m), self.sync()))
-            cards.append((radio, _box(_stack([radio, _label(vendor, 11, NSColor.secondaryLabelColor),
-                                              _label(chips, 11, NSColor.tertiaryLabelColor)], True, 3))))
+            self._bind(radio, lambda m=model: (menubar.set_model(self.ctl, m, self.restart), self.sync()))
+            top = _stack([radio] + ([_label(texts["badge"], 10, NSColor.systemBlueColor)] if texts["badge"] else []),
+                         False, 6)
+            line = _label(texts["line"], 11, NSColor.secondaryLabelColor, wrap=True)
+            line.setPreferredMaxLayoutWidth_(WIDTH / 2 - 60)  # half the row: two cards side by side
+            cards.append((radio, _box(_stack([top, line, _label(" · ".join(texts["chips"]), 11,
+                                                                NSColor.tertiaryLabelColor)], True, 3))))
         self.controls[key] = [radio for radio, _ in cards]
         row = _stack([box for _, box in cards], False, 10)
         row.setDistribution_(1)  # NSStackViewDistributionFillEqually: two equal cards
@@ -433,11 +434,11 @@ class _Window:
 _open: _Window | None = None
 
 
-def show(ctl, setup, config_path) -> None:
+def show(ctl, setup, config_path, restart) -> None:
     """Settings… (⌘,): build the window the first time, then bring it to the front with fresh values."""
     global _open
     if _open is None:
-        _open = _Window(ctl, setup, config_path)
+        _open = _Window(ctl, setup, config_path, restart)
     _open.sync(TEXTS)
     _open.window.makeKeyAndOrderFront_(None)
     NSApplication.sharedApplication().activateIgnoringOtherApps_(True)  # an accessory app's window opens behind

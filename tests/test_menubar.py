@@ -86,18 +86,32 @@ def test_menu_model_status_usage_and_check_marks(tmp_path):
 
 
 def test_the_two_speech_models_and_their_labels():
-    assert list(menubar.MODELS.values()) == ["Parakeet v3 (faster)", "Whisper large-v3-turbo (more languages)"]
-    assert [menubar.model_name(m) for m in menubar.MODELS] == ["Parakeet v3", "Whisper large-v3-turbo"]
+    assert menubar.MODELS == {
+        "mlx-community/parakeet-tdt-0.6b-v3": {
+            "menu": "Parakeet v3 (fastest)", "card": "Parakeet v3", "badge": "Default",
+            "line": "NVIDIA · about 3× faster, less accurate with strong accents",
+            "chips": ("2.5 GB download", "1 GB memory"),
+            "language": "Parakeet picks the language by itself (English and 24 European languages)"},
+        "mlx-community/whisper-large-v3-turbo": {
+            "menu": "Whisper (most accurate)", "card": "Whisper large-v3-turbo", "badge": None,
+            "line": "OpenAI · most accurate, 99 languages", "chips": ("1.6 GB download", "1.8 GB memory"),
+            "language": None}}  # dict order is the order shown: Parakeet first
+    assert menubar.MODEL_RESTARTS == "Changing the model restarts Parachute"
+    assert "smaller" not in str(menubar.MODELS)  # the mockup's Parakeet line was wrong
+    assert [menubar.model_name(m) for m in menubar.MODELS] == ["Parakeet v3", "Whisper"]
     assert menubar.model_name("/Users/me/models/my-whisper") == "my-whisper"  # a config.toml path: just its name
     assert set(menubar.MODELS) == set(config.STT_MODELS)  # S1a's whitelist, nothing else
 
 
-def test_a_new_speech_model_saves_then_restarts_and_the_same_one_does_nothing():
-    ctl = FakeController()
-    menubar.set_model(ctl, ctl.cfg.stt.model)
-    assert ctl.calls == [] and not settings.PATH.exists()
-    menubar.set_model(ctl, "mlx-community/parakeet-tdt-0.6b-v3")
-    assert ctl.calls == [("apply", {"stt.model": "mlx-community/parakeet-tdt-0.6b-v3"}), ("restart",)]
+@pytest.mark.parametrize("current", list(menubar.MODELS))
+def test_the_other_speech_model_saves_then_runs_restart_parachute_and_the_same_one_does_nothing(current):
+    ctl, restarts = FakeController(), []
+    ctl.cfg.stt.model = current  # whatever the effective config says (S1d may change the default)
+    menubar.set_model(ctl, current, lambda: restarts.append(1))
+    assert ctl.calls == restarts == [] and not settings.PATH.exists()
+    other = next(m for m in menubar.MODELS if m != current)
+    menubar.set_model(ctl, other, lambda: restarts.append(ctl.calls[-1]))  # the Restart Parachute action, after the save
+    assert restarts == [("apply", {"stt.model": other})] and ctl.cfg.stt.model == other
 
 
 @pytest.mark.parametrize("left, needs, row", [
@@ -311,7 +325,8 @@ def test_setup_needed_ranks_below_stopped_and_above_everything_else(status, titl
 def test_nothing_missing_leaves_the_status_line_alone(tmp_path):
     ctl = FakeController()
     v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW, FakeSetup())
-    assert v["status"] == ("Listening for “computah”", "Voice delivery · Whisper large-v3-turbo", "green")
+    assert v["status"] == ("Listening for “computah”", f"Voice delivery · {menubar.model_name(ctl.cfg.stt.model)}",
+                           "green")
     assert v["setup"] is None and v["today"].startswith("Today\t0\t")
 
 
@@ -378,6 +393,16 @@ class FakeGuide:
     def do(self, action):
         self.calls.append(("do", action))
         self.actions.pop(0)
+
+
+def test_every_tick_calls_setup_step_and_do(monkeypatch):
+    g = FakeGuide(["window"])
+    g.done, g.switch_typed, g.steps = None, False, 0
+    step = g.step
+    g.step = lambda: setattr(g, "steps", g.steps + 1) or step()
+    menubar.setup_tick(FakeController(), g, lambda: None)
+    menubar.setup_tick(FakeController(), g, lambda: None)
+    assert g.steps == 2 and g.calls == [("do", "window")]  # step() each tick; do() once for its action
 
 
 def test_the_first_run_window_opens_once_through_setup_without_an_alert(monkeypatch):
