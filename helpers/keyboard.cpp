@@ -1,0 +1,326 @@
+// parachute-keyboard: root daemon that types through Karabiner's DriverKit virtual HID keyboard.
+// Skydive's composer only reads hardware-level keys (docs/PLAN.md section 2), so parachute asks this helper to type.
+//
+//   parachute-keyboard --uid N [--socket PATH]   daemon (root); serves only uid N on PATH (0600)
+//   parachute-keyboard --map TEXT                print the (usage, shift) reports TEXT would send; no root
+//
+// Protocol, one request line -> one reply line:
+//   PING -> OK ready | ERR <reason>;  TYPE <printable ASCII, max 500> -> OK;  KEY return|backspace -> OK
+// Privacy: typed text is the user's voice command; it is never logged or echoed.
+// Build: scripts/build_keyboard.sh. Install: sudo scripts/setup_keyboard.sh.
+#include <pqrs/karabiner/driverkit/virtual_hid_device_driver.hpp>
+#include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
+#include <pqrs/osx/autorelease_pool.hpp>
+#include <atomic>
+#include <cstdarg>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <thread>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace hr = pqrs::karabiner::driverkit::virtual_hid_device_driver::hid_report;
+namespace vhid = pqrs::karabiner::driverkit::virtual_hid_device_service;
+using pqrs::hid::usage::value_t;
+
+constexpr size_t max_text = 500;
+constexpr size_t max_line = 5 + max_text;  // "TYPE " + text, without '\n'; longer lines are refused untyped
+constexpr auto key_gap = std::chrono::milliseconds(12);  // spacing the prototype proved in Skydive
+
+struct key {
+  value_t usage;
+  bool shift;
+};
+
+// US ANSI layout: every printable ASCII char (0x20-0x7E) -> HID usage + left_shift.
+static std::optional<key> key_for(unsigned char c) {
+  using namespace pqrs::hid::usage::keyboard_or_keypad;
+  if (c >= 'a' && c <= 'z') return key{value_t(type_safe::get(keyboard_a) + (c - 'a')), false};
+  if (c >= 'A' && c <= 'Z') return key{value_t(type_safe::get(keyboard_a) + (c - 'A')), true};
+  static const struct {
+    char plain, shifted;
+    value_t usage;
+  } keys[] = {
+      {'1', '!', keyboard_1}, {'2', '@', keyboard_2}, {'3', '#', keyboard_3}, {'4', '$', keyboard_4},
+      {'5', '%', keyboard_5}, {'6', '^', keyboard_6}, {'7', '&', keyboard_7}, {'8', '*', keyboard_8},
+      {'9', '(', keyboard_9}, {'0', ')', keyboard_0}, {'-', '_', keyboard_hyphen}, {'=', '+', keyboard_equal_sign},
+      {'[', '{', keyboard_open_bracket}, {']', '}', keyboard_close_bracket}, {'\\', '|', keyboard_backslash},
+      {';', ':', keyboard_semicolon}, {'\'', '"', keyboard_quote}, {'`', '~', keyboard_grave_accent_and_tilde},
+      {',', '<', keyboard_comma}, {'.', '>', keyboard_period}, {'/', '?', keyboard_slash},
+      {' ', '\0', keyboard_spacebar},
+  };
+  for (const auto& k : keys) {
+    if (c == k.plain) return key{k.usage, false};
+    if (c != '\0' && c == k.shifted) return key{k.usage, true};
+  }
+  return std::nullopt;
+}
+
+// Index of the first char key_for can't type, or npos.
+static size_t first_unsupported(const std::string& text) {
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (!key_for(static_cast<unsigned char>(text[i]))) return i;
+  }
+  return std::string::npos;
+}
+
+static std::string hex(unsigned char c) {
+  char b[3];
+  std::snprintf(b, sizeof b, "%02x", c);
+  return b;
+}
+
+static int map_mode(const std::string& text) {
+  if (auto i = first_unsupported(text); i != std::string::npos) {
+    std::printf("ERR unsupported_char %s\n", hex(text[i]).c_str());
+    return 2;
+  }
+  for (unsigned char c : text) {
+    auto k = *key_for(c);
+    std::printf("%02x 0x%02x %d\n", c, unsigned(type_safe::get(k.usage)), k.shift);
+  }
+  return 0;
+}
+
+// ---- daemon ----
+
+static volatile sig_atomic_t stop_requested = 0;
+static std::unique_ptr<vhid::client> client;
+
+// -1 unknown, 0 false, 1 true. Written on the dispatcher thread, read on the main thread.
+static std::atomic<int> daemon_connected{-1}, driver_activated{-1}, driver_connected{-1},
+    version_mismatched{-1}, keyboard_ready{-1};
+
+static void note(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void note(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  std::vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  std::fputc('\n', stderr);
+}
+
+static void set_state(std::atomic<int>& state, bool value, const char* name) {
+  if (state.exchange(value) != int(value)) note("%s %d", name, int(value));
+}
+
+static void initialize_keyboard() {
+  vhid::virtual_hid_keyboard_parameters p;
+  p.set_country_code(pqrs::hid::country_code::us);
+  client->async_virtual_hid_keyboard_initialize(p);
+}
+
+// "" if keys can be typed now, else the ERR reason.
+static std::string not_ready_reason() {
+  if (daemon_connected != 1) return "daemon_not_connected";
+  if (version_mismatched == 1) return "driver_version_mismatched";
+  if (driver_activated == 0) return "driver_not_activated";
+  if (driver_connected == 0) return "driver_not_connected";
+  if (keyboard_ready != 1) {
+    initialize_keyboard();  // no-op if already ready; recovers after a driver restart
+    return "not_ready";
+  }
+  return "";
+}
+
+static void release_all() { client->async_post_report(hr::keyboard_input()); }
+
+// Releases every key when it goes out of scope, so no exit path leaves a key down to auto-repeat.
+struct release_guard {
+  ~release_guard() { release_all(); }
+};
+
+static void press(const key& k) {
+  hr::keyboard_input down;
+  if (k.shift) down.modifiers.insert(hr::modifier::left_shift);
+  down.keys.insert(type_safe::get(k.usage));
+  client->async_post_report(down);
+  std::this_thread::sleep_for(key_gap);
+  release_all();
+  std::this_thread::sleep_for(key_gap);
+}
+
+static std::string handle(const std::string& line) {
+  if (line == "PING") {
+    auto reason = not_ready_reason();
+    return reason.empty() ? "OK ready" : "ERR " + reason;
+  }
+  std::string text;
+  std::optional<key> named;
+  if (line.rfind("TYPE ", 0) == 0) {
+    text = line.substr(5);  // <= max_text: serve() refuses longer lines
+    if (auto i = first_unsupported(text); i != std::string::npos) return "ERR unsupported_char " + hex(text[i]);
+  } else if (line == "KEY return") {
+    named = key{pqrs::hid::usage::keyboard_or_keypad::keyboard_return_or_enter, false};
+  } else if (line == "KEY backspace") {
+    named = key{pqrs::hid::usage::keyboard_or_keypad::keyboard_delete_or_backspace, false};
+  } else {
+    return "ERR bad_request";
+  }
+  if (auto reason = not_ready_reason(); !reason.empty()) return "ERR " + reason;
+  {
+    release_guard guard;
+    if (named) {
+      press(*named);
+    } else {
+      for (unsigned char c : text) {
+        if (stop_requested) return "ERR stopping";
+        press(*key_for(c));
+      }
+    }
+  }
+  // Reports are dropped silently if the keyboard went away mid-request; don't claim success then.
+  auto reason = not_ready_reason();
+  return reason.empty() ? "OK" : "ERR " + reason;
+}
+
+// Waits for the listening socket to be readable; false on stop request. Signals interrupt poll(), the timeout bounds the race.
+static bool wait_readable(int fd) {
+  while (!stop_requested) {
+    pollfd p{fd, POLLIN, 0};
+    if (poll(&p, 1, 1000) > 0) return true;
+  }
+  return false;
+}
+
+static void serve(int cfd) {
+  std::string buf;
+  char chunk[1024];
+  for (;;) {
+    // parachute/keyboard.py sends one request per connection; the timeout stops a stalled client blocking others.
+    pollfd p{cfd, POLLIN, 0};
+    if (stop_requested || poll(&p, 1, 5000) <= 0) return;
+    ssize_t n = read(cfd, chunk, sizeof chunk);
+    if (n <= 0) return;  // EOF or error: a partial line is dropped, nothing typed
+    buf.append(chunk, size_t(n));
+    size_t nl;
+    while ((nl = buf.find('\n')) <= max_line) {  // npos > max_line
+      auto reply = handle(buf.substr(0, nl)) + "\n";
+      buf.erase(0, nl + 1);
+      if (write(cfd, reply.data(), reply.size()) != ssize_t(reply.size())) return;
+    }
+    if (buf.size() > max_line) {
+      note("request line too long; closing");
+      const char err[] = "ERR line_too_long\n";
+      (void)!write(cfd, err, sizeof err - 1);
+      return;
+    }
+  }
+}
+
+static int listen_on(const char* path, uid_t uid) {
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (std::strlen(path) >= sizeof addr.sun_path) {
+    note("socket path too long");
+    return -1;
+  }
+  std::strcpy(addr.sun_path, path);
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  unlink(path);              // stale socket from a previous run
+  mode_t old = umask(0177);  // socket file is 0600 from the moment it exists
+  int rc = bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+  umask(old);
+  if (rc != 0 || chown(path, uid, gid_t(-1)) != 0 || chmod(path, 0600) != 0 || listen(fd, 4) != 0) {
+    note("socket %s: %s", path, std::strerror(errno));
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static int daemon_mode(const char* path, uid_t uid) {
+  if (geteuid() != 0) {
+    note("must run as root (Karabiner's daemon socket is root-only)");
+    return 2;
+  }
+  int lfd = listen_on(path, uid);
+  if (lfd < 0) return 1;
+
+  pqrs::dispatcher::extra::initialize_shared_dispatcher(pqrs::osx::autorelease_pool::execute_with_autorelease_pool);
+  client = std::make_unique<vhid::client>();
+  auto conn = client->connect({
+      .warning_reported = [](const std::string& m) { note("warning %s", m.c_str()); },
+      .connected = [] {
+        set_state(daemon_connected, true, "daemon_connected");
+        initialize_keyboard();
+      },
+      .connect_failed = [](auto&&) { set_state(daemon_connected, false, "daemon_connected"); },
+      .closed = [] {
+        set_state(daemon_connected, false, "daemon_connected");
+        driver_activated = driver_connected = version_mismatched = -1;
+      },
+      .error_occurred = [](const auto& e) { note("error %s", e.message().c_str()); },
+      .driver_activated = [](bool v) { set_state(driver_activated, v, "driver_activated"); },
+      .driver_connected = [](bool v) { set_state(driver_connected, v, "driver_connected"); },
+      .driver_version_mismatched = [](bool v) { set_state(version_mismatched, v, "driver_version_mismatched"); },
+      .virtual_hid_keyboard_ready = [](bool v) { set_state(keyboard_ready, v, "virtual_hid_keyboard_ready"); },
+  });
+  client->async_start();
+  note("listening on %s for uid %u", path, unsigned(uid));
+
+  while (wait_readable(lfd)) {
+    int cfd = accept(lfd, nullptr, nullptr);
+    if (cfd < 0) continue;
+    uid_t euid = uid_t(-1);
+    gid_t egid;
+    if (getpeereid(cfd, &euid, &egid) == 0 && euid == uid) {
+      serve(cfd);
+    } else {
+      note("rejected peer uid %u", unsigned(euid));
+    }
+    close(cfd);
+  }
+
+  note("stopping");
+  release_all();
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));  // let the dispatcher deliver the release
+  close(lfd);
+  unlink(path);
+  conn.reset();
+  client = nullptr;
+  pqrs::dispatcher::extra::terminate_shared_dispatcher();
+  return 0;
+}
+
+int main(int argc, char** argv) {
+  std::optional<std::string> map_text;
+  const char* path = "/var/run/parachute-keyboard.sock";
+  std::optional<uid_t> uid;
+  bool ok = argc % 2 == 1;
+  for (int i = 1; ok && i + 1 < argc; i += 2) {
+    std::string flag = argv[i];
+    const char* value = argv[i + 1];
+    if (flag == "--map") {
+      map_text = value;
+    } else if (flag == "--socket") {
+      path = value;
+    } else if (flag == "--uid") {
+      char* end;
+      unsigned long v = std::strtoul(value, &end, 10);
+      ok = *value && !*end && v < 0xffffffffUL;
+      uid = uid_t(v);
+    } else {
+      ok = false;
+    }
+  }
+  if (ok && map_text) return map_mode(*map_text);
+  if (!ok || !uid) {
+    std::fprintf(stderr, "usage: parachute-keyboard --uid N [--socket PATH] | --map TEXT\n");
+    return 2;
+  }
+  struct sigaction sa{};
+  sa.sa_handler = [](int) { stop_requested = 1; };  // no SA_RESTART: interrupts poll()
+  sigaction(SIGTERM, &sa, nullptr);
+  sigaction(SIGINT, &sa, nullptr);
+  signal(SIGPIPE, SIG_IGN);
+  return daemon_mode(path, *uid);
+}
