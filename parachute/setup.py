@@ -1,7 +1,8 @@
 """Setup from inside parachute.app: Accessibility, Microphone and the keyboard helper, plus Open at login.
 Setup polls what's missing in a background thread and runs the admin install/uninstall in another; the menu's
-timer (main thread) reads its fields and shows the alert a finished job leaves in `done`. Every macOS call goes
-through `System`; tests pass a fake. OWNER: task R2b."""
+timer (main thread) reads its fields, shows the alert a finished job leaves in `done`, and runs the first-run guide
+one step() at a time (signed app only). Every macOS call goes through `System`; tests pass a fake.
+OWNER: tasks R2b, R6."""
 import ctypes
 import subprocess
 import threading
@@ -21,7 +22,7 @@ LOGIN_ENABLED, LOGIN_APPROVAL = 1, 2  # SMAppServiceStatus (0 not registered, 3 
 CANCELLED = -128  # AppleScript's "User canceled.": the password dialog's Cancel
 POLL_S, OK_PING_S = 3.0, 60.0  # a missing helper is pinged every poll, a working one every minute
 VHID_TEAM, VHID_ID = "G43BCU2T37", "org.pqrs.Karabiner-DriverKit-VirtualHIDDevice"  # Karabiner's driver extension
-APPROVE_NEEDED = "approve the keyboard driver in System Settings, then choose Install keyboard helper again"
+APPROVE_NEEDED = "approve the keyboard driver in System Settings; parachute then finishes the install"
 
 # Constant source: the prompt (item 1) and the command (the rest) arrive as argv and every command word goes through
 # `quoted form of`, never into this text. 2>&1 keeps the script's whole output for the log; the shell's last line
@@ -39,15 +40,15 @@ ADMIN_SCRIPT = """on run argv
 end run"""
 PROMPTS = {"install": "parachute is installing its keyboard helper.",
            "uninstall": "parachute is removing its keyboard helper."}
+HELPER_WHY = ("Skydive only takes typing from a keyboard, so parachute types your commands through a "
+              "virtual one.")
+HELPER_BULLETS = ("• Karabiner's virtual keyboard driver, signed by its developer, downloaded from GitHub and checked "
+                  "against a fixed checksum\n"
+                  "• a small helper that runs as root and types only for parachute\n"
+                  "• two background items that start them")
+HELPER_ASKS = "macOS asks for your administrator password once, and may ask you to allow the driver."
 CONFIRM = {
-    "install": ("Install the keyboard helper?",
-                "Skydive only takes typing from a keyboard, so parachute types your commands through a virtual one. "
-                "This installs:\n\n"
-                "• Karabiner's virtual keyboard driver, signed by its developer, downloaded from GitHub and checked "
-                "against a fixed checksum\n"
-                "• a small helper that runs as root and types only for parachute\n"
-                "• two background items that start them\n\n"
-                "macOS asks for your administrator password once, and may ask you to allow the driver.",
+    "install": ("Install the keyboard helper?", f"{HELPER_WHY} This installs:\n\n{HELPER_BULLETS}\n\n{HELPER_ASKS}",
                 "Install"),
     "uninstall": ("Uninstall the keyboard helper?",
                   "This removes the helper, its background items, and Karabiner's virtual keyboard driver if "
@@ -55,9 +56,32 @@ CONFIRM = {
                   "until you install it again. macOS asks for your administrator password.",
                   "Uninstall"),
 }
+FINISHES = "parachute then finishes the install (it asks for your password once more)."
 APPROVE = ("Approve the keyboard driver",
            "In System Settings, open General → Login Items & Extensions → Driver Extensions and turn on "
-           "Karabiner-DriverKit-VirtualHIDDevice. Then choose Install keyboard helper… again.")
+           f"Karabiner-DriverKit-VirtualHIDDevice. {FINISHES}")
+GUIDE_APPROVE = ("Approve the keyboard driver",  # the guide opens the pane itself
+                 "System Settings is open at Login Items & Extensions. Under Driver Extensions, turn on "
+                 f"Karabiner-DriverKit-VirtualHIDDevice. {FINISHES}")
+WELCOME_TITLE = "Set up parachute"
+WELCOME_ITEMS = {
+    "Accessibility": "Accessibility: lets parachute open Skydive and press its buttons.",
+    "Microphone": "Microphone: lets parachute hear your wake word. It's turned off for parachute; Set Up opens "
+                  "System Settings at Microphone so you can turn it on.",
+    "keyboard helper": f"Keyboard helper: {HELPER_WHY} This installs:\n{HELPER_BULLETS}\n{HELPER_ASKS}",
+}
+WELCOME_END = "Set Up asks for each in turn. You'll also find them in parachute's menu."
+LOGIN_BOX = "Open parachute when you log in"
+ASK_LOGIN = ("Open parachute when you log in?", "You can change this later with Open at login in parachute's menu.")
+
+
+def welcome_text(items: list[str]) -> str:
+    return "\n\n".join(["parachute needs a few things before it can work:", *map(WELCOME_ITEMS.get, items),
+                         WELCOME_END])
+
+
+def ready_text(word: str) -> tuple[str, str]:
+    return "parachute is ready", f'Say "{word}" and your command, e.g. "{word[:1].upper() + word[1:]}, open Safari".'
 
 
 def admin_argv(prompt: str, cmd: list) -> list[str]:
@@ -75,13 +99,14 @@ def parse(out: str, err: str = "") -> tuple[int, str]:
     return int(lines[-1][5:]), (lines[-2] if len(lines) > 1 else "")[:200]
 
 
-def outcome(job: str, code: int, reason: str) -> tuple[str, str, str, list[str]] | None:
+def outcome(job: str, code: int, reason: str, guided: bool = False) -> tuple[str, str, str | None, list[str]] | None:
     """The alert a finished job needs: (title, text, button, `open` args for the button), or None when it's done
-    or the password dialog was cancelled. Setup exits 2 before installing the helper, so it must run again."""
+    or the password dialog was cancelled. Setup exits 2 before installing the helper, so it must run again.
+    button None: open now, then an alert with just OK (the guide's exit 2)."""
     if code in (0, CANCELLED):
         return None
     if code == 2 and job == "install":
-        return (*APPROVE, "Open System Settings", [DRIVER_PANE])
+        return (*GUIDE_APPROVE, None, [DRIVER_PANE]) if guided else (*APPROVE, "Open System Settings", [DRIVER_PANE])
     return f"Keyboard helper not {job}ed", reason or f"exit code {code}", "Show log", ["-t", str(config.LOG)]
 
 
@@ -188,8 +213,16 @@ class Setup:
         self.login = None  # SMAppServiceStatus; None hides the item
         self.job = None  # "install" or "uninstall" while osascript runs
         self.waiting = self.approved = False  # setup exited 2: the driver awaits the user's approval; approved yet?
-        self.done = None  # (job, exit code, reason) for the main thread's alert
+        self.armed = False  # waiting: an approval re-runs setup by itself, once (then the menu item)
+        self.done = None  # (job, exit code, reason, guided) for the main thread's alert
         self.pinged, self.logged = 0.0, None
+        # the first-run guide (signed app, not a dry run): offered once after the first poll
+        self.marker = config.HOME_CONFIG.parent / "login-asked"  # Open at login asked: once ever
+        self.polled = False
+        self.offer = None  # "welcome" or "ask_login" until the main thread shows it
+        self.guiding = self.guided = False  # Set Up chosen: steps run now; it ran this launch (for "ready")
+        self.did = set()  # guide steps started this launch
+        self.ready_shown = False
         self.spawn = lambda fn, *args: threading.Thread(target=fn, args=args, daemon=True).start()
 
     def poll(self, now: float) -> None:
@@ -203,6 +236,14 @@ class Setup:
             self.helper = self.sys.ping()
         if self.waiting and self.job is None:
             self.approved = self.sys.driver_approved()
+            if not self.approved:
+                self.armed = True  # so a later approval is a new one
+            elif self.armed and self.team:
+                self.armed = False  # never a second password prompt for the same approval
+                print("setup: keyboard driver approved; finishing the install", flush=True)
+                self.install(auto=True)
+        if not self.polled:
+            self.polled, self.offer = True, self.first_offer()
         if (needs := self.needs()) != self.logged:
             self.logged = needs
             print(f"setup: needs {', '.join(needs) or 'nothing'}", flush=True)
@@ -221,6 +262,82 @@ class Setup:
         return [name for name, missing in (("Accessibility", not self.trusted), ("Microphone", self.mic != AUTHORIZED),
                                            (APPROVE_NEEDED if self.waiting and not self.approved else
                                             "keyboard helper", self.helper is False)) if missing]
+
+    def welcome_items(self) -> list[str]:
+        """What the welcome lists: a Microphone that's never been asked isn't (the guide's step, or the first
+        listen, asks)."""
+        return [name for name, missing in (("Accessibility", not self.trusted),
+                                           ("Microphone", self.mic not in (AUTHORIZED, NOT_DETERMINED)),
+                                           ("keyboard helper", self.helper is False)) if missing]
+
+    def login_question(self) -> bool:
+        return self.check_login and self.login != LOGIN_ENABLED and not self.marker.exists()
+
+    def first_offer(self) -> str | None:
+        """After the first poll: the welcome if anything's missing, else maybe just the login question. Only in the
+        signed app (a team) and not in a dry run (it never checks the helper)."""
+        if not (self.team and self.check_helper):
+            return None
+        return "welcome" if self.welcome_items() else "ask_login" if self.login_question() else None
+
+    def step(self) -> str | None:
+        """The guide's next action for the main thread, or None: an alert ("welcome", "ask_login", "ready") or a
+        step ("mic", "ax", "helper"). Each step starts once, and only after the one before it is resolved, so
+        system dialogs never stack."""
+        if self.offer:
+            return self.offer
+        if not self.guided:
+            return None
+        if not self.needs():
+            return None if self.ready_shown else "ready"
+        if not self.guiding or self.job:
+            return None
+        if self.mic != AUTHORIZED and "mic" not in self.did:
+            return "mic"
+        if self.mic == NOT_DETERMINED:  # its prompt is up: wait for the answer, granted or not
+            return None
+        if not self.trusted:
+            return None if "ax" in self.did else "ax"  # denied: wait; the menu item still works
+        if self.helper is False and not self.waiting and "helper" not in self.did:
+            return "helper"
+        return None
+
+    def do(self, action: str) -> None:
+        """Mark `action` done first (the menu's timer keeps ticking while an alert is up), then run a step."""
+        self.did.add(action)
+        if action in ("welcome", "ask_login"):
+            self.offer = None
+        elif action == "ready":
+            self.ready_shown = True
+        elif action == "mic":
+            self.allow_microphone()  # not asked yet: its prompt; denied: its pane, and the guide goes on
+        elif action == "ax":
+            self.sys.ask_trust()  # its prompt has its own "Open System Settings" button
+        elif action == "helper":
+            self.install()  # no second confirm: Set Up was the consent
+
+    def answer_welcome(self, set_up: bool, login: bool | None) -> None:
+        """login: the welcome's checkbox, None if it wasn't shown. It's applied either way: it was asked once."""
+        if login is not None:
+            self.answer_login(login)
+        self.guiding = self.guided = set_up
+
+    def answer_login(self, yes: bool) -> None:
+        self.marker.parent.mkdir(parents=True, exist_ok=True)
+        self.marker.write_text("yes\n" if yes else "no\n")
+        if yes:
+            self.register_login()
+
+    def register_login(self) -> None:
+        """The guide's Open at login: failures and a pending approval are logged, never a settings window."""
+        try:
+            self.sys.set_login(True)
+            self.login = self.sys.login()
+        except ValueError as e:
+            print(f"setup: Open at login failed: {e}", flush=True)
+            return
+        if self.login == LOGIN_APPROVAL:
+            print("setup: Open at login waits for approval in System Settings → Login Items", flush=True)
 
     def view(self) -> dict:
         """Menu item key -> title, or None to hide it; "login" is a check mark."""
@@ -253,19 +370,20 @@ class Setup:
         if self.login == LOGIN_APPROVAL:
             self.sys.open_login_items()
 
-    def install(self) -> None:
+    def install(self, auto: bool = False) -> None:
+        """auto: the driver was just approved after an exit 2 (the poller starts it)."""
         if self.team:
-            self._start("install", [SETUP_SH, "--binary", HELPER, "--team", self.team, "--user", self.user])
+            self._start("install", [SETUP_SH, "--binary", HELPER, "--team", self.team, "--user", self.user], auto)
 
     def uninstall(self) -> None:
         self._start("uninstall", [UNINSTALL_SH, "--user", self.user])
 
-    def _start(self, job: str, cmd: list) -> None:
+    def _start(self, job: str, cmd: list, auto: bool = False) -> None:
         if self.job is None:
             self.job = job
-            self.spawn(self._run, job, cmd)
+            self.spawn(self._run, job, cmd, auto)
 
-    def _run(self, job: str, cmd: list) -> None:
+    def _run(self, job: str, cmd: list, auto: bool = False) -> None:
         try:
             out, err = self.sys.run(admin_argv(PROMPTS[job], cmd))
         except OSError as e:
@@ -276,4 +394,7 @@ class Setup:
             self.helper = self.sys.ping(keyboard.FIRST_TIMEOUT_S) if job == "install" else False
         if job == "install" and code in (0, 2):  # 2: setup stopped before the helper, so it must run again
             self.waiting, self.approved = code == 2, False
-        self.done, self.job = (job, code, reason), None
+            self.armed = code == 2 and not auto  # an automatic run that exits 2 again leaves it to the menu
+        if job == "install" and code not in (0, 2):
+            self.guiding = False  # Cancel or a failure stops the guide; the menu items still work
+        self.done, self.job = (job, code, reason, self.guiding and not auto), None

@@ -7,13 +7,12 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicyAccessory,
-                    NSImage, NSMakeRect, NSMenu, NSMenuItem, NSStatusBar, NSTextField, NSVariableStatusItemLength,
-                    NSView)
+from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicyAccessory, NSButton,
+                    NSImage, NSMakeRect, NSMenu, NSMenuItem, NSStatusBar, NSTextField, NSVariableStatusItemLength, NSView)
 from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
 from parachute import config, ledger, settings, wake
-from parachute.setup import CONFIRM, outcome
+from parachute.setup import ASK_LOGIN, CONFIRM, LOGIN_BOX, WELCOME_TITLE, outcome, ready_text, welcome_text
 
 ERROR_S = 60  # the status line shows an error this long
 ICON = Path(__file__).parent / "assets" / "parachute.svg"
@@ -236,8 +235,35 @@ def _finished(setup) -> None:
     done, setup.done = setup.done, None  # cleared first: the timer keeps ticking while the alert is up
     if done and (shown := outcome(*done)):
         title, text, button, open_args = shown
-        if _alert(title, text, buttons=(button, "OK")):
+        if button is None:  # the guide's exit 2: System Settings opens first, the alert explains
             setup.sys.open(*open_args)
+            _alert(title, text)
+        elif _alert(title, text, buttons=(button, "OK")):
+            setup.sys.open(*open_args)
+
+
+def _checkbox(title: str):
+    box = NSButton.checkboxWithTitle_target_action_(title, None, None)
+    box.setState_(1)  # checked by default
+    box.sizeToFit()
+    return box
+
+
+def _guide(setup, word: str) -> None:
+    """The first-run guide's next action (setup.step decides; signed app only). setup.do marks it done before any
+    alert, so a tick while the alert is up never shows it twice."""
+    action = setup.step()
+    if action is None:
+        return
+    setup.do(action)
+    if action == "welcome":
+        box = _checkbox(LOGIN_BOX) if setup.login_question() else None
+        set_up = _alert(WELCOME_TITLE, welcome_text(setup.welcome_items()), box, ("Set Up", "Later"))
+        setup.answer_welcome(set_up, bool(box.state()) if box is not None else None)
+    elif action == "ask_login":
+        setup.answer_login(_alert(*ASK_LOGIN, buttons=("Open at Login", "Not Now")))
+    elif action == "ready":
+        _alert(*ready_text(word))
 
 
 def _ask_wake_word(ctl) -> None:
@@ -373,6 +399,7 @@ def run_menubar(controller, config_path: str, setup) -> None:
             elif value is not None:
                 items[key].setTitle_(value)
         _finished(setup)
+        _guide(setup, ctl.cfg.wake.word)
 
     target.refresh = refresh
     _run(refresh)

@@ -324,4 +324,90 @@ def test_install_and_uninstall_run_only_after_the_confirm(press, monkeypatch):
 
 def test_waiting_for_driver_approval_says_what_to_do():
     assert menubar.status_line(FakeController().status(), NOW, [setup.APPROVE_NEEDED]) == (
-        "Setup needed: approve the keyboard driver in System Settings, then choose Install keyboard helper again")
+        "Setup needed: approve the keyboard driver in System Settings; parachute then finishes the install")
+
+
+@pytest.mark.parametrize("press", [True, False])
+def test_the_guides_exit_2_opens_the_pane_first_then_explains_with_just_ok(press, monkeypatch):
+    alerts = []
+    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(
+        (title, text, buttons, list(s.opened))) or press)
+    s = FakeSetup(done=("install", 2, "Approve …", True))
+    menubar._finished(s)
+    assert alerts == [(*setup.GUIDE_APPROVE, (), [(setup.DRIVER_PANE,)])] and s.opened == [(setup.DRIVER_PANE,)]
+
+
+class FakeGuide:
+    """The guide's side of parachute.setup.Setup (its own tests cover the decisions): what the menubar calls."""
+
+    def __init__(self, actions, items=("Accessibility",), ask=True):
+        self.actions, self.items, self.ask, self.calls = list(actions), list(items), ask, []
+
+    def step(self):
+        return self.actions[0] if self.actions else None
+
+    def do(self, action):
+        self.calls.append(("do", action))
+        self.actions.pop(0)
+
+    def login_question(self):
+        return self.ask
+
+    def welcome_items(self):
+        return self.items
+
+    def answer_welcome(self, set_up, login):
+        self.calls.append(("welcome", set_up, login))
+
+    def answer_login(self, yes):
+        self.calls.append(("login", yes))
+
+
+@pytest.mark.parametrize("ask, press, checked, answer", [
+    (True, True, 1, ("welcome", True, True)),
+    (True, False, 0, ("welcome", False, False)),  # Later, box unchecked
+    (False, True, None, ("welcome", True, None)),  # asked before: no box
+])
+def test_the_welcome_alert(ask, press, checked, answer, monkeypatch):
+    alerts = []
+    box = SimpleNamespace(state=lambda: checked)
+    monkeypatch.setattr(menubar, "_checkbox", lambda title: alerts.append(title) or box)
+    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(
+        (title, text, view, buttons)) or press)
+    g = FakeGuide(["welcome"], ["Accessibility", "keyboard helper"], ask)
+    menubar._guide(g, "computah")
+    menubar._guide(g, "computah")  # the next tick: nothing left
+    text = setup.welcome_text(["Accessibility", "keyboard helper"])
+    assert alerts == ([setup.LOGIN_BOX] if ask else []) + [
+        (setup.WELCOME_TITLE, text, box if ask else None, ("Set Up", "Later"))]
+    assert g.calls == [("do", "welcome"), answer]
+    assert "lets parachute open Skydive and press its buttons" in text and "Microphone" not in text
+
+
+@pytest.mark.parametrize("press", [True, False])
+def test_the_login_question_alone(press, monkeypatch):
+    alerts = []
+    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(
+        (title, buttons)) or press)
+    g = FakeGuide(["ask_login"])
+    menubar._guide(g, "computah")
+    assert alerts == [("Open parachute when you log in?", ("Open at Login", "Not Now"))]
+    assert g.calls == [("do", "ask_login"), ("login", press)]
+
+
+@pytest.mark.parametrize("word, example", [("computah", '"Computah, open Safari"'), ("hey mac", '"Hey mac, open Safari"')])
+def test_ready_uses_the_wake_word(word, example, monkeypatch):
+    alerts = []
+    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(
+        (title, text, buttons)))
+    g = FakeGuide(["ready"])
+    menubar._guide(g, word)
+    assert alerts == [("parachute is ready", f'Say "{word}" and your command, e.g. {example}.', ())]
+
+
+def test_guide_steps_run_without_an_alert(monkeypatch):
+    monkeypatch.setattr(menubar, "_alert", lambda *a, **k: pytest.fail("no alert for a step"))
+    g = FakeGuide(["mic", "ax", "helper"])
+    for _ in range(4):
+        menubar._guide(g, "computah")
+    assert g.calls == [("do", "mic"), ("do", "ax"), ("do", "helper")]
