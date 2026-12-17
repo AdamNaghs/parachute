@@ -12,7 +12,7 @@ from parachute.config import Config
 def tmp_settings(tmp_path, monkeypatch):
     """Tests never read or write the real ~/.parachute/settings.json, nor load the real KWS model."""
     monkeypatch.setattr(settings, "PATH", tmp_path / "settings.json")
-    monkeypatch.setattr(wake, "keyword_lines", lambda w: "tokens @word")
+    monkeypatch.setattr(wake, "keyword_lines", lambda w: "\n".join(f"@{x}" for x in [w.word, *w.aliases]))
 
 
 class FakeController:
@@ -145,7 +145,16 @@ def test_wake_word_the_model_cant_tokenize_saves_nothing(monkeypatch):
     ctl = FakeController()
     with pytest.raises(ValueError, match="can't listen for that word"):
         menubar.save_and_restart(ctl, menubar.wake_changes(ctl.cfg.wake, "xyzzy", SHOWN, SHOWN))
-    assert (seen[0].word, seen[0].aliases) == ("xyzzy", [])  # the word alone must tokenize
+    assert seen[0].word == "xyzzy"
+    assert not settings.PATH.exists() and ctl.calls == []
+
+
+def test_alias_the_model_skips_saves_nothing(monkeypatch):
+    # like the real keyword_lines: an alias that doesn't tokenize is left out, no error
+    monkeypatch.setattr(wake, "keyword_lines", lambda w: "\n".join(f"@{x}" for x in [w.word, *w.aliases] if x != "zzx"))
+    ctl = FakeController()
+    with pytest.raises(ValueError, match="can't listen for that word or one of its aliases"):
+        menubar.save_and_restart(ctl, menubar.wake_changes(ctl.cfg.wake, "jarvis", "jarvis bot, zzx", SHOWN))
     assert not settings.PATH.exists() and ctl.calls == []
 
 

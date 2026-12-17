@@ -104,10 +104,12 @@ def wake_changes(w, word_text: str, aliases_text: str, shown_aliases: str) -> di
         raise ValueError("Use 1 to 20 letters and spaces for the wake word.")
     renamed = word.casefold() != w.word.casefold()
     aliases = [] if renamed and aliases_text == shown_aliases else parse_list(aliases_text, "wake.aliases")
-    try:  # the word itself, not an alias, must tokenize: keyword_lines only fails when nothing does
-        wake.keyword_lines(replace(w, word=word, aliases=[]))
+    try:  # keyword_lines writes one line per word or alias that tokenizes, skips the rest, raises only if none do
+        ok = len(wake.keyword_lines(replace(w, word=word, aliases=aliases)).splitlines()) == 1 + len(aliases)
     except ValueError:
-        raise ValueError("parachute can't listen for that word; try another spelling.") from None
+        ok = False
+    if not ok:
+        raise ValueError("parachute can't listen for that word or one of its aliases; try another spelling.")
     return {"wake.word": word, "wake.aliases": aliases}
 
 
