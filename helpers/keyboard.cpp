@@ -5,7 +5,11 @@
 //   parachute-keyboard --map TEXT [--key-delay-ms N]   print the reports TEXT would send; no root
 //   parachute-keyboard --map-key NAME           print the reports KEY NAME would send; no root
 //   parachute-keyboard --keyboard-type-key       print our keyboard's com.apple.keyboardtype key; no root
+//   parachute-keyboard --peer-requirement        release builds: print the peer code requirement; no root
 //
+// Peers: the socket is 0600 for uid N, and every connection's uid is checked. Release builds (compiled with
+// -DPARACHUTE_TEAM_ID="\"TEAMID\"", scripts/build_keyboard.sh --release) also require the peer process to be
+// /Applications/parachute.app signed by that Developer ID team; source builds keep the uid check only.
 // Protocol, one request line -> one reply line:
 //   PING -> OK ready | ERR <reason>;  TYPE <printable ASCII, max 500> -> OK;  KEY return|backspace|paste -> OK
 // Privacy: typed text is the user's voice command; it is never logged or echoed.
@@ -31,6 +35,13 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#ifdef PARACHUTE_TEAM_ID
+#include <Security/Security.h>
+#include <bsm/libbsm.h>
+#include <cerrno>
+#include <climits>
+#include <string_view>
+#endif
 
 namespace hr = pqrs::karabiner::driverkit::virtual_hid_device_driver::hid_report;
 namespace vhid = pqrs::karabiner::driverkit::virtual_hid_device_service;
@@ -244,6 +255,110 @@ static std::string handle(const std::string& line) {
   return reason.empty() ? "OK" : "ERR " + reason;
 }
 
+#ifdef PARACHUTE_TEAM_ID
+// ---- release builds only: the peer must be parachute.app, Developer ID-signed by our team ----
+
+consteval bool valid_team(std::string_view team) {
+  if (team.size() != 10) return false;
+  for (char c : team) {
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+  }
+  return true;
+}
+static_assert(valid_team(PARACHUTE_TEAM_ID), "PARACHUTE_TEAM_ID must be a 10-character Apple team ID");
+
+// Code requirement for a Developer ID build of `identifier` by `team`: Apple-anchored, our team's leaf certificate,
+// issued by the Developer ID intermediate (certificate 1). setup_keyboard.sh builds the same text for the helper.
+static std::string requirement_text(const std::string& identifier, const std::string& team) {
+  return "anchor apple generic and identifier \"" + identifier + "\" and certificate leaf[subject.OU] = \"" + team +
+         "\" and certificate 1[field.1.2.840.113635.100.6.2.6]";
+}
+
+// What the peer must be. Only test builds (PARACHUTE_TEST) can point these elsewhere.
+static std::string peer_requirement = requirement_text("io.github.adamnaghs.parachute", PARACHUTE_TEAM_ID);
+static std::string peer_app_path = "/Applications/parachute.app";  // macOS App Management protects it
+static SecRequirementRef peer_req = nullptr;                       // compiled once from peer_requirement
+constexpr SecCSFlags static_check_flags = kSecCSCheckNestedCode | kSecCSStrictValidate;
+
+template <class T>
+struct cf {  // releases a CoreFoundation object at scope end
+  T ref = nullptr;
+  ~cf() {
+    if (ref) CFRelease(ref);
+  }
+};
+
+static bool compile_requirement() {
+  cf<CFStringRef> text{CFStringCreateWithCString(nullptr, peer_requirement.c_str(), kCFStringEncodingUTF8)};
+  return text.ref && SecRequirementCreateWithString(text.ref, kSecCSDefaultFlags, &peer_req) == errSecSuccess;
+}
+
+// Processes that passed the full check, keyed by pid + pidversion (which changes on exec and on pid reuse), so the
+// costly static check runs once per app process. Bounded; pruned when their processes exit.
+struct peer_pass {
+  pid_t pid;
+  int pidversion;
+};
+static std::vector<peer_pass> passed;
+constexpr size_t max_passed = 4;
+
+// The peer's code path, canonicalised (symlinks and ".." resolved): for an app's main executable, the .app bundle.
+static std::string code_path(SecStaticCodeRef code) {
+  cf<CFURLRef> url;
+  char raw[PATH_MAX], real[PATH_MAX];
+  if (SecCodeCopyPath(code, kSecCSDefaultFlags, &url.ref) != errSecSuccess ||
+      !CFURLGetFileSystemRepresentation(url.ref, true, reinterpret_cast<UInt8*>(raw), sizeof raw) || !realpath(raw, real))
+    return "";
+  return real;
+}
+
+// "" if the connected peer is parachute.app from our team, else the reason (logged only).
+static std::string peer_rejection(int cfd) {
+  audit_token_t token;
+  socklen_t len = sizeof token;
+  if (getsockopt(cfd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &len) != 0) return "no_audit_token";
+  pid_t pid = audit_token_to_pid(token);
+  int version = audit_token_to_pidversion(token);
+  auto hit = std::find_if(passed.begin(), passed.end(), [&](const peer_pass& p) { return p.pid == pid; });
+  if (hit != passed.end()) {
+    if (hit->pidversion == version) return "";
+    passed.erase(hit);  // same pid, different process: its pass doesn't carry over
+  }
+  auto start = std::chrono::steady_clock::now();
+  cf<CFDataRef> data{CFDataCreate(nullptr, reinterpret_cast<const UInt8*>(&token), sizeof token)};
+  const void* keys[] = {kSecGuestAttributeAudit};
+  const void* values[] = {data.ref};
+  cf<CFDictionaryRef> attrs{CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks)};
+  cf<SecCodeRef> code;
+  if (SecCodeCopyGuestWithAttributes(nullptr, attrs.ref, kSecCSDefaultFlags, &code.ref) != errSecSuccess) return "no_code";
+  // (a) The running process: its signature is still valid and meets the requirement.
+  if (SecCodeCheckValidity(code.ref, kSecCSDefaultFlags, peer_req) != errSecSuccess) return "dynamic_check_failed";
+  // (c) It runs from the protected install location; compared exactly after canonicalising.
+  if (code_path(code.ref) != peer_app_path) return "wrong_path";
+  // (b) The bundle on disk, sealed resources included: the app's .py files are resources, not code pages, so (a)
+  // alone would pass a modified copy.
+  cf<SecStaticCodeRef> static_code;
+  if (SecCodeCopyStaticCode(code.ref, kSecCSDefaultFlags, &static_code.ref) != errSecSuccess ||
+      SecStaticCodeCheckValidity(static_code.ref, static_check_flags, peer_req) != errSecSuccess)
+    return "static_check_failed";
+  if (passed.size() == max_passed) passed.erase(passed.begin());
+  passed.push_back({pid, version});
+  note("peer check passed in %lld ms", (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::steady_clock::now() - start).count());
+  return "";
+}
+
+static void prune_passes() {
+  std::erase_if(passed, [](const peer_pass& p) { return kill(p.pid, 0) != 0 && errno == ESRCH; });
+}
+
+static int peer_requirement_mode() {
+  std::printf("%s\n", peer_requirement.c_str());
+  return compile_requirement() ? 0 : 1;
+}
+#endif
+
 // Waits for the listening socket to be readable; false on stop request. Signals interrupt poll(), the timeout bounds the race.
 static bool wait_readable(int fd) {
   while (!stop_requested) {
@@ -324,12 +439,52 @@ static int listen_on(const char* path, uid_t uid) {
   return fd;
 }
 
+// Serves one connection at a time until a stop signal. Each peer must have our uid and, in release builds, be
+// parachute.app from our team; a refused peer gets one ERR line and is closed.
+static void accept_loop(int lfd, uid_t uid) {
+  while (wait_readable(lfd)) {
+    int cfd = accept(lfd, nullptr, nullptr);
+    if (cfd < 0) continue;
+    uid_t euid = uid_t(-1);
+    gid_t egid;
+    if (getpeereid(cfd, &euid, &egid) != 0 || euid != uid) {
+      note("rejected peer uid %u", unsigned(euid));
+#ifdef PARACHUTE_TEAM_ID
+    } else if (auto reason = peer_rejection(cfd); !reason.empty()) {
+      note("rejected peer: %s", reason.c_str());
+      const char err[] = "ERR peer_not_parachute\n";
+      (void)!write(cfd, err, sizeof err - 1);
+#endif
+    } else {
+      serve(cfd);
+    }
+    close(cfd);
+#ifdef PARACHUTE_TEAM_ID
+    prune_passes();
+#endif
+  }
+}
+
+static void install_signal_handlers() {
+  struct sigaction sa{};
+  sa.sa_handler = [](int) { stop_requested = 1; };  // no SA_RESTART: interrupts poll()
+  sigaction(SIGTERM, &sa, nullptr);
+  sigaction(SIGINT, &sa, nullptr);
+  signal(SIGPIPE, SIG_IGN);
+}
+
 static int daemon_mode(const char* path, uid_t uid) {
   if (geteuid() != 0) {
     note("must run as root (Karabiner's daemon socket is root-only)");
     return 2;
   }
   if (!socket_path_safe(path)) return 2;
+#ifdef PARACHUTE_TEAM_ID
+  if (!compile_requirement()) {
+    note("peer requirement does not compile");
+    return 2;
+  }
+#endif
   int lfd = listen_on(path, uid);
   if (lfd < 0) return 1;
 
@@ -368,19 +523,7 @@ static int daemon_mode(const char* path, uid_t uid) {
   });
   client->async_start();
   note("listening on %s for uid %u", path, unsigned(uid));
-
-  while (wait_readable(lfd)) {
-    int cfd = accept(lfd, nullptr, nullptr);
-    if (cfd < 0) continue;
-    uid_t euid = uid_t(-1);
-    gid_t egid;
-    if (getpeereid(cfd, &euid, &egid) == 0 && euid == uid) {
-      serve(cfd);
-    } else {
-      note("rejected peer uid %u", unsigned(euid));
-    }
-    close(cfd);
-  }
+  accept_loop(lfd, uid);
 
   note("stopping");
   release_all();
@@ -395,6 +538,48 @@ static int daemon_mode(const char* path, uid_t uid) {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--keyboard-type-key") return keyboard_type_key_mode();
+#ifdef PARACHUTE_TEAM_ID
+  if (argc == 2 && std::string(argv[1]) == "--peer-requirement") return peer_requirement_mode();
+#endif
+#ifdef PARACHUTE_TEST
+  // Test-only switches, compiled only with -DPARACHUTE_TEST (scripts/test_keyboard.sh); build_keyboard.sh never sets
+  // it and refuses to ship a binary containing them. --test-serve listens as the current user on a temp socket, with
+  // no root, socket-dir check or Karabiner (requests answer ERR daemon_not_connected), and in release test builds may
+  // replace the peer requirement and app path. --test-static times the static check on a bundle.
+  std::string test_mode = argc > 1 ? argv[1] : "";
+  if (test_mode == "--test-serve" && (argc == 3 || argc == 5)) {
+#ifdef PARACHUTE_TEAM_ID
+    if (argc == 5) {
+      peer_requirement = argv[3];
+      peer_app_path = argv[4];
+    }
+    if (!compile_requirement()) return 2;
+#endif
+    install_signal_handlers();
+    int lfd = listen_on(argv[2], getuid());
+    if (lfd < 0) return 1;
+    accept_loop(lfd, getuid());
+    close(lfd);
+    unlink(argv[2]);
+    return 0;
+  }
+#ifdef PARACHUTE_TEAM_ID
+  if (test_mode == "--test-static" && argc == 4) {
+    cf<CFURLRef> url{CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8*>(argv[2]),
+                                                             CFIndex(std::strlen(argv[2])), true)};
+    cf<SecStaticCodeRef> code;
+    peer_requirement = argv[3];
+    if (SecStaticCodeCreateWithPath(url.ref, kSecCSDefaultFlags, &code.ref) != errSecSuccess || !compile_requirement())
+      return 2;
+    auto start = std::chrono::steady_clock::now();
+    OSStatus status = SecStaticCodeCheckValidity(code.ref, static_check_flags, peer_req);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    std::printf("static_check %s %lld ms (OSStatus %d)\n", status == errSecSuccess ? "pass" : "fail", (long long)ms,
+                int(status));
+    return status == errSecSuccess ? 0 : 1;
+  }
+#endif
+#endif
   std::optional<std::string> map_text, map_key;
   const char* path = "/var/run/parachute-keyboard.sock";
   std::optional<uid_t> uid;
@@ -435,10 +620,6 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "refusing --uid 0: the helper serves one ordinary user account, never root\n");
     return 2;
   }
-  struct sigaction sa{};
-  sa.sa_handler = [](int) { stop_requested = 1; };  // no SA_RESTART: interrupts poll()
-  sigaction(SIGTERM, &sa, nullptr);
-  sigaction(SIGINT, &sa, nullptr);
-  signal(SIGPIPE, SIG_IGN);
+  install_signal_handlers();
   return daemon_mode(path, *uid);
 }

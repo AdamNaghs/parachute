@@ -1,8 +1,29 @@
 #!/bin/sh
-# Builds helpers/bin/parachute-keyboard from helpers/keyboard.cpp against the pinned Karabiner
-# VirtualHIDDevice client headers, then self-checks its key map. Needs Xcode command line tools.
+# Builds the keyboard helper from helpers/keyboard.cpp against the pinned Karabiner VirtualHIDDevice client
+# headers, then self-checks it. Needs Xcode command line tools.
+#   scripts/build_keyboard.sh                        source build: helpers/bin/parachute-keyboard, uid check only
+#   scripts/build_keyboard.sh --release --team ID    release build: parachute/bin/parachute-keyboard (bundled in
+#       parachute.app), arm64, macOS 14+, also requires the peer to be parachute.app signed by Developer ID team ID.
+#       Unsigned here; R4 signs it (hardened runtime, identifier io.github.adamnaghs.parachute.keyboard).
 # Kept apart from build_helpers.sh, which skydive.py runs automatically and must stay offline and fast.
 set -eu
+RELEASE='' TEAM=''
+while [ $# -gt 0 ]; do
+  case $1 in
+  --release) RELEASE=1 ;;
+  --team) [ $# -ge 2 ] && TEAM=$2 && shift ;;
+  *) TEAM=invalid ;;
+  esac
+  shift
+done
+case $RELEASE$TEAM in
+"") ;;
+1[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]) ;; # a 10-character team ID
+*)
+  echo "usage: $0 [--release --team TEAMID]  (TEAMID: the 10-character Apple Developer team ID)" >&2
+  exit 1
+  ;;
+esac
 cd "$(dirname "$0")/.."
 SHA=361020b73710626df8bde8acd0967254ee16a068 # tag v9.0.0
 SRC="$HOME/Library/Caches/parachute/vhid-v9.0.0"
@@ -22,17 +43,27 @@ fi
 [ -z "$(git -C "$SRC" status --porcelain)" ] || { echo "$SRC has local changes; delete it and re-run" >&2; exit 1; }
 
 mkdir -p helpers/bin
+if [ -n "$RELEASE" ]; then
+  mkdir -p parachute/bin
+  OUT=parachute/bin/parachute-keyboard OBJ=helpers/bin/autorelease_pool-release.o # objects stay out of the bundle
+  set -- -arch arm64 -mmacosx-version-min=14.0
+  TEAM_FLAGS="-DPARACHUTE_TEAM_ID=\"$TEAM\""
+else
+  OUT=helpers/bin/parachute-keyboard OBJ=helpers/bin/autorelease_pool.o
+  TEAM_FLAGS=
+fi
 # The pool shim is manual-retain-release Objective-C; it fails to build inside the C++23 compile.
-clang -c -O2 -Wall -Werror -fno-objc-arc -isystem "$SRC/vendor/vendor/include" \
-  "$SRC/vendor/vendor/src/pqrs/osx/autorelease_pool/PQRSOSXAutoreleasePoolImpl.m" -o helpers/bin/autorelease_pool.o
-clang++ -std=c++23 -O2 -Wall -Werror -isystem "$SRC/include" -isystem "$SRC/vendor/vendor/include" \
-  helpers/keyboard.cpp helpers/bin/autorelease_pool.o -framework Foundation -o helpers/bin/parachute-keyboard
+clang -c -O2 -Wall -Werror -fno-objc-arc "$@" -isystem "$SRC/vendor/vendor/include" \
+  "$SRC/vendor/vendor/src/pqrs/osx/autorelease_pool/PQRSOSXAutoreleasePoolImpl.m" -o "$OBJ"
+# shellcheck disable=SC2086 # TEAM_FLAGS is one word or empty
+clang++ -std=c++23 -O2 -Wall -Werror "$@" $TEAM_FLAGS -isystem "$SRC/include" -isystem "$SRC/vendor/vendor/include" \
+  helpers/keyboard.cpp "$OBJ" -framework Foundation ${RELEASE:+-framework Security -lbsm} -o "$OUT"
 
 # Self-checks of the reports the daemon would send: "key <char hex> <HID usage> <shift>" or "release" (all keys up).
 check() { # $1 = name, $2 = expected output, then the helper's arguments
   name=$1 want=$2
   shift 2
-  [ "$(helpers/bin/parachute-keyboard "$@")" = "$want" ] || { echo "self-check failed: $name" >&2; exit 1; }
+  [ "$("$OUT" "$@")" = "$want" ] || { echo "self-check failed: $name" >&2; exit 1; }
 }
 # Rollover: a release only between two presses of the same key (the l's) and at the end.
 check "Hello" 'key_delay_ms 12
@@ -91,22 +122,32 @@ for bad in tab v cmd+v "paste " Paste ""; do # only the whitelist; never other k
   check "KEY '$bad' refused" "ERR bad_request" --map-key "$bad"
 done
 for bad in -5 " 5" 5x ""; do
-  if helpers/bin/parachute-keyboard --map "" --key-delay-ms "$bad" >/dev/null 2>&1; then
+  if "$OUT" --map "" --key-delay-ms "$bad" >/dev/null 2>&1; then
     echo "self-check failed: --key-delay-ms '$bad' was accepted" >&2
     exit 1
   fi
 done
 # Every printable ASCII char gets its own (usage, shift); the only same-key ASCII neighbours are ':' and ';' ...
 all=$(awk 'BEGIN { for (i = 32; i < 127; i++) printf "%c", i }')
-[ "$(helpers/bin/parachute-keyboard --map "$all" | grep '^key ' | cut -d' ' -f3- | sort -u | wc -l)" -eq 95 ] &&
-  [ "$(helpers/bin/parachute-keyboard --map "$all" | grep -c '^release$')" -eq 2 ] ||
+[ "$("$OUT" --map "$all" | grep '^key ' | cut -d' ' -f3- | sort -u | wc -l)" -eq 95 ] &&
+  [ "$("$OUT" --map "$all" | grep -c '^release$')" -eq 2 ] ||
   { echo "self-check failed: printable ASCII map" >&2; exit 1; }
 # ... and anything else is refused.
-if helpers/bin/parachute-keyboard --map "$(printf 'a\tb')" >/dev/null; then
+if "$OUT" --map "$(printf 'a\tb')" >/dev/null; then
   echo "self-check failed: tab was accepted" >&2
   exit 1
 fi
 # The keyboard type key setup registers (vendor 0x16c0, product 0x27db, country us = 33 in the pinned pqrs headers).
-[ "$(helpers/bin/parachute-keyboard --keyboard-type-key)" = 10203-5824-33 ] ||
+[ "$("$OUT" --keyboard-type-key)" = 10203-5824-33 ] ||
   { echo "self-check failed: --keyboard-type-key" >&2; exit 1; }
-echo "built helpers/bin/parachute-keyboard (key map, rollover, delay and keyboard type self-checks passed)"
+if [ -n "$RELEASE" ]; then
+  # The peer requirement is compiled in and valid; the binary is arm64; and no test-only switch made it in.
+  want="anchor apple generic and identifier \"io.github.adamnaghs.parachute\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6]"
+  [ "$("$OUT" --peer-requirement)" = "$want" ] || { echo "self-check failed: --peer-requirement" >&2; exit 1; }
+  [ "$(lipo -archs "$OUT")" = arm64 ] || { echo "self-check failed: not arm64-only" >&2; exit 1; }
+  if strings "$OUT" | grep -q -e '--test-'; then
+    echo "self-check failed: test-only switches in a release build" >&2
+    exit 1
+  fi
+fi
+echo "built $OUT (self-checks passed)"
