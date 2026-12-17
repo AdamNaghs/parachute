@@ -96,6 +96,29 @@ Every design choice is judged by one question: **does it reduce the seconds Skyd
   - Focus-free routes still untested. The field's settable AX attributes are `AXFocused`, `AXSelectedText`, `AXSelectedTextRange` and `AXValue`; its parameterized ones include `AXReplaceRangeWithText`. Actions: AXPress, AXShowMenu. The Launcher window allows only AXRaise, and its `AXFocused`/`AXMain` aren't settable.
   - **Control+Space doesn't hide the panel after a task:** it was visible at the end of every planner test.
   - **AXPress 'Stop Skydive' while idle (Typing composer) did nothing** (err 0). There was no change in 6 s and the panel stayed visible. It is probably a task-stop only.
+- **Live done-detection runs 1–3 (2026-12-17 02:20–02:37)** were typed through vhidtype with the user watching. Logs are in `~/.parachute/live*-*.txt`; the scripts are in `~/parachute-live/`.
+  - **'Working' is NOT the acting signal.** It covers only planning, and sometimes not even that:
+
+    | Task | 'Working' | Actually acting |
+    |---|---|---|
+    | Wikipedia task | 0–0.7 s | 0.9–7.5 s |
+    | "Banana" task | none | TextEdit launched at +2.2 s |
+    | Calculator 99×99 | 0–4.0 s | — |
+    | Calculator 1234×5678 | 0–3.2 s | — |
+
+  - **What does mark acting:**
+    - On-screen Skydive windows at **CGWindow layer 105 (28×40, the agent cursor)** and **layer 106 (full screen, the overlay)**. They were present exactly while acting (D: 2.7–4.0 s; A2: 0.9–7.5 s) and need no AX.
+    - While acting, a **task-title AXStaticText** (depth 4) shows, e.g. "Skydiving history" or "Write banana in TextEdit". It vanishes when the task ends.
+  - **Layer 102 (full screen) is the on-screen text overlay.** Skydive draws answers and questions directly on the screen, e.g. "2+2=4" and "What's your favorite color?". It stays up until the panel is hidden, and **hiding the panel removes it**. In run 1 a question also appeared in AX as a label ("Which fruit should I write?"), but in run 3 it didn't.
+  - **Context survives hide and reopen.** After Skydive asked a question, the panel was hidden; after reopening, typing "banana" continued the task ("Write banana in TextEdit", done).
+  - **Control+Space is ignored while 'Working' is up.** The panel stayed visible, and the task finished anyway.
+  - **After a task, ONE Control+Space hides the panel in about 0.75 s.** The AX window "Skydive Launcher" disappears at the same moment.
+    - `is_visible()` counts any on-screen window, so it can stay True after a successful hide. end_session then pressed a second time, which **re-opened** the panel; the user saw this.
+    - So the earlier "doesn't hide after a task" result was this measurement bug, not Skydive.
+  - **Keyboard Setup Assistant popped up on every vhidtype run.** loginwindow looks up the keyboard type by `ProductID-VendorID-CountryCode`, and the virtual keyboard reports 10203-5824-33.
+    - Fix: `com.apple.keyboardtype` → `keyboardtype` → `10203-5824-33 = 40` (ANSI).
+    - Verified: `ktype = 40`, and the assistant no longer launches.
+  - `NSWorkspace.runningApplications()` is stale in a process without a run loop: an app launched after start isn't listed.
 - Unknown: whether a visible or minimized Skydive in **Typing** mode with no task bills. The ledger (T4) lets the user measure this.
 
 ## 3. Architecture
@@ -253,11 +276,20 @@ Skydive reads only hardware-level keys (§2), so typed delivery goes through Kar
   4. send Return through the helper.
 - Live install and test: the planner with the user. Before setup, stop any manually started Karabiner daemon.
 
+### T10: Done detection from the agent windows; one-press hide (briefed 2026-12-17, after live runs 1–3)
+- `busy` = 'Working' in AX **or** an on-screen Skydive window at layer 105/106. Done = not busy for done_grace_s (3 s). If nothing is busy within idle_timeout_s (8 s), it is also done.
+- **Reply linger:** when done and the layer-102 text overlay is on screen, keep the panel up `reply_linger_s` (default 10 s) so the user can read the answer or question. Then hide it.
+- **Visibility:** `is_visible()` is True only while AX shows the "Skydive Launcher" window.
+- **end_session:**
+  - Never press while the launcher is gone, or while busy (the press is ignored then).
+  - Press once, then wait up to 1.5 s.
+  - Press a second time only if the launcher is still up and Skydive isn't busy (the panel was unfocused).
+- **App lookups:** keep them fresh. NSWorkspace is stale without a run loop.
+
 ## 7. Open questions (planner tracks these)
 
-- Done detection (T6b) in the live test after T9:
-  - Does 'Working' stay up through a long multi-step task, or does it drop for more than done_grace_s between steps and get the session cut off early?
-  - What happens when Skydive asks a clarifying question? 'Working' goes away and we close after 3 s, so the user answers with "Computah, …". Does Skydive keep the conversation's context across that?
+- Answered by live runs 1–3 (see §2): 'Working' drops mid-task, so T10 uses the agent windows instead. A clarifying question keeps its context across hide and reopen.
+- Does a visible, idle Typing panel showing an answer bill? This decides how long `reply_linger_s` can be.
 
 - Is an open/minimized Skydive in Typing mode billed while idle? → user calibration (T5).
 - Does the text field have focus right after Control+Space? Does minimizing stop the mic? → `scripts/skydive_probe.py` (T3, user-run).
