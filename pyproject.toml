@@ -18,6 +18,7 @@ dependencies = [
     "pyobjc-framework-ApplicationServices",  # Accessibility (AX) tree, activity detection
     "pyobjc-framework-AVFoundation",     # microphone permission status (menu Setup)
     "pyobjc-framework-ServiceManagement",  # Open at login (SMAppService)
+    "parakeet-mlx>=0.8.2",
 ]
 
 [project.urls]

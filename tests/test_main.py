@@ -1102,7 +1102,7 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
     import parachute.menubar as menubar
     import parachute.setup as setup
     stt = types.ModuleType("parachute.stt")
-    stt.Transcriber = lambda cfg, word: SimpleNamespace(warm=lambda: None)  # no MLX
+    stt.Transcriber = lambda cfg, word, aliases=(): SimpleNamespace(warm=lambda: None)  # no MLX
     stt.load_message = lambda model: "Loading speech model…"
     monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
     words, calls = [], []
@@ -1180,7 +1180,7 @@ def test_cli_falls_back_to_config_wake_word_if_the_override_cannot_be_spotted(tm
 
     stt = types.ModuleType("parachute.stt")
     prompts = []
-    stt.Transcriber = lambda cfg, word: prompts.append(word) or SimpleNamespace(warm=lambda: None)
+    stt.Transcriber = lambda cfg, word, aliases=(): prompts.append(word) or SimpleNamespace(warm=lambda: None)
     stt.load_message = lambda model: "Loading speech model…"
     monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
     built = []
@@ -1769,3 +1769,43 @@ def test_voice_repeat_path_gets_the_same_wait(voice):
     assert [e["event"] for e in voice.events()] == ["wake", "voice_repeat_asked", "command"]
     cmd = voice.events()[-1]
     assert cmd["voice_speech_before_speak_s"] == pytest.approx(0.4) and cmd["voice_overlap_s"] == 0.0
+
+
+def test_short_command_typed_mode_takes_the_follow_up(env, monkeypatch):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    env.say("Compute a", "open Finder")
+    assert env.chimes == [1] and env.sky.calls[-1] == ("send_command", "open Finder")
+    ev = env.events()
+    assert [e["event"] for e in ev] == ["wake", "short_command", "command"] and ev[1].keys() == {"ts", "event"}
+
+
+def test_short_command_voice_mode_listens_after_the_quiet_check(voice, monkeypatch):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    voice.run(["Compute a", "open Safari"], VOICE_SPEECH)
+    assert names(voice.sky)[:5] == LISTENED and voice.pings == []  # bare wake: no typed fallback asked
+    ev = voice.events()
+    assert [e["event"] for e in ev] == ["wake", "short_command", "command"] and ev[1].keys() == {"ts", "event"}
+    assert ev[-1]["delivery"] == "voice" and ev[-1]["voice_speech_before_speak_s"] == 0.0
+
+
+def test_first_use_parakeet_logs_and_shows_the_download(tmp_path, monkeypatch, capsys):
+    import types
+
+    from parachute.stt import load_message
+    stt = types.ModuleType("parachute.stt")
+    stt.Transcriber = lambda cfg, word, aliases=(): SimpleNamespace(warm=lambda: None)
+    stt.load_message = lambda model: load_message(model, cache_dir=str(tmp_path / "hf"))  # an empty HF cache
+    monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
+    seen = []
+    monkeypatch.setattr(m, "Mic", lambda lookback: LoopMic())
+    monkeypatch.setattr(m, "Vad", lambda: Vad())
+    monkeypatch.setattr(m, "WakeSpotter", lambda w: Spotter())
+    monkeypatch.setattr(m.Controller, "run", lambda self: None)
+    monkeypatch.setattr(m.Controller, "warm_then_run", lambda self, banner: seen.append(self.status()))
+    settings.save("stt.model", "mlx-community/parakeet-tdt-0.6b-v3")
+    (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
+    m.main(["run"])
+    assert "parachute: Downloading speech model (about 2.5 GB)…" in capsys.readouterr().out.splitlines()
+    assert seen[0]["state"] == "loading" and seen[0]["loading"] == "Downloading speech model (about 2.5 GB)…"

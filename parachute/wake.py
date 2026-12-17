@@ -68,6 +68,7 @@ class WakeSpotter:
 
 # Planner rule: at most 2 of these may precede the wake word; anything else means no wake word.
 FILLERS = {"hey", "hi", "ok", "okay", "oh", "uh", "um", "so", "on"}
+SHORT_FILLERS = {"a", "ah", "uh", "um", "er", "eh", "hmm", "the"}  # after the wake word: no command yet
 AFTER_ON = {"the", "your"}  # fillers only right after "on": "The computer is slow" has no wake word
 
 
@@ -81,6 +82,7 @@ def parse_command(text: str, cfg: Wake) -> tuple[str, str] | None:
     Returns None if it doesn't start with cfg.word or an alias (fuzzy, case/punctuation-insensitive),
     ("stop", "") if the remainder is one of cfg.stop_phrases,
     ("wake", "") if nothing follows the wake word,
+    ("wake", "short_command") if only fillers or one token of at most 2 letters follow ("Compute a"),
     ("command", "<remainder with original casing>") otherwise.
     """
     words = [m for m in re.finditer(r"\S+", text) if _norm(m.group())]
@@ -117,5 +119,9 @@ def parse_command(text: str, cfg: Wake) -> tuple[str, str] | None:
     if norm_rest in {" ".join(_norm(p).split()) for p in cfg.stop_phrases}:
         debug(lambda: f"stop phrases: {norm_rest!r} matched")
         return ("stop", "")
+    tokens = norm_rest.split()
+    if all(t in SHORT_FILLERS for t in tokens) or (len(tokens) == 1 and len(tokens[0]) <= 2):
+        debug(lambda: f"wake check: {norm_rest!r} is too short for a command: bare wake (short_command)")
+        return ("wake", "short_command")
     debug(lambda: f"stop phrases: {norm_rest!r} matched none: a command")
     return ("command", rest)

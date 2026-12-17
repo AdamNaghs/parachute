@@ -90,8 +90,89 @@ def test_transcribe_debug_line_has_text_language_and_time(monkeypatch, capsys, d
     t = stt.Transcriber(Stt(app_vocab=False), "computah")
     assert t.transcribe(np.zeros(32000, np.float32)) == "Commuter, open Safari."
     out = capsys.readouterr().out
-    assert out.startswith("debug: whisper: 'Commuter, open Safari.' (language en, ") and out.endswith(
+    assert out.startswith("debug: stt[whisper]: 'Commuter, open Safari.' (language en, ") and out.endswith(
         " s, 2.00 s of audio)\n")
     debug_on.log.debug = False
     t.transcribe(np.zeros(160, np.float32))
     assert capsys.readouterr().out == ""
+
+
+PARAKEET = "mlx-community/parakeet-tdt-0.6b-v3"
+
+
+def test_backend_follows_the_model():
+    import parachute.stt as stt
+    assert [stt.backend(m) for m in ("mlx-community/whisper-large-v3-turbo", PARAKEET, "/x/Parakeet-local")] == [
+        "whisper", "parakeet", "parakeet"]
+    assert stt.Transcriber(Stt(app_vocab=False)).supports_language is True
+    assert stt.Transcriber(Stt(model=PARAKEET, app_vocab=False)).supports_language is False
+
+
+def test_boost_words_are_the_prompt_words_plus_the_aliases():
+    import parachute.stt as stt
+    t = stt.Transcriber(Stt(app_vocab=False), "computah", ["computer", "compute ah", "Computah"])
+    assert stt.boost_words(t.prompt, t.aliases) == ["computah", "skydive", "safari", "brave", "finder", "slack",
+                                                    "gmail", "computer", "compute ah"]
+
+
+def test_the_model_is_read_once_a_new_one_needs_a_restart(monkeypatch):
+    import parachute.stt as stt
+    calls = []
+    monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda audio, **kw: calls.append(kw) or {"text": "hi"})
+    cfg = Stt(app_vocab=False)
+    t = stt.Transcriber(cfg, "computah")
+    cfg.model = PARAKEET  # the menu saved it: applies at the restart that builds a new Transcriber
+    t.transcribe(np.zeros(160, np.float32))
+    assert calls[0]["path_or_hf_repo"] == "mlx-community/whisper-large-v3-turbo" and t.backend == "whisper"
+
+
+class FakeParakeet:
+    def __init__(self):
+        self.preprocessor_config = type("P", (), {"sample_rate": 16000})()
+        self.vocabulary, self.mels = ["▁comp", "utah", "▁open"], []
+
+    def generate(self, mel, decoding_config):
+        self.mels.append((mel, decoding_config))
+        return [type("R", (), {"text": " Computah, <unk> open Safari. "})()]
+
+
+def test_parakeet_transcribes_in_memory_with_boosted_words(monkeypatch, capsys, debug_on):
+    import parakeet_mlx
+    import parakeet_mlx.audio
+
+    import parachute.stt as stt
+    model, loads, boosted = FakeParakeet(), [], []
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda repo: loads.append(repo) or model)
+    monkeypatch.setattr(parakeet_mlx.audio, "get_logmel", lambda x, cfg: ("mel", x.shape, str(x.dtype)))
+    words = parakeet_mlx.boost.words
+    monkeypatch.setattr(parakeet_mlx.boost, "words", lambda w, **kw: boosted.append(w) or words(w, **kw))
+    monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda *a, **kw: pytest.fail("Whisper ran for Parakeet"))
+    cfg = Stt(model=PARAKEET, language="en", app_vocab=False)
+    t = stt.Transcriber(cfg, "computah", ["computer"])
+    assert t.transcribe(np.zeros(32000, np.float32)) == "Computah, open Safari."
+    t.transcribe(np.zeros(16000, np.float32))
+    assert loads == [PARAKEET] and len(boosted) == 1  # loaded once; the booster is built once too
+    assert boosted[0] == dict.fromkeys(["computah", "skydive", "safari", "brave", "finder", "slack", "gmail",
+                                        "computer"], stt.BOOST)
+    assert model.mels[0][0] == ("mel", (32000,), "mlx.core.float32")
+    assert type(model.mels[0][1].decoding).__name__ == "Beam"
+    cfg.initial_prompt = "Computah. Xcode."  # the menu: the booster follows
+    t.transcribe(np.zeros(16000, np.float32))
+    assert list(boosted[-1]) == ["computah", "xcode", "computer"]
+    assert capsys.readouterr().out.startswith("debug: stt[parakeet]: 'Computah, open Safari.' (language n/a, ")
+
+
+def test_parakeet_refuses_a_model_that_isnt_16_khz(monkeypatch):
+    import parakeet_mlx
+
+    import parachute.stt as stt
+    model = FakeParakeet()
+    model.preprocessor_config.sample_rate = 22050
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda repo: model)
+    with pytest.raises(RuntimeError, match="22050 Hz"):
+        stt.Transcriber(Stt(model=PARAKEET, app_vocab=False)).transcribe(np.zeros(160, np.float32))
+
+
+def test_load_message_names_the_parakeet_download(tmp_path):
+    from parachute.stt import load_message
+    assert load_message(PARAKEET, cache_dir=str(tmp_path)) == "Downloading speech model (about 2.5 GB)…"

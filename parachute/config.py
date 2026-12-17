@@ -21,9 +21,13 @@ class Wake:
     threshold: float = 0.2
 
 
+# The speech models settings.json (the menu) may choose: these exact strings only, never another repo or a path.
+STT_MODELS = ("mlx-community/whisper-large-v3-turbo", "mlx-community/parakeet-tdt-0.6b-v3")
+
+
 @dataclass
 class Stt:
-    model: str = "mlx-community/whisper-large-v3-turbo"
+    model: str = "mlx-community/whisper-large-v3-turbo"  # or "mlx-community/parakeet-tdt-0.6b-v3" (STT_MODELS)
     language: str = "en"  # auto-detect costs a second encoder pass (~0.85 s)
     initial_prompt: str = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."
     app_vocab: bool = False  # append installed app names to initial_prompt; off: T8 measured WER 1.5% -> 4.1% with it on
