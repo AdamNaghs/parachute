@@ -16,21 +16,49 @@ def test_tests_never_use_the_real_settings_file(tmp_path):
     assert tmp_path in settings.PATH.parents
 
 
-def test_save_load_and_apply(tmp_path):
-    for key, value in [("skydive.busy_wake", "queue"), ("skydive.prewarm", True), ("skydive.reply_linger_s", 20),
-                       ("wake.word", "hey jarvis"), ("paused", True)]:
+EVERY = {
+    "wake.word": "hey jarvis", "wake.aliases": ["jarvis", "jarvi"], "wake.stop_phrases": ["that's it"],
+    "skydive.busy_wake": "queue", "skydive.mic_while_busy": "on", "skydive.prewarm": True,
+    "skydive.reply_linger_s": 20, "skydive.done_grace_s": 1, "capture.end_silence_s": 1.6,
+    "capture.followup_wait_s": 12, "stt.language": "", "stt.initial_prompt": "Jarvis. Figma, Linear.",
+    "stt.app_vocab": True, "guard.enabled": False, "paused": True,
+}
+
+
+def test_save_load_and_apply_every_section(tmp_path):
+    for key, value in EVERY.items():
         settings.save(key, value)
     (tmp_path / "keep.txt").write_text("")
     cfg = Config()
-    assert settings.apply_overrides(cfg) == settings.load() == {
-        "skydive.busy_wake": "queue", "skydive.prewarm": True, "skydive.reply_linger_s": 20,
-        "wake.word": "hey jarvis", "paused": True}
-    assert (cfg.skydive.busy_wake, cfg.skydive.prewarm, cfg.wake.word) == ("queue", True, "hey jarvis")
-    assert cfg.skydive.reply_linger_s == 20.0 and isinstance(cfg.skydive.reply_linger_s, float)
+    assert settings.apply_overrides(cfg) == settings.load() == EVERY
+    for key, value in EVERY.items():
+        if key != "paused":
+            section, name = key.split(".")
+            assert getattr(getattr(cfg, section), name) == value
+    assert type(cfg.wake.aliases) is list and type(cfg.wake.stop_phrases) is list
+    assert all(type(getattr(getattr(cfg, k.split(".")[0]), k.split(".")[1])) is float for k in settings.TIMINGS)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["keep.txt", "settings.json"]  # no temp file left
 
 
 @pytest.mark.parametrize("key, value", [
+    ("wake.aliases", []), ("wake.aliases", ["that's all", "  a b  "]), ("wake.stop_phrases", ["stop"]),
+    ("wake.stop_phrases", [f"stop {c}" for c in "abcdefghij"]), ("capture.end_silence_s", 0.5),
+    ("capture.followup_wait_s", 3.0), ("skydive.done_grace_s", 10), ("stt.language", "en"),
+    ("stt.initial_prompt", ""), ("stt.initial_prompt", "x" * 300), ("stt.app_vocab", False),
+    ("guard.enabled", True)])
+def test_new_keys_accept_good_values(key, value):
+    settings.save(key, value)
+    assert settings.load() == {key: value}
+
+
+@pytest.mark.parametrize("key, value", [
+    ("wake.aliases", "computer"), ("wake.aliases", ["ok", "OK"]), ("wake.aliases", ["hey-you"]),
+    ("wake.aliases", ["a" * 31]), ("wake.aliases", ["  "]), ("wake.aliases", [f"x {c}" for c in "abcdefghijk"]),
+    ("wake.aliases", [1]), ("wake.stop_phrases", []), ("wake.stop_phrases", None),
+    ("capture.end_silence_s", 1.0), ("capture.end_silence_s", True), ("capture.followup_wait_s", "5"),
+    ("capture.followup_wait_s", 4), ("skydive.done_grace_s", True), ("skydive.done_grace_s", 2),
+    ("stt.language", "fr"), ("stt.language", None), ("stt.initial_prompt", "two\nlines"),
+    ("stt.initial_prompt", "x" * 301), ("stt.initial_prompt", 5), ("stt.app_vocab", 1), ("guard.enabled", "on"),
     ("stt.model", "x"), ("log.ledger", "/tmp/x"), ("skydive.busy_wake", "loud"), ("skydive.prewarm", 1),
     ("skydive.mic_while_busy", "yes"), ("skydive.mic_while_busy", True), ("skydive.mic_while_busy", "ON"),
     ("skydive.reply_linger_s", 7), ("skydive.reply_linger_s", False), ("skydive.reply_linger_s", "10"),
@@ -49,6 +77,20 @@ def test_mic_while_busy_accepts_on_and_off(value):
     cfg.skydive.mic_while_busy = "unset"
     assert settings.apply_overrides(cfg) == {"skydive.mic_while_busy": value}
     assert cfg.skydive.mic_while_busy == value
+
+
+def test_bad_new_values_in_the_file_are_dropped(capsys):
+    settings.PATH.write_text(json.dumps({"wake.aliases": ["ok", "ok"], "capture.end_silence_s": True,
+                                         "stt.initial_prompt": "a\tb", "guard.enabled": True}))
+    assert settings.load() == {"guard.enabled": True}
+    out = capsys.readouterr().out
+    assert out.count("settings: ignoring") == 3 and "a\tb" not in out and "'ok'" not in out  # keys only
+
+
+def test_save_many_writes_nothing_if_any_value_is_bad():
+    with pytest.raises(ValueError):
+        settings.save_many({"wake.word": "jarvis", "wake.aliases": ["bad-alias"]})
+    assert not settings.PATH.exists()
 
 
 def test_save_keeps_other_keys_in_the_file():

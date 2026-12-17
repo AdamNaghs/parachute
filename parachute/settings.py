@@ -8,14 +8,42 @@ import tempfile
 from pathlib import Path
 
 PATH = Path("~/.parachute/settings.json").expanduser()
+PHRASE = r"[A-Za-z' ]{1,30}"  # one alias or stop phrase, after strip
+TIMINGS = {  # the only values the menu offers
+    "capture.end_silence_s": (0.5, 0.8, 1.2, 1.6),
+    "capture.followup_wait_s": (3, 5, 8, 12),
+    "skydive.done_grace_s": (1, 3, 5, 10),
+    "skydive.reply_linger_s": (0, 5, 10, 20),
+}
+
+
+def _one_of(allowed):
+    return lambda v: type(v) in (int, float) and v in allowed  # type(): bools are not numbers here
+
+
+def _phrases(least: int):
+    return lambda v: (type(v) is list and least <= len(v) <= 10
+                      and all(isinstance(s, str) and re.fullmatch(PHRASE, s.strip()) for s in v)
+                      and len({s.strip().casefold() for s in v}) == len(v))
+
+
+def _bool(v) -> bool:
+    return isinstance(v, bool)
+
 
 VALID = {
+    "wake.word": lambda v: isinstance(v, str) and bool(re.fullmatch(r"[A-Za-z ]{1,20}", v) and v.strip()),
+    "wake.aliases": _phrases(0),
+    "wake.stop_phrases": _phrases(1),  # at least one, so "<word>, stop" keeps working
     "skydive.busy_wake": lambda v: v in ("listen", "queue"),
     "skydive.mic_while_busy": lambda v: v in ("off", "on"),
-    "skydive.prewarm": lambda v: isinstance(v, bool),
-    "skydive.reply_linger_s": lambda v: type(v) in (int, float) and v in (0, 5, 10, 20),  # type(): no bools
-    "wake.word": lambda v: isinstance(v, str) and bool(re.fullmatch(r"[A-Za-z ]{1,20}", v) and v.strip()),
-    "paused": lambda v: isinstance(v, bool),
+    "skydive.prewarm": _bool,
+    "stt.language": lambda v: v in ("en", ""),  # "" = detect automatically
+    "stt.initial_prompt": lambda v: isinstance(v, str) and len(v) <= 300 and v.isprintable(),  # no newlines
+    "stt.app_vocab": _bool,
+    "guard.enabled": _bool,
+    "paused": _bool,
+    **{key: _one_of(values) for key, values in TIMINGS.items()},
 }
 
 
@@ -47,21 +75,27 @@ def load() -> dict:
 
 
 def save(key: str, value) -> None:
-    """Validate, then write atomically (temp file + os.replace). Other keys in the file are kept as they are."""
-    if key not in VALID or not VALID[key](value):
-        raise ValueError(f"bad setting {key} = {value!r}")
+    save_many({key: value})
+
+
+def save_many(changes: dict) -> None:
+    """Validate every value, then write them all atomically (temp file + os.replace); nothing if any is bad.
+    Other keys in the file are kept as they are."""
+    for key, value in changes.items():
+        if key not in VALID or not VALID[key](value):
+            raise ValueError(f"bad value for setting {key}")  # the key only: values can be personal text
     PATH.parent.mkdir(parents=True, exist_ok=True)
-    data = {**_read(), key: value}
+    data = {**_read(), **changes}
     with tempfile.NamedTemporaryFile("w", dir=PATH.parent, suffix=".tmp", delete=False) as f:
         json.dump(data, f, indent=2)
     os.replace(f.name, PATH)
 
 
 def apply_overrides(cfg) -> dict:
-    """Set cfg's skydive.* and wake.word values from settings.json. Returns the overrides; 'paused' is the caller's."""
+    """Set cfg's <section>.<name> values from settings.json. Returns the overrides; 'paused' is the caller's."""
     overrides = load()
     for key, value in overrides.items():
         if "." in key:
             section, name = key.split(".")
-            setattr(getattr(cfg, section), name, float(value) if name == "reply_linger_s" else value)
+            setattr(getattr(cfg, section), name, float(value) if type(value) is int else value)
     return overrides

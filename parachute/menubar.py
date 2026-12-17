@@ -1,19 +1,33 @@
 """Menu bar item (`parachute app`): what parachute is doing, Skydive time saved and billed, common settings.
-OWNER: task T16. Pure functions build every string and check mark; run_menubar is thin AppKit glue."""
+OWNER: task T16. Pure functions build every string, check mark and settings change; run_menubar is thin AppKit glue."""
+import re
 import signal
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicyAccessory,
-                    NSImage, NSMakeRect, NSMenu, NSMenuItem, NSStatusBar, NSTextField, NSVariableStatusItemLength)
+                    NSImage, NSMakeRect, NSMenu, NSMenuItem, NSStatusBar, NSTextField, NSVariableStatusItemLength,
+                    NSView)
 from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
-from parachute import ledger, settings
+from parachute import ledger, settings, wake
 
-LINGERS = (0, 5, 10, 20)
 ERROR_S = 60  # the status line shows an error this long
 ICON = Path(__file__).parent / "assets" / "parachute.svg"
+TIMING_LABELS = {
+    "capture.end_silence_s": "Pause that ends a command",
+    "capture.followup_wait_s": "Wait for a command after the wake word",
+    "skydive.done_grace_s": "Hide Skydive after a task ends",
+    "skydive.reply_linger_s": "Keep answers on screen",
+}
+CHOICES = {"skydive.busy_wake": ("listen", "queue"), "stt.language": ("en", ""), **settings.TIMINGS}
+
+
+def _get(cfg, key: str):
+    section, name = key.split(".")
+    return getattr(getattr(cfg, section), name)
 
 
 def _error(status: dict, now: float) -> str | None:
@@ -33,8 +47,8 @@ def stats_line(label: str, b: dict) -> str:
 
 
 def view(status: dict, cfg, rep: dict, now: float) -> dict:
-    """Menu item key -> its title (str) or check mark (bool); "dimmed" greys out the menu bar icon."""
-    sd = cfg.skydive
+    """Menu item key -> its title (str) or check mark (bool); "dimmed" greys out the menu bar icon.
+    Choice items are keyed "<setting>=<value>"."""
     return {
         "dimmed": status["state"] == "paused",
         "status": status_line(status, now),
@@ -42,23 +56,59 @@ def view(status: dict, cfg, rep: dict, now: float) -> dict:
         "week": stats_line("7 days:", rep["last 7 days"]),
         "outside": f"Skydive listening outside parachute today: {rep['today']['outside_min']:.1f} min",
         "paused": status["state"] == "paused",
-        "listen": sd.busy_wake == "listen",
-        "queue": sd.busy_wake == "queue",
-        "mic_busy": sd.mic_while_busy == "on",
-        "prewarm": sd.prewarm,
-        **{f"linger{n}": sd.reply_linger_s == n for n in LINGERS},
+        "mic_busy": cfg.skydive.mic_while_busy == "on",
+        "prewarm": cfg.skydive.prewarm,
+        "app_vocab": cfg.stt.app_vocab,
+        "guard": cfg.guard.enabled,
+        **{f"{key}={v}": _get(cfg, key) == v for key, values in CHOICES.items() for v in values},
         "wake": f'Wake word: "{cfg.wake.word}"…',
     }
 
 
 def change(ctl, key: str, value) -> None:
-    """Every menu setting: write settings.json, then the controller re-reads it."""
+    """Every live menu setting: write settings.json, then the controller re-reads it."""
     settings.save(key, value)
     ctl.apply_settings()
 
 
+def save_and_restart(ctl, changes: dict) -> None:
+    """Settings read at startup: one write (nothing if any value is bad), then restart, never after a failed save."""
+    settings.save_many(changes)
+    ctl.apply_settings()
+    ctl.restart()
+
+
 def toggle_mic_while_busy(ctl) -> None:
     change(ctl, "skydive.mic_while_busy", "off" if ctl.cfg.skydive.mic_while_busy == "on" else "on")
+
+
+def parse_list(text: str, key: str) -> list[str]:
+    """Comma-separated field -> list for wake.aliases / wake.stop_phrases: strip, drop empties and repeats.
+    Raises ValueError naming the problem; the caller then saves nothing."""
+    out = []
+    for s in (p.strip() for p in text.split(",")):
+        if s and s.casefold() not in [o.casefold() for o in out]:
+            out.append(s)
+    if bad := [s for s in out if not re.fullmatch(settings.PHRASE, s)]:
+        raise ValueError(f'"{bad[0]}": use only letters, spaces and apostrophes, up to 30 characters.')
+    if not settings.VALID[key](out):
+        raise ValueError("Use at most 10, separated by commas." if out else "Keep at least one stop phrase.")
+    return out
+
+
+def wake_changes(w, word_text: str, aliases_text: str, shown_aliases: str) -> dict:
+    """The wake word dialog's settings. A new word with the aliases field untouched drops the old word's
+    aliases ("computer" must not keep waking a renamed parachute). Raises ValueError naming the problem."""
+    word = word_text.strip()
+    if not settings.VALID["wake.word"](word):
+        raise ValueError("Use 1 to 20 letters and spaces for the wake word.")
+    renamed = word.casefold() != w.word.casefold()
+    aliases = [] if renamed and aliases_text == shown_aliases else parse_list(aliases_text, "wake.aliases")
+    try:  # the word itself, not an alias, must tokenize: keyword_lines only fails when nothing does
+        wake.keyword_lines(replace(w, word=word, aliases=[]))
+    except ValueError:
+        raise ValueError("parachute can't listen for that word; try another spelling.") from None
+    return {"wake.word": word, "wake.aliases": aliases}
 
 
 class Stats:
@@ -85,7 +135,7 @@ def _run(fn) -> None:
     except Exception as e:
         if repr(e) != _last_err:
             _last_err = repr(e)
-            print(f"menubar: {e!r}", flush=True)
+            print(f"menubar: {type(e).__name__} in a menu action or refresh: {e}", flush=True)
 
 
 class _Target(NSObject):
@@ -98,26 +148,73 @@ class _Target(NSObject):
         _run(self.refresh)
 
 
-def _alert(text: str, info: str, field=None) -> bool:
+def _alert(text: str, info: str, view=None, buttons=()) -> bool:
+    """Modal alert; True if its first button was pressed."""
     alert = NSAlert.alloc().init()
     alert.setMessageText_(text)
     alert.setInformativeText_(info)
-    if field is not None:
-        alert.setAccessoryView_(field)
-        alert.addButtonWithTitle_("Save")
-        alert.addButtonWithTitle_("Cancel")
+    if view is not None:
+        alert.setAccessoryView_(view)
+    for b in buttons:
+        alert.addButtonWithTitle_(b)
     NSApplication.sharedApplication().activateIgnoringOtherApps_(True)  # accessory apps' alerts open behind
     return alert.runModal() == NSAlertFirstButtonReturn
 
 
+def _ask(text: str, info: str, *rows) -> list[str] | None:
+    """Alert with a labelled text field per (label, value) row: the fields' text, or None on Cancel."""
+    box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 300, 50 * len(rows)))
+    fields = []
+    for i, (label, value) in enumerate(rows):
+        y = 50 * (len(rows) - 1 - i)
+        caption = NSTextField.labelWithString_(label)
+        caption.setFrame_(NSMakeRect(0, y + 28, 300, 18))
+        field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, y + 2, 300, 24))
+        field.setStringValue_(value)
+        box.addSubview_(caption)
+        box.addSubview_(field)
+        fields.append(field)
+    if _alert(text, info, box, ("Save and restart", "Cancel")):
+        return [str(f.stringValue()) for f in fields]
+    return None
+
+
+def _try_restart(ctl, title: str, make_changes) -> None:
+    try:
+        save_and_restart(ctl, make_changes())
+    except ValueError as e:
+        _alert(title, str(e))
+
+
+def _offer_restart(ctl, text: str, info: str) -> None:
+    if _alert(text, info, buttons=("Restart now", "Later")):
+        ctl.restart()
+
+
 def _ask_wake_word(ctl) -> None:
-    field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 220, 24))
-    field.setStringValue_(ctl.cfg.wake.word)
-    if _alert("Wake word", "Letters and spaces, up to 20. Takes effect after you restart parachute.", field):
-        try:
-            change(ctl, "wake.word", field.stringValue().strip())
-        except ValueError:
-            _alert("Wake word not changed", "Use 1 to 20 letters and spaces.")
+    w = ctl.cfg.wake
+    shown = ", ".join(w.aliases)
+    got = _ask("Wake word", "Letters and spaces, up to 20. Saving restarts parachute.",
+               ("Wake word", w.word), ("Also accept (comma-separated)", shown))
+    if got:
+        _try_restart(ctl, "Wake word not changed", lambda: wake_changes(w, *got, shown))
+
+
+def _ask_stop_phrases(ctl) -> None:
+    got = _ask("Stop phrases", "Say the wake word, then one of these, to stop Skydive. Saving restarts parachute.",
+               ("Stop phrases (comma-separated)", ", ".join(ctl.cfg.wake.stop_phrases)))
+    if got:
+        _try_restart(ctl, "Stop phrases not changed",
+                     lambda: {"wake.stop_phrases": parse_list(got[0], "wake.stop_phrases")})
+
+
+def _ask_words(ctl) -> None:
+    got = _ask("Words to recognize", "Names and jargon Whisper should spell right, comma-separated.",
+               ("Words", ctl.cfg.stt.initial_prompt))
+    if got and not settings.VALID["stt.initial_prompt"](got[0].strip()):
+        _alert("Words not changed", "Use up to 300 characters on one line.")
+    elif got:
+        _try_restart(ctl, "Words not changed", lambda: {"stt.initial_prompt": got[0].strip()})
 
 
 def run_menubar(controller, config_path: str = "config.toml") -> None:
@@ -149,6 +246,16 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
         items[label].setSubmenu_(sub)
         return sub
 
+    def choice(menu, key, value, label, then=None):
+        def act():
+            change(ctl, key, value)
+            if then:
+                then()
+        add(menu, f"{key}={value}", label, act)
+
+    def restart_later(what):
+        return lambda: _offer_restart(ctl, what, "Takes effect after parachute restarts.")
+
     menu = NSMenu.alloc().init()
     menu.setAutoenablesItems_(False)
     sep = NSMenuItem.separatorItem
@@ -158,16 +265,38 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
         add(menu, key, "")
     menu.addItem_(sep())
     add(menu, "paused", "Pause listening", lambda: change(ctl, "paused", ctl.status()["state"] != "paused"))
-    busy = submenu(menu, "When Skydive is busy")
-    add(busy, "listen", "Turn on its mic (listen)", lambda: change(ctl, "skydive.busy_wake", "listen"))
-    add(busy, "queue", "Queue my command", lambda: change(ctl, "skydive.busy_wake", "queue"))
-    add(menu, "mic_busy", "Mic on while Skydive works", lambda: toggle_mic_while_busy(ctl))
+
+    sub = submenu(menu, "Wake word")
+    add(sub, "wake", "Wake word…", lambda: _ask_wake_word(ctl))
+    add(sub, "stop", "Stop phrases…", lambda: _ask_stop_phrases(ctl))
+
+    sub = submenu(menu, "While Skydive works")
+    add(sub, "mic_busy", "Mic on while Skydive works", lambda: toggle_mic_while_busy(ctl))
+    sub.addItem_(sep())
+    add(sub, "busy_header", "When you say the wake word:")
+    choice(sub, "skydive.busy_wake", "listen", "Turn on its mic (listen)")
+    choice(sub, "skydive.busy_wake", "queue", "Queue my command")
+
+    sub = submenu(menu, "Timing")
+    for key, label in TIMING_LABELS.items():
+        times = submenu(sub, label)
+        for v in settings.TIMINGS[key]:
+            choice(times, key, v, f"{v:g} s")
+
+    sub = submenu(menu, "Speech recognition")
+    choice(sub, "stt.language", "en", "English", restart_later("Language"))
+    choice(sub, "stt.language", "", "Detect automatically", restart_later("Language"))
+    sub.addItem_(sep())
+    add(sub, "words", "Words to recognize…", lambda: _ask_words(ctl))
+    add(sub, "app_vocab", "Learn installed app names", lambda: (
+        change(ctl, "stt.app_vocab", not ctl.cfg.stt.app_vocab),
+        _offer_restart(ctl, "Learn installed app names",
+                       "Takes effect after parachute restarts. It can make recognition worse (see README).")))
+
     add(menu, "prewarm", "Open Skydive early (prewarm)",
         lambda: change(ctl, "skydive.prewarm", not ctl.cfg.skydive.prewarm))
-    linger = submenu(menu, "Keep answers on screen")
-    for n in LINGERS:
-        add(linger, f"linger{n}", f"{n} s", lambda n=n: change(ctl, "skydive.reply_linger_s", n))
-    add(menu, "wake", "Wake word…", lambda: _ask_wake_word(ctl))
+    add(menu, "guard", "Mute Skydive if it listens on its own",
+        lambda: change(ctl, "guard.enabled", not ctl.cfg.guard.enabled))
     path = str(Path(config_path).resolve())
     add(menu, "edit", "Edit config.toml…", lambda: subprocess.Popen(["open", "-t", path]))
     menu.addItem_(sep())

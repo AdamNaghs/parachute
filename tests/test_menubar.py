@@ -1,21 +1,23 @@
 """Pure parts of the menu bar only: never create NSApplication, NSStatusItem or NSAlert here."""
 import json
+from dataclasses import replace
 
 import pytest
 
-from parachute import ledger, menubar, settings
+from parachute import ledger, menubar, settings, wake
 from parachute.config import Config
 
 
 @pytest.fixture(autouse=True)
 def tmp_settings(tmp_path, monkeypatch):
-    """Tests never read or write the real ~/.parachute/settings.json."""
+    """Tests never read or write the real ~/.parachute/settings.json, nor load the real KWS model."""
     monkeypatch.setattr(settings, "PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(wake, "keyword_lines", lambda w: "tokens @word")
 
 
 class FakeController:
     def __init__(self, **status):
-        self.cfg, self.applied = Config(), 0
+        self.cfg, self.applied, self.calls = Config(), 0, []
         self._status = {"state": "idle", "last_error": None, "last_error_ts": None, "wake_word": "computah", **status}
 
     def status(self):
@@ -23,7 +25,11 @@ class FakeController:
 
     def apply_settings(self):
         self.applied += 1
+        self.calls.append(("apply", settings.load()))
         settings.apply_overrides(self.cfg)
+
+    def restart(self):
+        self.calls.append(("restart",))
 
 
 NOW = 1_000_000.0
@@ -55,14 +61,19 @@ def test_view_stats_and_check_marks(tmp_path):
     path.write_text("".join(json.dumps(e) + "\n" for e in events))
     ctl = FakeController(state="paused")
     ctl.cfg.skydive.busy_wake, ctl.cfg.skydive.reply_linger_s = "queue", 5.0
+    ctl.cfg.capture.end_silence_s, ctl.cfg.capture.followup_wait_s, ctl.cfg.skydive.done_grace_s = 1.2, 12.0, 1.0
+    ctl.cfg.stt.language, ctl.cfg.stt.app_vocab, ctl.cfg.guard.enabled = "", True, False
     v = menubar.view(ctl.status(), ctl.cfg, ledger.report(str(path), NOW), NOW)
     assert v["today"] == "Today:  3 commands · saved 4.2 min · billed 1.5 min"
     assert v["week"].startswith("7 days:  3 commands")
     assert v["outside"] == "Skydive listening outside parachute today: 0.4 min"
     assert v["wake"] == 'Wake word: "computah"…'
-    assert {k: x for k, x in v.items() if isinstance(x, bool)} == {
-        "dimmed": True, "paused": True, "listen": False, "queue": True, "mic_busy": False, "prewarm": False,
-        "linger0": False, "linger5": True, "linger10": False, "linger20": False}
+    checked = {k for k, x in v.items() if x is True}
+    assert checked == {"dimmed", "paused", "app_vocab", "skydive.busy_wake=queue", "stt.language=",
+                       "capture.end_silence_s=1.2", "capture.followup_wait_s=12", "skydive.done_grace_s=1",
+                       "skydive.reply_linger_s=5"}
+    assert {"mic_busy", "prewarm", "guard", "skydive.busy_wake=listen", "stt.language=en",
+            "capture.end_silence_s=0.8", "skydive.reply_linger_s=10"} <= {k for k, x in v.items() if x is False}
 
 
 def test_change_writes_settings_then_tells_the_controller():
@@ -90,6 +101,73 @@ def test_mic_while_busy_toggle_saves_then_applies():
     assert (ctl.applied, ctl.cfg.skydive.mic_while_busy, settings.load()) == (1, "on", {"skydive.mic_while_busy": "on"})
     menubar.toggle_mic_while_busy(ctl)
     assert (ctl.applied, ctl.cfg.skydive.mic_while_busy, settings.load()) == (2, "off", {"skydive.mic_while_busy": "off"})
+
+
+def test_parse_list_strips_drops_empties_and_repeats():
+    assert menubar.parse_list(" hey there , ,Computer, computer,that's all,", "wake.aliases") == [
+        "hey there", "Computer", "that's all"]
+    assert menubar.parse_list("", "wake.aliases") == []
+
+
+@pytest.mark.parametrize("text, key, problem", [
+    ("ok, hey-you", "wake.aliases", '"hey-you": use only letters'),
+    ("a" * 31, "wake.aliases", "up to 30 characters"),
+    (",".join("abcdefghijk"), "wake.aliases", "at most 10"),
+    (" , ", "wake.stop_phrases", "at least one"),
+])
+def test_parse_list_names_the_problem(text, key, problem):
+    with pytest.raises(ValueError, match=problem):
+        menubar.parse_list(text, key)
+
+
+SHOWN = "computer, compute"
+
+
+@pytest.mark.parametrize("word, aliases_text, aliases", [
+    ("jarvis", SHOWN, []),  # renamed, aliases untouched: the old word's aliases go
+    ("jarvis", "jarvis, jarvi", ["jarvis", "jarvi"]),  # renamed and edited: keep the edit
+    (" Computah ", SHOWN, ["computer", "compute"]),  # same word (case, spaces): aliases stay
+    ("computah", "computer", ["computer"]),
+])
+def test_wake_changes_drops_old_aliases_only_for_a_new_word(word, aliases_text, aliases):
+    w = replace(Config().wake, aliases=["computer", "compute"])
+    assert menubar.wake_changes(w, word, aliases_text, SHOWN) == {"wake.word": word.strip(), "wake.aliases": aliases}
+
+
+def test_wake_word_the_model_cant_tokenize_saves_nothing(monkeypatch):
+    seen = []
+
+    def no_tokens(w):
+        seen.append(w)
+        raise ValueError("wake word and its aliases don't tokenize")
+
+    monkeypatch.setattr(wake, "keyword_lines", no_tokens)
+    ctl = FakeController()
+    with pytest.raises(ValueError, match="can't listen for that word"):
+        menubar.save_and_restart(ctl, menubar.wake_changes(ctl.cfg.wake, "xyzzy", SHOWN, SHOWN))
+    assert (seen[0].word, seen[0].aliases) == ("xyzzy", [])  # the word alone must tokenize
+    assert not settings.PATH.exists() and ctl.calls == []
+
+
+@pytest.mark.parametrize("text", ["", "   ", "hey-you", "a" * 21])
+def test_bad_wake_word_saves_nothing(text):
+    with pytest.raises(ValueError, match="1 to 20 letters"):
+        menubar.wake_changes(Config().wake, text, SHOWN, SHOWN)
+
+
+def test_save_and_restart_saves_everything_first_then_restarts():
+    ctl = FakeController()
+    menubar.save_and_restart(ctl, {"wake.word": "jarvis", "wake.aliases": []})
+    assert ctl.calls == [("apply", {"wake.word": "jarvis", "wake.aliases": []}), ("restart",)]
+    assert ctl.cfg.wake.aliases == []
+
+
+def test_save_and_restart_writes_nothing_and_never_restarts_on_a_bad_value():
+    ctl = FakeController()
+    with pytest.raises(ValueError, match="wake.stop_phrases") as e:
+        menubar.save_and_restart(ctl, {"wake.word": "jarvis", "wake.stop_phrases": []})
+    assert "jarvis" not in str(e.value)  # errors name the key, never the text
+    assert not settings.PATH.exists() and ctl.calls == []
 
 
 def test_stats_rereads_the_ledger_at_most_every_5_s(monkeypatch):
