@@ -123,7 +123,7 @@ def test_ad_hoc_plan_shows_both_notarization_blocks():
 @pytest.mark.parametrize("identity", [(), ("--identity", "Developer ID Application: Test (ABCDE12345)")])
 def test_micwatch_is_built_into_the_package_then_re_signed_before_the_app_and_checked(identity):
     lines = plan(*identity)
-    order = ["+ swiftc -O -target arm64-apple-macos14.0 helpers/micwatch.swift -o parachute/bin/micwatch",
+    order = ["+ swiftc -O -target arm64-apple-macos14.2 helpers/micwatch.swift -o parachute/bin/micwatch",
              "+ uvx --python 3.12 briefcase create", "+ uvx --python 3.12 briefcase package",
              "--options runtime --identifier io.github.adamnaghs.parachute.micwatch -- "
              "build/parachute/macos/app/Parachute.app/Contents/Resources/app/parachute/bin/micwatch",
