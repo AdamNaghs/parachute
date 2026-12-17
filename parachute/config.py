@@ -32,7 +32,8 @@ class Capture:
 class Skydive:
     delivery: str = "text"
     end_action: str = "minimize_verified"
-    idle_timeout_s: float = 20.0
+    idle_timeout_s: float = 8.0  # end if Skydive shows no 'Working' this long after the command (trivial answers never do)
+    done_grace_s: float = 3.0  # end this long after 'Working' disappears
     prewarm: bool = False  # off until T6 focus guard + calibration: it opens Skydive before Whisper confirms the wake word
 
 

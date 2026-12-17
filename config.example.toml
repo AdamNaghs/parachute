@@ -21,7 +21,8 @@ max_command_s = 15.0
 [skydive]
 delivery = "text"                       # text: we type your command (no listening billed). voice: see docs/PLAN.md T7
 end_action = "minimize_verified"        # minimize | minimize_verified | quit
-idle_timeout_s = 20.0                   # end the session this long after your last command
+idle_timeout_s = 8.0                    # end the session if Skydive never shows 'Working' this long after your command
+done_grace_s = 3.0                      # end the session this long after Skydive stops showing 'Working'
 prewarm = false                         # open Skydive while Whisper transcribes (~1 s faster); a false trigger then opens it too
 
 [guard]
