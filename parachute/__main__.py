@@ -46,6 +46,8 @@ class Controller:
         self.held = None  # busy_wake "queue": the command to send when Skydive is done (memory only, never logged)
         self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
+        self.voiced = False  # we turned Skydive's mic on in this session: the guard leaves it, _end turns it off
+        self.bad_mode_logged = False
         self.mic_s_session = self.mic_s_outside = 0.0
         self.pool = ThreadPoolExecutor(1)  # prewarm: opens Skydive while Whisper transcribes
 
@@ -85,15 +87,18 @@ class Controller:
         sky_busy = self.sky.busy()  # in our session or not: a busy Skydive is never opened, focused or typed into
         busy = sky_busy and self.cfg.skydive.busy_wake  # "listen" | "queue" | falsy
         if busy == "listen":  # open Skydive's mic now, while the user is still talking
+            was_on = False
             try:  # ensure_voice would Control+Space a hidden panel: never while busy
+                was_on = self.sky.mic_active()  # Skydive's own state, read before we press anything
                 listening = self.sky.is_visible() and bool(self.sky.ensure_voice())
             except (RuntimeError, PermissionError) as e:
                 self._error("ensure_voice", e)
                 listening = False
             self.ledger.log("busy_listen", listening=listening, **(self._adopt() if listening else {}))
-            if listening:
+            self.voiced = self.voiced or listening
+            if listening and not was_on:  # already listening (mic_while_busy): no chime, just keep talking
                 self.chime()
-            else:
+            elif not listening:
                 busy = "queue"
         warm = warm_at = None
         if self.cfg.skydive.prewarm and not sky_busy and not self.active and not self.sky.is_visible():
@@ -104,7 +109,7 @@ class Controller:
         if parsed and parsed[0] == "wake":  # bare "Computah": chime, then the next utterance is the command
             if not sky_busy and self.sky.is_visible():  # never take focus from a task Skydive is doing
                 self.sky.focus_composer()  # AX only; never raises. send_command regrabs again before typing
-            if busy != "listen":  # listen already chimed
+            if busy != "listen":  # listen already chimed (or Skydive was already listening)
                 self.chime()
             text = self._listen(followup=True)
             parsed = None if text is None else parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
@@ -198,9 +203,33 @@ class Controller:
         hint = f" {AX_HINT}" if isinstance(e, PermissionError) and "Accessibility" not in str(e) else ""
         print(f"parachute: Skydive {step} failed: {e}{hint}", file=sys.stderr, flush=True)
 
-    def _end_session(self) -> str:
+    def _mic_while_busy(self) -> None:
+        """skydive.mic_while_busy = "on": open Skydive's mic (AXPress only) as it starts working, so the user can
+        just talk to add to the task. One try per command; a hidden panel is skipped (opening it needs Control+Space).
+        """
+        mode = getattr(self.cfg.skydive, "mic_while_busy", "off")
+        if mode not in ("on", "off"):
+            if not self.bad_mode_logged:
+                self.bad_mode_logged = True
+                self.ledger.log("bad_setting", mic_while_busy=str(mode)[:40])
+            return
+        if mode == "off":
+            return
         try:
-            return self.sky.end_session(self.cfg.skydive.end_action)
+            listening = self.sky.is_visible() and bool(self.sky.ensure_voice())
+        except (RuntimeError, PermissionError) as e:
+            self._error("ensure_voice", e)
+            listening = False
+        self.voiced = self.voiced or listening
+        self.ledger.log("busy_mic", listening=listening)
+
+    def _end_session(self) -> str:
+        sd = self.cfg.skydive
+        try:
+            # minimize_verified mutes inside end_session; plain minimize doesn't, so mute the mic we turned on
+            if self.voiced and sd.end_action == "minimize" and not self.sky.busy():
+                self.sky.ensure_typing()
+            return self.sky.end_session(sd.end_action)
         except (RuntimeError, PermissionError) as e:
             self._error("end_session", e)
             return "error"
@@ -217,7 +246,7 @@ class Controller:
         open_s = self.clock() - self.session_start if self.active else 0.0
         self.ledger.log("session_end", open_s=round(open_s, 1), skydive_mic_s=round(self.mic_s_session, 1),
                         end_reason=reason, end_step=step)
-        self.active, self.mic_s_session = False, 0.0
+        self.active, self.mic_s_session, self.voiced = False, 0.0, False
         self.linger_until = None
 
     def _flush_mic(self) -> None:
@@ -243,6 +272,8 @@ class Controller:
                 self.ledger.log("self_mute")
         self.mic_on, self.we_muted = on, False
         busy = (self.active or on) and self.sky.busy()  # skip the AX walk when nothing can be happening
+        if busy and self.active and not self.busy_seen:  # once per command: the first poll that sees it working
+            self._mic_while_busy()
         if busy:
             self.busy_seen, self.last_busy, self.linger_until = True, now, None
         sd = self.cfg.skydive
@@ -262,7 +293,9 @@ class Controller:
         g = self.cfg.guard
         # Listening while Skydive works costs nothing extra and keeps voice redirects, so never mute then.
         # max(.., last_guard): wait a full silent period between presses so the guard can't flip-flop.
-        if on and not busy and g.enabled and now - max(self.last_speech, self.last_guard) >= g.silent_listen_s:
+        # Never mute a mic we turned on in this session (mic_while_busy / busy_wake listen): _end turns it off.
+        if (on and not busy and not (self.active and self.voiced) and g.enabled
+                and now - max(self.last_speech, self.last_guard) >= g.silent_listen_s):
             try:
                 ok = self.sky.ensure_typing()
             except (RuntimeError, PermissionError) as e:

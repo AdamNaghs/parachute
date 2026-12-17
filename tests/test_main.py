@@ -674,8 +674,10 @@ def test_report_sums(tmp_path):
     path = tmp_path / "l.jsonl"
     path.write_text("".join(json.dumps(e) + "\n" for e in lines))
     r = report(str(path), now)
-    assert r["today"] == {"sessions": 1, "open_min": 2.0, "listen_min": 1.0, "guard": 1, "false_triggers": 1}
-    assert r["last 7 days"] == {"sessions": 2, "open_min": 3.0, "listen_min": 1.0, "guard": 1, "false_triggers": 2}
+    assert r["today"] == {"sessions": 1, "open_min": 2.0, "listen_min": 1.0, "guard": 1, "false_triggers": 1,
+                          "commands": 0, "billed_min": 2.5, "saved_min": 0.0, "outside_min": 0.5}
+    assert r["last 7 days"] == {"sessions": 2, "open_min": 3.0, "listen_min": 1.0, "guard": 1, "false_triggers": 2,
+                                "commands": 0, "billed_min": 3.5, "saved_min": 0.0, "outside_min": 0.5}
 
 
 def test_cli_report(tmp_path, capsys):
@@ -780,3 +782,115 @@ def test_cli_report_counts_prewarm_wasted(tmp_path, capsys):
     (tmp_path / "c.toml").write_text(f'[log]\nledger = "{led}"\n')
     m.main(["report", "--config", str(tmp_path / "c.toml")])
     assert "0 false triggers, 1 prewarm wasted" in capsys.readouterr().out
+
+
+# --- skydive.mic_while_busy = "on": Skydive's mic opens as it starts a task, so the user just talks to add to it
+
+
+def mic_busy(env, mode="on", visible=True):
+    """A command, then Skydive starts working on it; Skydive calls recorded from the busy edge on."""
+    env.cfg.skydive.mic_while_busy = mode
+    env.ctl.chime = lambda: env.sky.calls.append(("chime",))
+    env.sky.ensure_voice = lambda: env.sky.calls.append(("ensure_voice",)) or setattr(env.sky, "mic", True) or True
+    env.say("Computah, uninstall Ollama")
+    env.sky.calls.clear()
+    n = len(env.events())
+    env.sky.working, env.sky.visible = True, visible
+    poll(env, 3)
+    return n
+
+
+def busy_mics(env, n=0):
+    return [e["listening"] for e in env.events()[n:] if e["event"] == "busy_mic"]
+
+
+def test_mic_while_busy_opens_skydive_mic_once_per_command(env):
+    n = mic_busy(env)
+    assert names(env.sky) == ["ensure_voice"] and busy_mics(env, n) == [True]
+    assert env.events()[-1].keys() == {"event", "ts", "listening"}  # no text
+
+
+def test_mic_while_busy_never_touches_a_hidden_panel(env):
+    n = mic_busy(env, visible=False)
+    assert env.sky.calls == [] and busy_mics(env, n) == [False]
+
+
+def test_mic_while_busy_off_and_bad_values_do_nothing(env):
+    n = mic_busy(env, mode="off")
+    assert env.sky.calls == [] and busy_mics(env, n) == []
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s))
+    env.cfg.skydive.mic_while_busy = "always"
+    for _ in range(2):
+        env.say("Computah, open Finder")
+        env.sky.working = True
+        poll(env, 2)
+        env.sky.working = False
+        poll(env, int(env.cfg.skydive.done_grace_s))
+    assert "ensure_voice" not in names(env.sky)
+    bad = [e for e in env.events() if e["event"] == "bad_setting"]
+    assert bad == [{"event": "bad_setting", "ts": bad[0]["ts"], "mic_while_busy": "always"}]  # logged once
+
+
+def test_mic_while_busy_failure_is_safe_and_not_retried(env):
+    n = mic_busy(env)
+    env.sky.calls.clear()
+    env.sky.ensure_voice = lambda: env.sky.calls.append(("ensure_voice",)) and False  # AXPress found no button
+    env.sky.mic = False
+    env.ctl.voiced = False
+    env.say("Computah, open Finder")  # busy: queued by busy_wake, not typed
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s))  # the held command goes out
+    env.sky.calls.clear()
+    env.sky.working = True
+    poll(env, 4)
+    assert names(env.sky) == ["ensure_voice"] and busy_mics(env, n)[-1] is False
+
+
+def test_mic_while_busy_rearms_after_the_next_command(env):
+    n = mic_busy(env)
+    env.sky.working, env.sky.mic = False, False  # Skydive muted itself after its reply
+    poll(env, 1)
+    env.say("Computah, now delete its models")  # not busy: typed as usual, a new command
+    env.sky.calls.clear()
+    env.sky.working = True
+    poll(env, 3)
+    assert names(env.sky) == ["ensure_voice"] and busy_mics(env, n) == [True, True]
+
+
+def test_mic_while_busy_never_opens_focuses_types_or_presses(env):
+    mic_busy(env)  # records Skydive calls from the busy edge on
+    poll(env, 20)
+    assert names(env.sky) == ["ensure_voice"]  # never open/focus_composer/send_command/end_session (Control+Space)
+
+
+def test_wake_while_skydive_already_listening_has_no_chime(env):
+    mic_busy(env)
+    env.cfg.skydive.busy_wake = "listen"
+    env.sky.calls.clear()
+    env.say("Computah, also delete its models")
+    assert names(env.sky) == ["ensure_voice"]  # no chime, nothing typed: Skydive heard it
+    env.say("Computah stop")
+    assert names(env.sky)[-2:] == ["stop_task", "end_session"]
+
+
+def test_guard_never_mutes_the_mic_we_turned_on(env):
+    mic_busy(env)
+    env.sky.working, env.sky.reply = False, True  # done, reply on screen: linger, mic still on
+    env.cfg.skydive.reply_linger_s = env.cfg.guard.silent_listen_s + 10
+    env.cfg.skydive.idle_timeout_s = 10**6
+    poll(env, int(env.cfg.guard.silent_listen_s) + 5)
+    assert "ensure_typing" not in names(env.sky) and "guard" not in [e["event"] for e in env.events()]
+    assert env.ctl.active and env.ctl.mic_s_session > 0  # still billed as session mic time
+
+
+@pytest.mark.parametrize("action", ["minimize", "minimize_verified"])
+def test_session_end_turns_off_the_mic_we_turned_on(env, action):
+    env.cfg.skydive.end_action = action
+    mic_busy(env)
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s))
+    assert ended(env)[-1]["end_reason"] == "done" and not env.ctl.voiced
+    # minimize_verified: end_session itself mutes first (ensure_typing; test_end_session_stops_listening_...)
+    want = ["ensure_typing", "end_session"] if action == "minimize" else ["end_session"]
+    assert names(env.sky)[1:] == want
