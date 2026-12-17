@@ -11,6 +11,7 @@ PATH = Path("~/.parachute/settings.json").expanduser()
 
 VALID = {
     "skydive.busy_wake": lambda v: v in ("listen", "queue"),
+    "skydive.mic_while_busy": lambda v: v in ("off", "on"),
     "skydive.prewarm": lambda v: isinstance(v, bool),
     "skydive.reply_linger_s": lambda v: type(v) in (int, float) and v in (0, 5, 10, 20),  # type(): no bools
     "wake.word": lambda v: isinstance(v, str) and bool(re.fullmatch(r"[A-Za-z ]{1,20}", v) and v.strip()),

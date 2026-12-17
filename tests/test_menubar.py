@@ -61,7 +61,7 @@ def test_view_stats_and_check_marks(tmp_path):
     assert v["outside"] == "Skydive listening outside parachute today: 0.4 min"
     assert v["wake"] == 'Wake word: "computah"…'
     assert {k: x for k, x in v.items() if isinstance(x, bool)} == {
-        "dimmed": True, "paused": True, "listen": False, "queue": True, "prewarm": False,
+        "dimmed": True, "paused": True, "listen": False, "queue": True, "mic_busy": False, "prewarm": False,
         "linger0": False, "linger5": True, "linger10": False, "linger20": False}
 
 
@@ -74,6 +74,22 @@ def test_change_writes_settings_then_tells_the_controller():
     with pytest.raises(ValueError):
         menubar.change(ctl, "wake.word", "")
     assert ctl.applied == 2
+
+
+@pytest.mark.parametrize("value, checked", [("on", True), ("off", False)])
+def test_mic_while_busy_check_mark(value, checked, tmp_path):
+    ctl = FakeController()
+    ctl.cfg.skydive.mic_while_busy = value
+    assert menubar.view(ctl.status(), ctl.cfg, ledger.report(str(tmp_path / "none.jsonl"), NOW), NOW)["mic_busy"] \
+        is checked
+
+
+def test_mic_while_busy_toggle_saves_then_applies():
+    ctl = FakeController()  # its apply_settings re-reads settings.json, so cfg only changes if save came first
+    menubar.toggle_mic_while_busy(ctl)
+    assert (ctl.applied, ctl.cfg.skydive.mic_while_busy, settings.load()) == (1, "on", {"skydive.mic_while_busy": "on"})
+    menubar.toggle_mic_while_busy(ctl)
+    assert (ctl.applied, ctl.cfg.skydive.mic_while_busy, settings.load()) == (2, "off", {"skydive.mic_while_busy": "off"})
 
 
 def test_stats_rereads_the_ledger_at_most_every_5_s(monkeypatch):

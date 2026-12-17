@@ -32,6 +32,7 @@ def test_save_load_and_apply(tmp_path):
 
 @pytest.mark.parametrize("key, value", [
     ("stt.model", "x"), ("log.ledger", "/tmp/x"), ("skydive.busy_wake", "loud"), ("skydive.prewarm", 1),
+    ("skydive.mic_while_busy", "yes"), ("skydive.mic_while_busy", True), ("skydive.mic_while_busy", "ON"),
     ("skydive.reply_linger_s", 7), ("skydive.reply_linger_s", False), ("skydive.reply_linger_s", "10"),
     ("wake.word", ""), ("wake.word", "   "), ("wake.word", "a" * 21), ("wake.word", "hey-computer"),
     ("wake.word", 5), ("paused", "yes")])
@@ -39,6 +40,15 @@ def test_save_rejects_bad_keys_and_values(key, value):
     with pytest.raises(ValueError):
         settings.save(key, value)
     assert not settings.PATH.exists()
+
+
+@pytest.mark.parametrize("value", ["on", "off"])
+def test_mic_while_busy_accepts_on_and_off(value):
+    settings.save("skydive.mic_while_busy", value)
+    cfg = Config()
+    cfg.skydive.mic_while_busy = "unset"
+    assert settings.apply_overrides(cfg) == {"skydive.mic_while_busy": value}
+    assert cfg.skydive.mic_while_busy == value
 
 
 def test_save_keeps_other_keys_in_the_file():
@@ -57,11 +67,12 @@ def test_bad_file_is_ignored_with_a_log_line(text, capsys):
 
 def test_bad_values_are_dropped_and_other_config_is_untouched(capsys):
     settings.PATH.write_text(json.dumps({"skydive.busy_wake": "loud", "skydive.prewarm": True, "stt.model": "x",
-                                         "wake.word": "a" * 30}))
+                                         "wake.word": "a" * 30, "skydive.mic_while_busy": "yes"}))
     cfg = Config()
     assert settings.apply_overrides(cfg) == {"skydive.prewarm": True}
-    assert cfg.skydive.busy_wake == "listen" and cfg.stt == Config().stt and cfg.wake == Config().wake
-    assert capsys.readouterr().out.count("settings: ignoring") == 3
+    assert cfg.skydive.busy_wake == "listen" and cfg.skydive.mic_while_busy == "off"
+    assert cfg.stt == Config().stt and cfg.wake == Config().wake
+    assert capsys.readouterr().out.count("settings: ignoring") == 4
 
 
 def test_missing_file_means_no_overrides(capsys):

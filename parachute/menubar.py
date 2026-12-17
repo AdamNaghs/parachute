@@ -44,6 +44,7 @@ def view(status: dict, cfg, rep: dict, now: float) -> dict:
         "paused": status["state"] == "paused",
         "listen": sd.busy_wake == "listen",
         "queue": sd.busy_wake == "queue",
+        "mic_busy": sd.mic_while_busy == "on",
         "prewarm": sd.prewarm,
         **{f"linger{n}": sd.reply_linger_s == n for n in LINGERS},
         "wake": f'Wake word: "{cfg.wake.word}"…',
@@ -54,6 +55,10 @@ def change(ctl, key: str, value) -> None:
     """Every menu setting: write settings.json, then the controller re-reads it."""
     settings.save(key, value)
     ctl.apply_settings()
+
+
+def toggle_mic_while_busy(ctl) -> None:
+    change(ctl, "skydive.mic_while_busy", "off" if ctl.cfg.skydive.mic_while_busy == "on" else "on")
 
 
 class Stats:
@@ -156,6 +161,7 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
     busy = submenu(menu, "When Skydive is busy")
     add(busy, "listen", "Turn on its mic (listen)", lambda: change(ctl, "skydive.busy_wake", "listen"))
     add(busy, "queue", "Queue my command", lambda: change(ctl, "skydive.busy_wake", "queue"))
+    add(menu, "mic_busy", "Mic on while Skydive works", lambda: toggle_mic_while_busy(ctl))
     add(menu, "prewarm", "Open Skydive early (prewarm)",
         lambda: change(ctl, "skydive.prewarm", not ctl.cfg.skydive.prewarm))
     linger = submenu(menu, "Keep answers on screen")
