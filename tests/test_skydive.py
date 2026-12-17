@@ -1,38 +1,65 @@
-"""Pure-logic tests for parachute.skydive. Nothing here sends keys or touches Skydive."""
+"""Pure-logic tests for parachute.skydive. Nothing here sends keys or touches Skydive: AX is faked."""
 import pytest
 
 from parachute import skydive
 
-MICWATCH = "349\t0\tcom.apple.mediaremoted\n402\t0\t\n9001\t0\tcom.openai.sky.dive\n9002\t{cua}\tcom.openai.sky.CUAService\n"
+MICWATCH = "349\t0\tcom.apple.mediaremoted\n402\t0\t\n9001\t0\tcom.openai.sky.dive\n692\t{r}\tcom.apple.replayd\n"
 
 
 def test_parse_micwatch():
-    assert not skydive._parse_micwatch(MICWATCH.format(cua=0))
-    assert skydive._parse_micwatch(MICWATCH.format(cua=1))
-    assert not skydive._parse_micwatch("1\t1\tcom.apple.Safari\n")  # other apps recording don't count
+    assert not skydive._parse_micwatch(MICWATCH.format(r=1))  # Skydive itself never shows input 1
+    assert skydive._parse_micwatch(MICWATCH.format(r=1), skydive.REPLAYD)
+    assert not skydive._parse_micwatch(MICWATCH.format(r=0), skydive.REPLAYD)
     assert not skydive._parse_micwatch("")
 
 
-def row(label, actions=("AXPress",), role="AXButton", **extra):
-    """A fake AX row; the element is the label string itself."""
-    node = {"Role": role, "Subrole": None, "Title": None, "Description": label, "Help": None, "Value": None,
-            "Enabled": True, "Focused": False, "Actions": list(actions), **extra}
-    return (0, node, label)
+# --- Skydive's panel states, with the exact labels and values from probe v2.
+def node(role, desc=None, value=None, title=None, press=False):
+    return {"Role": role, "Subrole": None, "Title": title, "Description": desc, "Help": desc, "Value": value,
+            "Enabled": True, "Focused": False, "Actions": ["AXPress"] if press else []}
+
+
+def btn(desc, value=None):
+    return node("AXButton", desc, value, press=True)
+
+
+def text(value):
+    return node("AXStaticText", value=value)
+
+
+FIELD = node("AXTextArea", "Instructions", press=True)
+STOP, DISMISS, USAGE = btn("Stop Skydive"), btn("Dismiss usage notice"), node("AXStaticText", "Usage", "Weekly usage · 10%")
+PANELS = {
+    "typing": [text("Control computer"), FIELD, STOP, btn("Speak to Skydive")],
+    "connecting": [text("Starting voice…"), FIELD, STOP, btn("Cancel voice connection", "Starting voice…"),
+                   DISMISS, USAGE],
+    "listening": [text("Talk or type"), FIELD, btn("Mute microphone", "Listening"), STOP, DISMISS, USAGE],
+    "muted": [text("Control computer"), FIELD, btn("Unmute microphone", "Microphone muted"), STOP],
+    "pill": [btn("Expand voice input", "Listening"), STOP, btn("Expand voice input", "Listening"), DISMISS, USAGE],
+    "working": [btn("Stop and hide composer"), FIELD, btn("Speak to Skydive"), STOP],
+    "working_listening": [btn("Stop and hide composer"), FIELD, btn("Mute microphone", "Listening"), STOP,
+                          text("Working")],
+}
+FORBIDDEN = {"Stop Skydive", "Dismiss usage notice", "Stop and hide composer"}
+VOICE_ONLY = {"Speak to Skydive", "Unmute microphone"}  # only ensure_voice may press these
 
 
 class FakeSkydive:
-    """Panel, mic and AX controls as probe run 1 saw them. stop_label is the (unknown) stop-listening control."""
+    """A panel state machine. `panel` is the current state, or "hidden" with `last` the state Control+Space
+    restores (Skydive resumes its last mode). `replayd` models micwatch's com.apple.replayd line."""
 
-    def __init__(self, monkeypatch, mic, visible=True, minimize_stops_mic=True, ax_mic_works=True,
-                 stop_label="Stop listening", field_actions=("AXShowMenu", "AXPress"), send_button=False,
-                 set_value_err=0):
-        self.mic, self.visible, self.running = mic, visible, True
-        self.minimize_stops_mic, self.ax_mic_works, self.stop_label = minimize_stops_mic, ax_mic_works, stop_label
-        self.field_actions, self.send_button, self.set_value_err = field_actions, send_button, set_value_err
-        self.keys, self.value = [], None
-        monkeypatch.setattr(skydive, "mic_active", lambda: self.mic)
-        monkeypatch.setattr(skydive, "is_visible", lambda: self.visible)
+    def __init__(self, monkeypatch, panel, expand_to="listening", minimize_stops_listening=True, set_value_err=0):
+        self.panel, self.last, self.running, self.replayd = panel, panel, True, False
+        self.moves = {("pill", "Expand voice input"): expand_to, ("listening", "Mute microphone"): "muted",
+                      ("connecting", "Cancel voice connection"): "typing",
+                      ("muted", "Unmute microphone"): "listening", ("typing", "Speak to Skydive"): "listening"}
+        self.minimize_stops_listening, self.set_value_err = minimize_stops_listening, set_value_err
+        self.keys, self.rows_calls, self.replayd_calls = [], 0, 0
+        if panel == "hidden":
+            self.last = "typing"
+        monkeypatch.setattr(skydive, "is_visible", lambda: self.panel != "hidden")
         monkeypatch.setattr(skydive, "is_running", lambda: self.running)
+        monkeypatch.setattr(skydive, "_replayd_input", self.replayd_input)
         monkeypatch.setattr(skydive, "_check_accessibility", lambda: None)
         monkeypatch.setattr(skydive, "_press", self.press)
         monkeypatch.setattr(skydive, "_ax_rows", self.rows)
@@ -43,38 +70,38 @@ class FakeSkydive:
         monkeypatch.setattr(skydive.time, "sleep", lambda s: None)
 
     def rows(self):
-        if not self.visible:
+        self.rows_calls += 1
+        if self.panel == "hidden":
             return []
-        rows = [row("Control computer", (), "AXStaticText"), row("Instructions", self.field_actions, "AXTextArea"),
-                row("Stop Skydive"), row("Speak to Skydive")]
-        if self.mic and self.stop_label:
-            rows.append(row(self.stop_label))
-        if self.send_button:
-            rows.append(row("Send"))
-        return rows
+        window = node("AXWindow", title="Skydive Launcher")
+        return [(0, window, "window")] + [(1, n, n["Description"] or n["Value"]) for n in PANELS[self.panel]]
+
+    def replayd_input(self):
+        self.replayd_calls += 1
+        return self.replayd
 
     def press(self, key, flags=0):
-        assert (key, flags) == MIN
+        assert (key, flags) == MIN  # only Control+Space ever goes system-wide
         self.keys.append(MIN)
-        self.visible = not self.visible
-        if not self.visible and self.minimize_stops_mic:
-            self.mic = False
+        if self.panel == "hidden":
+            self.panel, self.replayd = self.last, False
+        else:
+            listening = self.panel in ("listening", "pill", "connecting", "working_listening")
+            self.last, self.panel = self.panel, "hidden"
+            self.replayd = listening and not self.minimize_stops_listening
 
     def ax_press(self, el, action="AXPress"):
-        self.keys.append((el, action))
-        if self.ax_mic_works and el == "Speak to Skydive":
-            self.mic = True
-        elif self.ax_mic_works and el == self.stop_label:
-            self.mic = False
+        self.keys.append(el)
+        self.panel = self.moves.get((self.panel, el), self.panel)
         return 0
 
-    def set_value(self, el, text):
-        self.keys.append((el, "set", text))
+    def set_value(self, el, value):
+        self.keys.append(("set", el, value))
         return self.set_value_err
 
     def quit(self):
         self.keys.append("quit")
-        self.running = self.visible = self.mic = False
+        self.running, self.panel, self.replayd = False, "hidden", False
 
 
 @pytest.fixture
@@ -82,14 +109,12 @@ def fast_clock(monkeypatch):
     t = [0.0]
 
     def tick():
-        t[0] += 0.5
+        t[0] += 0.1
         return t[0]
     monkeypatch.setattr(skydive.time, "monotonic", tick)
 
 
 MIN = (skydive._SPACE, skydive._CTRL)
-SPEAK = ("Speak to Skydive", "AXPress")
-STOP_LISTENING = ("Stop listening", "AXPress")
 
 
 def test_press_refuses_everything_but_control_space(monkeypatch):
@@ -106,137 +131,172 @@ def test_press_refuses_everything_but_control_space(monkeypatch):
     assert posted == [(skydive._SPACE, True, skydive._CTRL), (skydive._SPACE, False, skydive._CTRL)]
 
 
-def test_minimize_presses_control_space_only_when_visible(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=False)
-    assert skydive.end_session("minimize") == "minimize"
-    assert f.keys == [MIN]
-    f.keys.clear()
-    assert skydive.end_session("minimize") == "minimize"
-    assert f.keys == []  # already hidden: pressing would reopen it
+def test_stop_listening_labels_are_safe():
+    assert not any("unmute" in x for x in skydive.STOP_LISTENING)
+    assert not {x.lower() for x in FORBIDDEN | VOICE_ONLY} & set(skydive.STOP_LISTENING)
+    for name in skydive.NEVER_PRESS:
+        with pytest.raises(RuntimeError, match="refusing"):
+            skydive._press_named([], name)
 
 
-def test_verified_stops_at_minimize_when_that_kills_mic(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=True)
+def test_listening_values_prefix_match():
+    rows = lambda v: [(0, btn("x", v), "x")]  # noqa: E731
+    assert skydive._ax_listening(rows("Listening"))
+    assert skydive._ax_listening(rows("Starting voice…")) and skydive._ax_listening(rows("Starting voice..."))
+    assert not skydive._ax_listening(rows("Microphone muted"))
+    field = [(0, node("AXTextArea", "Instructions", "listening to music"), "f")]
+    assert not skydive._ax_listening(field)  # the user's command text is never a state
+
+
+@pytest.mark.parametrize("expand_to, pressed", [
+    ("listening", ["Expand voice input", "Mute microphone"]),  # Expand only expands the composer
+    ("typing", ["Expand voice input"]),  # Expand stops listening by itself
+])
+def test_ensure_typing_from_pill(monkeypatch, fast_clock, expand_to, pressed):
+    f = FakeSkydive(monkeypatch, "pill", expand_to=expand_to)
+    assert skydive.ensure_typing()
+    assert f.keys == pressed and not skydive.mic_active()
+
+
+def test_ensure_typing_from_connecting_and_listening(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "connecting")
+    assert skydive.ensure_typing() and f.keys == ["Cancel voice connection"]
+    f.panel, f.keys = "listening", []
+    assert skydive.ensure_typing() and f.keys == ["Mute microphone"] and f.panel == "muted"
+
+
+@pytest.mark.parametrize("panel", ["muted", "typing", "working"])
+def test_ensure_typing_presses_nothing_when_not_listening(monkeypatch, fast_clock, panel):
+    f = FakeSkydive(monkeypatch, panel)
+    assert skydive.ensure_typing()
+    assert f.keys == []  # the old substring search pressed "Unmute microphone" here
+
+
+def test_ensure_typing_gives_up_without_a_known_control(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "listening")
+    f.moves = {}  # Mute does nothing
+    assert not skydive.ensure_typing(timeout_s=1)
+    assert set(f.keys) == {"Mute microphone"}
+
+
+@pytest.mark.parametrize("panel, pressed", [("muted", "Unmute microphone"), ("typing", "Speak to Skydive")])
+def test_ensure_voice(monkeypatch, fast_clock, panel, pressed):
+    f = FakeSkydive(monkeypatch, panel)
+    assert skydive.ensure_voice() and f.keys == [pressed]
+    assert skydive.ensure_voice() and f.keys == [pressed]  # already listening: nothing more
+
+
+@pytest.mark.parametrize("panel, expected", [
+    ("typing", "idle_typing"), ("connecting", "listening"), ("listening", "listening"), ("muted", "muted"),
+    ("pill", "listening"), ("working", "working"), ("working_listening", "working"), ("hidden", "hidden"),
+])
+def test_state_and_busy(monkeypatch, fast_clock, panel, expected):
+    FakeSkydive(monkeypatch, panel)
+    assert skydive.state() == expected
+    assert skydive.busy() == (expected == "working")
+
+
+def test_state_hidden_needs_replayd_off(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "hidden")
+    f.replayd = True
+    assert skydive.state() == "unknown"
+    f.running = False
+    assert skydive.state() == "hidden"
+
+
+def test_mic_active_uses_replayd_only_when_hidden(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "muted")
+    f.replayd = True  # e.g. a screen recorder
+    assert not skydive.mic_active() and f.replayd_calls == 0  # panel visible: AX is the truth
+    f.panel = "pill"
+    assert skydive.mic_active() and f.replayd_calls == 0
+    f.panel = "hidden"
+    assert skydive.mic_active() and f.replayd_calls == 1
+    f.running = False
+    assert not skydive.mic_active() and f.replayd_calls == 1  # not running: no micwatch subprocess
+
+
+def test_open_returns_promptly_on_pill(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "pill")
+    f.panel = "hidden"
+    skydive.open()
+    assert f.keys == [MIN] and f.panel == "pill" and f.rows_calls == 1  # no 2 s wait for Instructions
+
+
+def test_open_skips_control_space_when_visible(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    skydive.open()
+    assert f.keys == []
+
+
+def test_end_session_stops_listening_before_minimize(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "pill")
     assert skydive.end_session("minimize_verified") == "minimize"
-    assert f.keys == [MIN]
+    assert f.keys == ["Expand voice input", "Mute microphone", MIN]
 
 
-def test_verified_falls_back_to_typing(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=True, minimize_stops_mic=False)
-    assert skydive.end_session("minimize_verified") == "typing"
-    # minimize, reopen to reach the control, AX stop-listening, minimize again
-    assert f.keys == [MIN, MIN, STOP_LISTENING, MIN]
-    assert not f.mic and not f.visible
-
-
-def test_verified_falls_back_to_quit(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=True, minimize_stops_mic=False, ax_mic_works=False)
+def test_end_session_quits_if_hidden_skydive_keeps_listening(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "listening", minimize_stops_listening=False)
+    f.moves = {}  # stop-listening controls don't work
     assert skydive.end_session("minimize_verified") == "quit"
-    assert f.keys[-1] == "quit"
+    assert f.keys[-2:] == [MIN, "quit"]
 
 
-def test_quit_action(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=True)
-    assert skydive.end_session("quit") == "quit"
-    assert f.keys == ["quit"]
-
-
-def test_unknown_action(monkeypatch, fast_clock):
-    FakeSkydive(monkeypatch, mic=False)
+def test_end_session_minimize_and_quit(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "listening")
+    assert skydive.end_session("minimize") == "minimize" and f.keys == [MIN]
+    assert skydive.end_session("minimize") == "minimize" and f.keys == [MIN]  # hidden: pressing would reopen
+    assert skydive.end_session("quit") == "quit" and f.keys[-1] == "quit"
     with pytest.raises(ValueError):
         skydive.end_session("nap")
 
 
-def test_ensure_typing_and_voice_press_by_label_only_when_needed(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=False)
-    assert skydive.ensure_typing()
-    assert f.keys == []
-    assert skydive.ensure_voice() and f.mic
-    assert f.keys == [SPEAK]
-    assert skydive.ensure_voice() and f.keys == [SPEAK]  # already on: nothing pressed
-    assert skydive.ensure_typing() and not f.mic
-    assert f.keys == [SPEAK, STOP_LISTENING]
+def test_send_command_sets_value_then_returns_to_pid(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "muted")
+    skydive.send_command("open Safari")
+    assert f.keys == [("set", "Instructions", "open Safari"), "return_to_pid"]
 
 
-def test_ensure_typing_never_presses_speak_or_stop_skydive(monkeypatch, fast_clock):
-    # Mic on but no stop-listening control in the tree: only "Speak to Skydive" and "Stop Skydive" match words.
-    f = FakeSkydive(monkeypatch, mic=True, stop_label=None)
-    assert not skydive.ensure_typing()
-    assert f.keys == []
+def test_send_command_errors_submit_nothing(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", set_value_err=-25205)
+    with pytest.raises(RuntimeError, match="-25205"):
+        skydive.send_command("x")
+    assert f.keys == [("set", "Instructions", "x")]
+    for panel in ("pill", "hidden"):  # no Instructions field / panel hidden
+        f.panel, f.keys = panel, []
+        with pytest.raises(RuntimeError):
+            skydive.send_command("x")
+        assert f.keys == []
 
 
-def test_ensure_typing_reports_failure(monkeypatch, fast_clock):
-    FakeSkydive(monkeypatch, mic=True, ax_mic_works=False)
-    assert not skydive.ensure_typing()
-
-
-def test_open_skips_control_space_when_visible(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=False, visible=True)
-    skydive.open()
-    assert f.keys == []
-    f.visible = False
-    skydive.open()
-    assert f.keys == [MIN] and f.visible
-
-
-def test_stop_task_is_a_no_op_until_probe_v2(monkeypatch, fast_clock):
-    # Was: two Esc presses. System-wide Esc would hit the user's app, so it does nothing for now.
-    f = FakeSkydive(monkeypatch, mic=False, visible=True)
+def test_stop_task_is_a_no_op(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "working_listening")
     skydive.stop_task()
     assert f.keys == []
 
 
-def test_send_command_refuses_when_hidden(monkeypatch, fast_clock):
-    FakeSkydive(monkeypatch, mic=False, visible=False)
-    with pytest.raises(RuntimeError):
-        skydive.send_command("hi")
+@pytest.mark.parametrize("panel", list(PANELS) + ["hidden"])
+def test_forbidden_buttons_are_never_pressed(monkeypatch, fast_clock, panel):
+    f = FakeSkydive(monkeypatch, panel)
+    calls = [skydive.state, skydive.busy, skydive.mic_active, skydive.ensure_typing, skydive.stop_task,
+             skydive.open, lambda: skydive.end_session("minimize_verified"), skydive.open, skydive.ensure_typing]
+    for call in calls:
+        call()
+    pressed = {k for k in f.keys if isinstance(k, str)}
+    assert not pressed & (FORBIDDEN | VOICE_ONLY)
+    skydive.ensure_voice()
+    assert not {k for k in f.keys if isinstance(k, str)} & FORBIDDEN
 
 
-@pytest.mark.parametrize("kwargs, submitted", [
-    ({"field_actions": ("AXPress", "AXConfirm")}, ("Instructions", "AXConfirm")),
-    ({"send_button": True}, ("Send", "AXPress")),
-    ({}, "return_to_pid"),
-])
-def test_send_command_sets_value_then_first_submit_method(monkeypatch, fast_clock, kwargs, submitted):
-    f = FakeSkydive(monkeypatch, mic=False, **kwargs)
-    skydive.send_command("open Safari")
-    assert f.keys == [("Instructions", "set", "open Safari"), submitted]
+def test_on_press_hook(monkeypatch, fast_clock):
+    FakeSkydive(monkeypatch, "pill")
+    seen = []
+    monkeypatch.setattr(skydive, "on_press", seen.append)
+    skydive.ensure_typing()
+    assert seen == ["expand voice input", "mute microphone"]
 
 
-def test_send_command_submit_order_is_configurable(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=False, field_actions=("AXConfirm",), send_button=True)
-    monkeypatch.setattr(skydive, "SUBMIT_ORDER", ("return", "confirm"))
-    skydive.send_command("x")
-    assert f.keys == [("Instructions", "set", "x"), "return_to_pid"]
-
-
-def test_find_ignores_command_text_in_the_field():
-    rows = [row("Instructions", ("AXPress",), "AXTextArea", Value="send a mail and mute the volume"),
-            row("Speak to Skydive")]
-    assert skydive._ax_find(rows, skydive.SEND_WORDS) is None
-    assert skydive._ax_find(rows, skydive.STOP_LISTENING_WORDS, skydive.STOP_LISTENING_EXCLUDE) is None
-
-
-def test_send_command_set_value_error_submits_nothing(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=False, set_value_err=-25205)
-    with pytest.raises(RuntimeError, match="-25205"):
-        skydive.send_command("x")
-    assert f.keys == [("Instructions", "set", "x")]
-
-
-def test_state(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, mic=False, visible=False)
-    assert skydive.state() == "hidden"
-    f.visible = True
-    assert skydive.state() == "idle_typing"
-    f.mic = True
-    assert skydive.state() == "listening"
-    extra = [row("Working", (), "AXStaticText"), row("review my email", (), "AXTextArea")]
-    monkeypatch.setattr(skydive, "_ax_rows", lambda: f.rows() + extra)
-    assert skydive.state() == "working"  # the command text "review ..." in the field is ignored
-
-
-# --- AX helpers, with a fake tree: dicts stand in for AXUIElements.
+# --- AX walk over a fake element tree: dicts stand in for AXUIElements.
 def ax(role, children=(), actions=(), **attrs):
     return {"AXRole": role, "AXChildren": list(children), "actions": list(actions),
             **{"AX" + k: v for k, v in attrs.items()}}
@@ -249,35 +309,24 @@ def fake_ax(monkeypatch):
 
 
 PANEL = ax("AXWindow", [
-    ax("AXStaticText", Value="Listening"),
+    ax("AXStaticText", Value="Talk or type"),
     ax("AXGroup", [
-        ax("AXButton", actions=["AXPress"], Description="Stop Skydive and Hide Composer", Enabled=True),
-        ax("AXButton", actions=["AXPress"], Description="Mute microphone", Enabled=True),
-        ax("AXButton", actions=["AXPress"], Title="Stop", Enabled=True),
+        ax("AXButton", actions=["AXPress"], Description="Mute microphone", Value="Listening", Enabled=True),
+        ax("AXButton", actions=["AXPress"], Description="Stop Skydive", Enabled=True),
     ]),
-    ax("AXTextArea", Value="x" * 200, Focused=True),
-])
+    ax("AXTextArea", Value="x" * 200, Description="Instructions"),
+], Title="Skydive Launcher")
 
 
 def test_ax_walk_order_depth_and_limits(fake_ax):
     rows = skydive._ax_walk([PANEL])
     assert [(d, n["Role"]) for d, n, _ in rows] == [
-        (0, "AXWindow"), (1, "AXStaticText"), (1, "AXGroup"), (2, "AXButton"), (2, "AXButton"), (2, "AXButton"),
-        (1, "AXTextArea")]
+        (0, "AXWindow"), (1, "AXStaticText"), (1, "AXGroup"), (2, "AXButton"), (2, "AXButton"), (1, "AXTextArea")]
     assert len(rows[-1][1]["Value"]) == 80  # long values are truncated
     assert len(skydive._ax_walk([PANEL], max_depth=1)) == 4
     assert len(skydive._ax_walk([PANEL], limit=2)) == 2
-
-
-def test_ax_find_and_summary(fake_ax):
-    rows = skydive._ax_walk([PANEL])
-    assert skydive._ax_find(rows, ("mute", "microphone"))[1]["Description"] == "Mute microphone"
-    assert skydive._ax_find(rows, ("stop",), ("hide",))[1]["Title"] == "Stop"
-    assert skydive._ax_find(rows, ("listening",)) is None  # static text isn't pressable
-    s = skydive._ax_summary(rows)
-    assert "'Listening'" in s and "'Mute microphone'" in s and s.endswith("stop_enabled=True")
-    rows[5][1]["Enabled"] = False
-    assert skydive._ax_summary(rows).endswith("stop_enabled=False")
+    assert skydive._state(rows) == "listening"
+    assert skydive._ax_named(rows, "mute microphone")[1]["Value"] == "Listening"
 
 
 def _probe():
@@ -290,15 +339,22 @@ def _probe():
     return mod
 
 
-def test_probe_timeline_settles():
+def test_probe_task_timeline_settles():
     settled = _probe().settled
-    assert not settled(4, 0, False)  # nothing happened yet
-    assert not settled(20, 17, True)  # changed 3 s ago
-    assert settled(30, 10, True)
-    assert settled(45, 44, True)  # hard cap
+    assert not settled(t=10, last_busy=9, last_change=0)  # busy 1 s ago
+    assert not settled(t=20, last_busy=5, last_change=10)  # changed 10 s ago
+    assert settled(t=30, last_busy=5, last_change=14)
+    assert settled(t=60, last_busy=59, last_change=59)  # hard cap
+
+
+def test_probe_pill_detection():
+    probe = _probe()
+    rows = lambda panel: [(1, n, None) for n in PANELS[panel]]  # noqa: E731
+    assert probe.is_pill(rows("pill"))
+    assert not probe.is_pill(rows("listening")) and not probe.is_pill(rows("typing"))
 
 
 def test_probe_ax_line(fake_ax):
-    _, node, _ = skydive._ax_walk([PANEL])[3]
-    assert _probe().ax_line(2, node) == (
-        "    AXButton description='Stop Skydive and Hide Composer' enabled=True actions=AXPress")
+    _, node_, _ = skydive._ax_walk([PANEL])[3]
+    assert _probe().ax_line(2, node_) == (
+        "    AXButton description='Mute microphone' value='Listening' enabled=True actions=AXPress")

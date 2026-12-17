@@ -9,6 +9,11 @@ Skydive facts (verified 2026-12-16 on this Mac, Skydive 26.1214.1002552):
   Accessibility (AX) on Skydive's own elements, which works whatever has focus.
 - Billing: "Usage starts when you type or Skydive begins listening." Listening while you're
   silent is billed. Whether an open, idle, Typing-mode Skydive is billed is unknown.
+- Probe v2: micwatch never sees Skydive's mic (it likely records via ScreenCaptureKit, shown as
+  com.apple.replayd), so "listening" is read from the AX tree. Panel states (window "Skydive Launcher"):
+  typing composer, voice connecting, voice listening, voice muted, and a voice pill the listening
+  composer collapses into by itself after a few seconds. A task adds "Stop and hide composer"; when it
+  finishes, every Skydive window disappears.
 NEVER post mouse events: any mouse movement hands control back from Skydive to the user.
 """
 import subprocess
@@ -36,17 +41,25 @@ _MICWATCH = _ROOT / "helpers/bin/micwatch"
 _SPACE, _RETURN = 49, 36
 _CTRL = Quartz.kCGEventFlagMaskControl
 
-# AX labels (Title/Description/Help, case-insensitive) from probe run 1. Tune these after probe v2.
-INSTRUCTIONS = "instructions"  # the AXTextArea we put commands into
-SPEAK = "speak to skydive"  # starts listening
-STOP_SKYDIVE = "stop skydive"
-STOP_LISTENING_WORDS = ("mute", "stop speaking", "stop listening", "microphone", "speak")
-STOP_LISTENING_EXCLUDE = (STOP_SKYDIVE, SPEAK)  # never press these to stop listening
-SEND_WORDS = ("send", "submit")
-SUBMIT_ORDER = ("confirm", "send_button", "return")  # first applicable method wins; reorder after probe v2
-# shortcut: state labels are guesses from the app binary's strings; replace with what probe v2 shows.
-STATE_LABELS = (("review", ("review",)), ("working", ("working",)), ("voice_paused", ("voice paused",)),
-                ("muted", ("microphone muted", "unmute")), ("listening", ("listening",)))
+# Exact AX labels (Title/Description/Help, or Value of non-text nodes), lowercased, from probe v2 (2026-12-17).
+LAUNCHER = "skydive launcher"  # window title; absent = panel hidden (AX can't see Skydive then)
+INSTRUCTIONS = "instructions"  # AXTextArea we put commands into (typing, connecting, listening, muted)
+SPEAK = "speak to skydive"  # typing composer: starts voice
+UNMUTE = "unmute microphone"  # muted voice composer (value "Microphone muted")
+MUTED = "microphone muted"
+EXPAND = "expand voice input"  # voice pill (value "Listening"); may expand or stop listening (probe v3)
+CANCEL = "cancel voice connection"  # voice connecting (value "Starting voice…")
+STOP_AND_HIDE = "stop and hide composer"  # present while a task runs
+WORKING = "working"  # brief AXStaticText during a task
+STOP_SKYDIVE = "stop skydive"  # always present; effect unknown
+DISMISS = "dismiss usage notice"
+# Pressed in this order until AX stops showing "listening": pill -> Expand, then composer -> Mute.
+STOP_LISTENING = ("mute microphone", CANCEL, EXPAND)
+LISTENING_VALUES = ("listening", "starting voice")  # prefix of a non-text node's Value; the ellipsis varies
+NEVER_PRESS = (STOP_SKYDIVE, DISMISS, STOP_AND_HIDE)  # _press_named refuses these (the probe may press Stop and hide)
+assert not any("unmute" in x or x in NEVER_PRESS + (SPEAK, UNMUTE) for x in STOP_LISTENING)
+REPLAYD = "com.apple.replayd"
+on_press = None  # optional callback(label) for every label this module presses; the probe logs with it
 
 
 def _wait(pred, timeout_s: float, step_s: float = 0.1) -> bool:
@@ -82,26 +95,35 @@ def is_visible() -> bool:
     return bool(_windows())
 
 
-def _parse_micwatch(text: str) -> bool:
+def _parse_micwatch(text: str, prefix: str = BUNDLE_PREFIX) -> bool:
+    """True if a micwatch line whose bundle id starts with `prefix` has input 1."""
     for line in text.splitlines():
         parts = line.split("\t")
-        if len(parts) == 3 and parts[1] == "1" and parts[2].startswith(BUNDLE_PREFIX):
+        if len(parts) == 3 and parts[1] == "1" and parts[2].startswith(prefix):
             return True
     return False
 
 
-def mic_active() -> bool:
-    """True if any com.openai.sky.* process is capturing the mic (helpers/bin/micwatch)."""
+def _replayd_input() -> bool:
+    """micwatch: is com.apple.replayd (ScreenCaptureKit's daemon) capturing audio?"""
     if not _MICWATCH.exists():
         subprocess.run([str(_ROOT / "scripts/build_helpers.sh")], check=True, capture_output=True)
     out = subprocess.run([str(_MICWATCH)], check=True, capture_output=True, text=True, timeout=5).stdout
-    return _parse_micwatch(out)
+    return _parse_micwatch(out, REPLAYD)
+
+
+def mic_active() -> bool:
+    """True if Skydive is listening: from its AX tree, or (only while its panel is hidden) replayd."""
+    rows = _ax_rows()
+    if _ax_listening(rows):
+        return True
+    # shortcut: replayd is an unconfirmed proxy (any screen recorder trips it); drop or keep after probe v3
+    return is_running() and _ax_named(rows, LAUNCHER) is None and _replayd_input()
 
 
 # --- Accessibility (AX) tree: read Skydive's state and press its buttons without keystrokes. Needs AX trust.
 _AX_FIELDS = ("Role", "Subrole", "Title", "Description", "Help", "Value", "Enabled", "Focused")
 _TEXT_ROLES = ("AXTextArea", "AXTextField")  # their Value is user text ("send mail"), never a control label
-_STATE_WORDS = ("listen", "mute", "microphone", "voice", "pause", "working", "stop", "review", "think")
 
 
 def _ax_attr(el, name: str):
@@ -153,34 +175,45 @@ def _ax_label(node: dict) -> str:
     return " ".join(str(node[k]) for k in ("Title", "Description", "Help", "Value") if node.get(k))
 
 
+def _ax_labels(rows) -> list[str]:
+    """Every non-empty label in order: a compact, comparable view of the panel."""
+    return [lb[:40] for _, n, _ in rows if (lb := _ax_label(n))]
+
+
 def _ax_rows() -> list:
+    """Skydive's AX tree. Empty without AX trust or when Skydive isn't running: never raises."""
     return _ax_walk(_ax_roots())
 
 
 def _ax_named(rows, name: str):
-    """First row whose Title, Description or Help equals `name` (case-insensitive)."""
+    """First row whose Title, Description or Help (or Value, for non-text nodes) equals `name`, case-insensitive."""
     for row in rows:
-        if any(str(row[1].get(k) or "").lower() == name for k in ("Title", "Description", "Help")):
+        n = row[1]
+        keys = ("Title", "Description", "Help") + (() if n["Role"] in _TEXT_ROLES else ("Value",))
+        if any(str(n.get(k) or "").lower() == name for k in keys):
             return row
     return None
 
 
-def _ax_find(rows, words, exclude=()):
-    """First pressable non-text row whose label contains any of `words` and none of `exclude` (case-insensitive)."""
-    for row in rows:
-        if row[1]["Role"] in _TEXT_ROLES:
-            continue
-        label = _ax_label(row[1]).lower()
-        if "AXPress" in row[1]["Actions"] and any(w in label for w in words) and not any(x in label for x in exclude):
-            return row
-    return None
+def _ax_listening(rows) -> bool:
+    return any(str(n.get("Value") or "").lower().startswith(LISTENING_VALUES)
+               for _, n, _ in rows if n["Role"] not in _TEXT_ROLES)
 
 
-def _ax_summary(rows) -> str:
-    """Compact, comparable state: state-ish labels present and whether a Stop button is enabled."""
-    labels = sorted({lb[:40] for _, n, _ in rows if (lb := _ax_label(n)) and any(w in lb.lower() for w in _STATE_WORDS)})
-    stop = _ax_find(rows, ("stop",), ("hide", "listening"))
-    return f"labels={labels} stop_enabled={bool(stop and stop[1]['Enabled'])}"
+def _busy(rows) -> bool:
+    return _ax_named(rows, STOP_AND_HIDE) is not None or _ax_named(rows, WORKING) is not None
+
+
+def _press_named(rows, name: str) -> bool:
+    """AXPress the control labelled exactly `name`. False if it isn't there or the press failed."""
+    if name in NEVER_PRESS:
+        raise RuntimeError(f"refusing to press {name!r}")
+    row = _ax_named(rows, name)
+    if row is None or _ax_press(row[2]) != 0:
+        return False
+    if on_press:
+        on_press(name)
+    return True
 
 
 def _check_accessibility() -> None:
@@ -234,78 +267,89 @@ def open() -> None:
         _press(_SPACE, _CTRL)
         if not _wait(is_visible, 2):
             raise RuntimeError("Skydive panel did not appear after Control+Space")
-    _wait(lambda: _ax_named(_ax_rows(), INSTRUCTIONS) is not None, 2)  # the panel renders its controls lazily
+    # the panel renders lazily, and may open straight into the voice pill or "connecting"
+    _wait(lambda: any(_ax_named(rows, x) for rows in [_ax_rows()] for x in (INSTRUCTIONS, EXPAND, CANCEL)), 2)
 
 
-def ensure_typing(timeout_s: float = 1.5) -> bool:
-    """If Skydive's mic is on, AXPress its stop-listening control and wait for the mic to go off. True if off."""
+def ensure_typing(timeout_s: float = 4.0) -> bool:
+    """Make Skydive stop listening (the end state may be muted Voice, not Typing). True if not listening.
+
+    Presses the STOP_LISTENING labels in order until AX no longer shows "listening": the voice pill
+    first expands (or stops), then the listening composer gets Mute; "connecting" gets Cancel.
+    """
     if not mic_active():
         return True
     if not is_visible():
         open()
-    row = _ax_find(_ax_rows(), STOP_LISTENING_WORDS, STOP_LISTENING_EXCLUDE)
-    if row is None or _ax_press(row[2]) != 0:
-        return False
-    return _wait(lambda: not mic_active(), timeout_s)
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        rows = _ax_rows()
+        if not _ax_listening(rows):
+            return True
+        name = next((x for x in STOP_LISTENING if _ax_named(rows, x)), None)
+        if name and _press_named(rows, name):
+            before = _ax_labels(rows)
+            _wait(lambda: _ax_labels(_ax_rows()) != before, 1)  # noqa: B023 (called right here)
+        else:
+            time.sleep(0.2)  # the panel animates between states
+    return not _ax_listening(_ax_rows())
 
 
 def ensure_voice(timeout_s: float = 1.5) -> bool:
-    """If Skydive's mic is off, AXPress "Speak to Skydive" and wait for the mic to come on. True if on."""
+    """If Skydive isn't listening, AXPress "Unmute microphone" (muted) or "Speak to Skydive" (typing)
+    and wait for AX to show it listening. True if listening."""
     if mic_active():
         return True
     if not is_visible():
         open()
-    row = _ax_named(_ax_rows(), SPEAK)
-    if row is None or _ax_press(row[2]) != 0:
+    rows = _ax_rows()
+    if not (_press_named(rows, UNMUTE) or _press_named(rows, SPEAK)):
         return False
-    return _wait(mic_active, timeout_s)
-
-
-def _submit(method: str, rows, field) -> bool:
-    """Try one submit method. True if it applied and reported success."""
-    if method == "confirm":
-        return "AXConfirm" in field[1]["Actions"] and _ax_press(field[2], "AXConfirm") == 0
-    if method == "send_button":
-        row = _ax_find(rows, SEND_WORDS)
-        return row is not None and _ax_press(row[2]) == 0
-    if method == "return":
-        _return_to_skydive()
-        return True
-    raise ValueError(f"unknown submit method {method!r}")
+    return _wait(lambda: _ax_listening(_ax_rows()), timeout_s)
 
 
 def send_command(text: str) -> None:
     """Put `text` into Skydive's Instructions field (AXValue) and submit it. No system-wide keystrokes."""
     if not is_visible():
         raise RuntimeError("Skydive panel is not visible; call open() first")
-    rows = _ax_rows()
-    field = _ax_named(rows, INSTRUCTIONS)
-    if field is None:
+    field = _ax_named(_ax_rows(), INSTRUCTIONS)
+    if field is None:  # e.g. the voice pill; ensure_typing() expands it
         raise RuntimeError("Skydive's Instructions field not found in its Accessibility tree")
     err = _ax_set_value(field[2], text)
     if err:
         raise RuntimeError(f"setting Skydive's Instructions text failed (AX error {err})")
-    if not any(_submit(m, rows, field) for m in SUBMIT_ORDER):
-        raise RuntimeError("no submit method worked")
+    _return_to_skydive()  # probe v2: the field has no AXConfirm and there is no Send button; Return submits
 
 
 def stop_task() -> None:
     """Stop the running task without closing Skydive."""
-    # shortcut: does nothing until probe v2 shows whether AXPress on "Stop Skydive" stops the task or closes
-    # Skydive; then press it here. Callers follow with end_session(), which stops billing anyway.
+    # shortcut: does nothing until a probe shows whether "Stop Skydive" or "Stop and hide composer" stops a
+    # task. Callers follow with end_session(), which stops the listening part of billing anyway.
     return
 
 
-def state() -> str:
-    """Best effort: hidden, idle_typing, listening, muted, voice_paused, working or review (AX labels + micwatch)."""
-    mic = mic_active()
-    if not is_visible() and not mic:
+def busy() -> bool:
+    """True while Skydive is acting ("Stop and hide composer" or "Working" in its AX tree)."""
+    return _busy(_ax_rows())
+
+
+def _state(rows) -> str:
+    if _busy(rows):
+        return "working"
+    if _ax_listening(rows):
+        return "listening"
+    if _ax_named(rows, MUTED):
+        return "muted"
+    if _ax_named(rows, SPEAK):
+        return "idle_typing"
+    if _ax_named(rows, LAUNCHER) is None and not (is_running() and _replayd_input()):
         return "hidden"
-    labels = " | ".join(_ax_label(n).lower() for _, n, _ in _ax_rows() if n["Role"] not in _TEXT_ROLES)
-    for name, words in STATE_LABELS:
-        if any(w in labels for w in words):
-            return name
-    return "listening" if mic else "idle_typing"
+    return "unknown"
+
+
+def state() -> str:
+    """working, listening, muted, idle_typing, hidden or unknown, from Skydive's AX tree (+ replayd when hidden)."""
+    return _state(_ax_rows())
 
 
 def _minimize() -> None:
@@ -315,10 +359,11 @@ def _minimize() -> None:
 
 
 def end_session(end_action: str) -> str:
-    """Stop Skydive from billing. Returns the step that left its mic off.
+    """Stop Skydive from billing. Returns the step that left it not listening.
 
     minimize: Control+Space if visible -> "minimize".
-    minimize_verified: minimize; if mic still on, ensure_typing() -> "typing"; if still on, quit -> "quit".
+    minimize_verified: stop listening (AX needs the panel visible), minimize, check -> "minimize";
+        if it still listens, quit -> "quit".
     quit: terminate com.openai.sky.dive -> "quit".
     """
     if end_action == "quit":
@@ -326,13 +371,11 @@ def end_session(end_action: str) -> str:
         return "quit"
     if end_action not in ("minimize", "minimize_verified"):
         raise ValueError(f"unknown end_action {end_action!r}")
+    if end_action == "minimize_verified":
+        ensure_typing()
     _minimize()
-    if end_action == "minimize" or _wait(lambda: not mic_active(), 1):
+    if end_action == "minimize" or _wait(lambda: not mic_active(), 1.5):
         return "minimize"
-    if ensure_typing():
-        _minimize()  # ensure_typing may have reopened the panel
-        if not mic_active():
-            return "typing"
     quit()
     return "quit"
 
