@@ -223,6 +223,28 @@ def test_ensure_typing_presses_nothing_when_not_listening(monkeypatch, fast_cloc
     assert f.keys == []  # the old substring search pressed "Unmute microphone" here
 
 
+def test_ensure_typing_never_control_spaces_a_busy_hidden_skydive(monkeypatch, fast_clock, capsys):
+    f = FakeSkydive(monkeypatch, "hidden", layers=[105])  # acting: agent windows on screen, panel hidden
+    f.replayd = True  # its mic still on
+    assert not skydive.ensure_typing()
+    assert f.keys == [] and f.panel == "hidden"  # no Control+Space, nothing pressed
+    assert "mic_left_on reason=busy_hidden" in capsys.readouterr().err
+
+
+def test_ensure_typing_on_a_busy_visible_skydive_only_mutes(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "working_listening")
+    f.moves[("working_listening", "Mute microphone")] = "working"
+    assert skydive.ensure_typing()
+    assert f.keys == ["Mute microphone"] and f.panel == "working"  # never Control+Space or Stop Skydive
+
+
+def test_ensure_typing_still_opens_a_hidden_idle_skydive(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "hidden")
+    f.last, f.replayd = "listening", True  # hidden while listening, not busy
+    assert skydive.ensure_typing()
+    assert f.keys == [MIN, "Mute microphone"]  # open() (Control+Space) as before, then Mute
+
+
 def test_ensure_typing_gives_up_without_a_known_control(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "listening")
     f.moves = {}  # Mute does nothing

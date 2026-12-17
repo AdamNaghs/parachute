@@ -18,6 +18,7 @@ Skydive facts (verified 2026-12-16 on this Mac, Skydive 26.1214.1002552):
 NEVER post mouse events: any mouse movement hands control back from Skydive to the user.
 """
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -311,6 +312,9 @@ def ensure_typing(timeout_s: float = 4.0) -> bool:
     if not mic_active():
         return True
     if not is_visible():
+        if busy():  # open() is Control+Space: never on a busy Skydive, not even at exit
+            print("skydive: mic_left_on reason=busy_hidden", file=sys.stderr, flush=True)
+            return False
         open()
     end = time.monotonic() + timeout_s
     while time.monotonic() < end:
