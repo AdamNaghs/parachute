@@ -292,7 +292,21 @@ Skydive reads only hardware-level keys (§2), so typed delivery goes through Kar
   - Press a second time only if the launcher is still up and Skydive isn't busy (the panel was unfocused).
 - **App lookups:** keep them fresh. NSWorkspace is stale without a run loop.
 
+### T11–T13 (briefed 2026-12-17 ~02:55)
+- **T11:**
+  - per-step timings in the `command` ledger event;
+  - trim trailing non-speech before STT (the "Since 12." hallucination);
+  - `condition_on_previous_text=False`.
+- **T12 (helper):** key rollover, plus `KEY paste` (⌘V).
+- **T13, instant delivery (the user's choice):**
+  1. type the first char (proves focus);
+  2. put the rest on the clipboard, marked CurrentHostOnly, Transient and Concealed, then ⌘V;
+  3. require an exact match;
+  4. restore the clipboard if its changeCount is still ours;
+  5. Return.
+
 ## 7. Open questions (planner tracks these)
+- Does macOS 26 prompt when parachute reads the clipboard to save it? Does ⌘V from the virtual keyboard paste into Skydive's composer? → planner live test after T12/T13.
 
 - Answered by live runs 1–3 (see §2): 'Working' drops mid-task, so T10 uses the agent windows instead. A clarifying question keeps its context across hide and reopen.
 - Does a visible, idle Typing panel showing an answer bill? This decides how long `reply_linger_s` can be.
