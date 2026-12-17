@@ -306,7 +306,7 @@ Skydive reads only hardware-level keys (§2), so typed delivery goes through Kar
   5. Return.
 
 ## 7. Open questions (planner tracks these)
-- Does macOS 26 prompt when parachute reads the clipboard to save it? Does ⌘V from the virtual keyboard paste into Skydive's composer? → planner live test after T12/T13.
+- Answered live at 03:05 with helper 6f7944f: ⌘V from the virtual keyboard pastes into Skydive's composer (85 chars, exact match, in 0.05 s). Saving the clipboard (0.01 s) and restoring it raised no macOS prompt.
 
 - Answered by live runs 1–3 (see §2): 'Working' drops mid-task, so T10 uses the agent windows instead. A clarifying question keeps its context across hide and reopen.
 - Does a visible, idle Typing panel showing an answer bill? This decides how long `reply_linger_s` can be.
