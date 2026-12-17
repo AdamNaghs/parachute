@@ -114,8 +114,11 @@ In Skydive's settings:
 
   > When you've finished a task, stop listening. I'll wake you when I need you again.
 
-Three parachute options in `config.toml`:
+Four parachute options in `config.toml`:
 
+- `mic_while_busy` (`[skydive]`): whether Skydive's microphone is on while it works on a task.
+  - `"off"` (default): Skydive can't hear you while it works. Say "Computah" to add to the task; `busy_wake` decides what happens next.
+  - `"on"`: parachute turns Skydive's microphone on once the task starts, so you can just talk to add to it, and turns it off when the task ends. Skydive hears everything said near the Mac during the task, and listening may use extra Skydive usage.
 - `busy_wake` (`[skydive]`): what "Computah" does while Skydive is still working on a task.
   - `"listen"` (default) turns on Skydive's microphone, so you can add to the task out loud. "Computah, stop" still stops it.
   - `"queue"` holds your command and sends it as soon as the task finishes.
