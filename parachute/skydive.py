@@ -67,7 +67,8 @@ NEVER_PRESS = (STOP_SKYDIVE, DISMISS, STOP_AND_HIDE)  # _press_named refuses the
 assert not any("unmute" in x or x in NEVER_PRESS + (SPEAK, UNMUTE) for x in STOP_LISTENING)
 REPLAYD = "com.apple.replayd"
 on_press = None  # optional callback(label) for every label this module presses; the probe logs with it
-last_send = {"focus_retry": False, "paste_fallback": False, "clipboard_restore_failed": False}  # last send; no text
+last_send = {"regrab_failed": False, "focus_retry": False, "paste_fallback": False,
+             "clipboard_restore_failed": False}  # the last send_command; no text
 
 
 def _wait(pred, timeout_s: float, step_s: float = 0.1) -> bool:
@@ -165,6 +166,21 @@ def _ax_press(el, action: str = "AXPress") -> int:
 
 def _ax_set_value(el, text: str) -> int:
     return AXUIElementSetAttributeValue(el, "AXValue", text)
+
+
+def focus_composer() -> bool:
+    """Give keyboard focus back to Skydive's Instructions field, AX only: AXFrontmost on the app, then AXFocused
+    on the field. Never Control+Space (on a visible panel it may hide it). True if AX accepted both; never
+    raises. Not proof: send_command still checks the first char before typing or pasting the rest."""
+    try:
+        apps, field = _apps(), _ax_named(_ax_rows(), INSTRUCTIONS)
+        if not apps or field is None:
+            return False
+        app = AXUIElementCreateApplication(apps[0].processIdentifier())
+        return (AXUIElementSetAttributeValue(app, "AXFrontmost", True) == 0
+                and AXUIElementSetAttributeValue(field[2], "AXFocused", True) == 0)
+    except Exception:
+        return False
 
 
 def _ax_roots() -> list:
@@ -358,12 +374,13 @@ def send_command(text: str) -> None:
     then match exactly, or this raises RuntimeError without pressing Return. Error messages never contain the
     command text.
     """
-    last_send.update(focus_retry=False, paste_fallback=False, clipboard_restore_failed=False)
+    last_send.update(regrab_failed=False, focus_retry=False, paste_fallback=False, clipboard_restore_failed=False)
     text = keyboard.normalize(text)
     if not text:
         raise RuntimeError("command is empty after converting it to plain ASCII")
     if not is_visible():
         raise RuntimeError("Skydive panel is not visible; call open() first")
+    last_send["regrab_failed"] = not focus_composer()  # the user may have clicked elsewhere since it opened
     if not _type_first(text[0]):
         last_send["focus_retry"] = True
         if busy():  # Skydive ignores Control+Space while busy

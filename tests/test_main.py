@@ -474,6 +474,18 @@ def test_bare_wake_then_silence_is_no_followup(env, stream):
     assert env.sky.calls == [] and not env.ctl.active
 
 
+def test_bare_wake_while_visible_regrabs_focus_at_the_chime(env):
+    env.ctl.chime = lambda: env.sky.calls.append(("chime",))
+    env.sky.visible = True  # e.g. the reply linger: the panel is up, focus may be elsewhere
+    env.say("Computah", "open Finder")
+    assert names(env.sky) == ["focus_composer", "chime", "open", "ensure_typing", "send_command"]
+    env.sky.calls.clear()
+    env.sky.visible = False  # hidden: open() comes later; send_command regrabs before typing
+    env.ctl.active = False
+    env.say("Computah", "open Finder")
+    assert names(env.sky) == ["chime", "open", "ensure_typing", "send_command"]
+
+
 def test_guard_fires_only_after_silence(env):
     env.sky.mic = True
     silent = env.cfg.guard.silent_listen_s

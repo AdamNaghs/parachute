@@ -1,5 +1,6 @@
 """Pure-logic tests for parachute.skydive. Nothing here sends keys or touches Skydive: AX is faked."""
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -52,10 +53,11 @@ class FakeSkydive:
     the CGWindow layers of Skydive's other on-screen windows (105/106 agent, 102 reply overlay)."""
 
     def __init__(self, monkeypatch, panel, expand_to="listening", minimize_stops_listening=True, set_value_err=0,
-                 sticky=False, focus=True, mangle=False, unfocused=False, layers=()):
+                 sticky=False, focus=True, mangle=False, unfocused=False, layers=(), regrab_works=True):
         self.sticky = sticky  # Control+Space never hides the panel
         self.unfocused, self.layers = unfocused, list(layers)  # unfocused: the 1st Control+Space only focuses it
         self.focus, self.mangle, self.on_return = focus, mangle, None  # fake virtual keyboard
+        self.regrab_works = regrab_works  # AXFocused on the field really moves keyboard focus there
         self.panel, self.last, self.running, self.replayd = panel, panel, True, False
         self.moves = {("pill", "Expand voice input"): expand_to, ("listening", "Mute microphone"): "muted",
                       ("connecting", "Cancel voice connection"): "typing",
@@ -66,6 +68,10 @@ class FakeSkydive:
             self.last = "typing"
         monkeypatch.setattr(skydive, "is_visible", lambda: self.panel != "hidden")
         monkeypatch.setattr(skydive, "is_running", lambda: self.running)
+        monkeypatch.setattr(skydive, "_apps", lambda *a: [SimpleNamespace(processIdentifier=lambda: 4242)]
+                            if self.running else [])
+        monkeypatch.setattr(skydive, "AXUIElementCreateApplication", lambda pid: "app")
+        monkeypatch.setattr(skydive, "AXUIElementSetAttributeValue", self.ax_set)  # focus_composer's AX writes
         monkeypatch.setattr(skydive, "_windows", lambda: [{skydive.Quartz.kCGWindowLayer: n} for n in self.layers])
         monkeypatch.setattr(skydive, "_replayd_input", self.replayd_input)
         monkeypatch.setattr(skydive, "_check_accessibility", lambda: None)
@@ -121,6 +127,12 @@ class FakeSkydive:
         self.keys.append(("set", el, value))
         self.value = value
         return self.set_value_err
+
+    def ax_set(self, el, attr, value):
+        self.keys.append(("ax", attr))
+        if attr == "AXFocused" and self.regrab_works and self.panel != "hidden":
+            self.focus = True
+        return 0
 
     def type_text(self, t):
         self.keys.append(("type", t))
@@ -293,6 +305,7 @@ def test_end_session_minimize_and_quit(monkeypatch, fast_clock):
 CLEAR = ("set", "Instructions", "")
 
 
+REGRAB = [("ax", "AXFrontmost"), ("ax", "AXFocused")]  # focus_composer: AX only, before the first char
 PASTE = ["clipboard_write", ("key", "paste"), "clipboard_clear"]  # then "clipboard_restore" if anything was saved
 
 
@@ -301,17 +314,18 @@ def test_send_command_types_first_char_then_pastes(monkeypatch, fast_clock):
     f.value = "stale draft"
     f.pb.seed({"public.utf8-plain-text": b"the user's copy"})
     skydive.send_command("open Safari")
-    assert f.keys == [CLEAR, ("type", "o")] + PASTE + ["clipboard_restore", ("key", "return")]
+    assert f.keys == REGRAB + [CLEAR, ("type", "o")] + PASTE + ["clipboard_restore", ("key", "return")]
     assert f.value == "open Safari" and f.pb.text() == "the user's copy"
-    assert skydive.last_send == {"focus_retry": False, "paste_fallback": False, "clipboard_restore_failed": False}
+    assert skydive.last_send == {"regrab_failed": False, "focus_retry": False, "paste_fallback": False,
+                                 "clipboard_restore_failed": False}
     f.keys.clear()
     f.value = None
     skydive.send_command(" \u201ccaf\u00e9\u201d\n\U0001F680 ")  # normalized to plain ASCII first
-    assert f.value == '"cafe"' and f.keys == [CLEAR, ("type", '"')] + PASTE + ["clipboard_restore", ("key", "return")]
+    assert f.value == '"cafe"' and f.keys == REGRAB + [CLEAR, ("type", '"')] + PASTE + ["clipboard_restore", ("key", "return")]
     f.keys.clear()
     f.value = None
     skydive.send_command("x")  # one char: nothing to paste, the clipboard is untouched
-    assert f.keys == [CLEAR, ("type", "x"), ("key", "return")]
+    assert f.keys == REGRAB + [CLEAR, ("type", "x"), ("key", "return")]
 
 
 def test_send_command_types_the_rest_when_the_clipboard_is_unreadable(monkeypatch, fast_clock):
@@ -319,7 +333,7 @@ def test_send_command_types_the_rest_when_the_clipboard_is_unreadable(monkeypatc
     f.pb.seed({"public.utf8-plain-text": b"the user's copy", "com.example.promised": None})
     count = f.pb.changeCount()
     skydive.send_command("open Safari")
-    assert f.keys == [CLEAR, ("type", "o"), ("type", "pen Safari"), ("key", "return")]  # no clipboard calls
+    assert f.keys == REGRAB + [CLEAR, ("type", "o"), ("type", "pen Safari"), ("key", "return")]  # no clipboard calls
     assert f.pb.changeCount() == count and f.pb.options == [] and f.value == "open Safari"
     assert skydive.last_send["paste_fallback"] and not skydive.last_send["clipboard_restore_failed"]
     f.keys.clear()
@@ -335,7 +349,7 @@ def test_send_command_paste_mismatch_restores_and_never_returns(monkeypatch, fas
     with pytest.raises(RuntimeError, match="didn't match") as e:
         skydive.send_command("secret plan")
     assert "secret" not in str(e.value) and "plan" not in str(e.value)
-    assert f.keys == [CLEAR, ("type", "s")] + PASTE + ["clipboard_restore"] and f.pb.text() == "the user's copy"
+    assert f.keys == REGRAB + [CLEAR, ("type", "s")] + PASTE + ["clipboard_restore"] and f.pb.text() == "the user's copy"
 
 
 @pytest.mark.parametrize("fail", ["paste", "wait"])
@@ -384,35 +398,71 @@ MISS = [CLEAR, ("type", "o"), ("key", "backspace")]  # first char went to the fr
 REST = [CLEAR, ("type", "o")] + PASTE + [("key", "return")]
 
 
-def test_send_command_focus_retry_focuses_the_panel(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, "typing", focus=False, unfocused=True)  # visible, but another app has focus
+def test_send_command_regrabs_focus_on_a_visible_panel_without_control_space(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", focus=False)  # visible, but the user clicked into another app
     skydive.send_command("open Safari")
-    assert f.keys == MISS + [MIN] + REST and f.panel == "typing" and skydive.last_send["focus_retry"]
+    assert f.keys == REGRAB + REST and MIN not in f.keys  # regrabbed before the first TYPE; never Control+Space
+    assert not skydive.last_send["focus_retry"] and not skydive.last_send["regrab_failed"]
+
+
+def test_send_command_after_open_from_hidden_regrabs_then_types(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "hidden")
+    skydive.open()
+    skydive.send_command("open Safari")
+    assert f.keys == [MIN] + REGRAB + REST  # Control+Space only to open the hidden panel
+
+
+@pytest.mark.parametrize("how", ["raises", "ax_error"])
+def test_failed_regrab_falls_back_to_the_verified_retry_path(monkeypatch, fast_clock, how):
+    f = FakeSkydive(monkeypatch, "typing", focus=False, sticky=True)  # and Control+Space can't fix it either
+
+    def ax_set(el, attr, value):
+        f.keys.append(("ax", attr))
+        if how == "raises":
+            raise RuntimeError("AX went away")
+        return -25200
+    monkeypatch.setattr(skydive, "AXUIElementSetAttributeValue", ax_set)
+    with pytest.raises(RuntimeError, match="keyboard focus"):
+        skydive.send_command("open Safari")
+    assert f.keys == [("ax", "AXFrontmost")] + MISS + [MIN] + MISS  # verified first char only: nothing pasted
+    assert skydive.last_send["regrab_failed"] and ("key", "paste") not in f.keys
+    assert not [k for k in f.keys if str(k).startswith("clipboard")]  # the clipboard was never touched
+
+
+def test_focus_composer_without_a_field_writes_nothing(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "pill")  # the voice pill has no Instructions field
+    assert skydive.focus_composer() is False and f.keys == []
+
+
+def test_send_command_focus_retry_focuses_the_panel(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", focus=False, regrab_works=False, unfocused=True)  # visible, but another app has focus
+    skydive.send_command("open Safari")
+    assert f.keys == REGRAB + MISS + [MIN] + REST and f.panel == "typing" and skydive.last_send["focus_retry"]
 
 
 def test_send_command_focus_retry_reopens_a_panel_the_press_hid(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, "typing", focus=False)
+    f = FakeSkydive(monkeypatch, "typing", focus=False, regrab_works=False)
     skydive.send_command("open Safari")
-    assert f.keys == MISS + [MIN, MIN] + REST  # the retry press hid it; open() brought it back focused
+    assert f.keys == REGRAB + MISS + [MIN, MIN] + REST  # the retry press hid it; open() brought it back focused
 
 
 def test_send_command_focus_retry_only_once(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, "typing", focus=False, sticky=True)  # Control+Space changes nothing
+    f = FakeSkydive(monkeypatch, "typing", focus=False, regrab_works=False, sticky=True)  # Control+Space changes nothing
     with pytest.raises(RuntimeError, match="keyboard focus"):
         skydive.send_command("open Safari")
-    assert f.keys == MISS + [MIN] + MISS
+    assert f.keys == REGRAB + MISS + [MIN] + MISS
     assert f.keys.count(("key", "backspace")) == 2 and ("key", "return") not in f.keys
 
 
 def test_send_command_never_presses_for_focus_while_busy(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, "typing", focus=False, unfocused=True, layers=[105])
+    f = FakeSkydive(monkeypatch, "typing", focus=False, regrab_works=False, unfocused=True, layers=[105])
     with pytest.raises(RuntimeError, match="keyboard focus"):
         skydive.send_command("open Safari")
-    assert f.keys == MISS
+    assert f.keys == REGRAB + MISS
 
 
 def test_send_command_focus_retry_needs_accessibility(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, "typing", focus=False, unfocused=True)
+    f = FakeSkydive(monkeypatch, "typing", focus=False, regrab_works=False, unfocused=True)
     posted = []
     monkeypatch.setattr(skydive, "_press", REAL_PRESS)  # the real press path, posting into a list
     monkeypatch.setattr(skydive, "_post", lambda *a: posted.append(a))
@@ -420,14 +470,14 @@ def test_send_command_focus_retry_needs_accessibility(monkeypatch, fast_clock):
     monkeypatch.setattr(skydive, "AXIsProcessTrusted", lambda: False)
     with pytest.raises(PermissionError):
         skydive.send_command("open Safari")
-    assert f.keys == MISS and posted == []
+    assert f.keys == REGRAB + MISS and posted == []
 
 
 def test_send_command_errors_type_nothing(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "typing", set_value_err=-25205)
     with pytest.raises(RuntimeError, match="-25205"):
         skydive.send_command("x")
-    assert f.keys == [CLEAR]
+    assert f.keys == REGRAB + [CLEAR]
     f.set_value_err, f.keys = 0, []
     with pytest.raises(RuntimeError, match="empty"):
         skydive.send_command("\U0001F680\n")

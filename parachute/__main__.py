@@ -88,6 +88,8 @@ class Controller:
         text = self._listen()
         parsed = parse_command(text, w)
         if parsed and parsed[0] == "wake":  # bare "Computah": chime, then the next utterance is the command
+            if self.sky.is_visible():
+                self.sky.focus_composer()  # AX only; never raises. send_command regrabs again before typing
             self.chime()
             text = self._listen(followup=True)
             parsed = None if text is None else parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
