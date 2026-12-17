@@ -5,7 +5,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from parachute.audio import BLOCK, SAMPLE_RATE, TRAIL_KEEP_S, WAV_PAD_S, Mic, Vad, record_utterance
+from parachute.audio import (BLOCK, SAMPLE_RATE, TRAIL_KEEP_S, WAV_PAD_S, Mic, Vad, record_utterance,
+                             wait_for_speech)
 
 ROOT = Path(__file__).resolve().parent.parent
 needs_vad = pytest.mark.skipif(not (ROOT / "models/silero_vad.onnx").exists(), reason="run scripts/fetch_models.sh")
@@ -83,3 +84,28 @@ def test_record_utterance_trims_trailing_silence_only():
     assert np.array_equal(utt[:keep], np.concatenate([lead] + blocks[:5])) and not utt[keep:].any()
     no_speech = record_utterance(FakeMic(lead, [silence] * 20), LoudVad(), 20 * BLOCK / SAMPLE_RATE, 15)
     assert len(no_speech) == len(lead) + int(TRAIL_KEEP_S * SAMPLE_RATE)
+
+
+def test_drain_forgets_lookback_and_queued_live_blocks():
+    mic = Mic(lookback_s=1.0)  # never entered: no audio device is opened
+    old, new = np.full(BLOCK, 0.5, np.float32), np.full(BLOCK, 0.9, np.float32)
+    for _ in range(3):
+        mic._callback(old[:, None], BLOCK, None, None)  # as if captured while the chime played
+    next(mic.blocks())
+    assert len(mic.lookback()) == BLOCK
+    mic.drain()
+    assert len(mic.lookback()) == 0
+    mic._callback(new[:, None], BLOCK, None, None)
+    mic._q.put(None)  # stream closed
+    assert [b[0] for b in mic.blocks()] == [np.float32(0.9)]
+    mic._q.put(None)
+    mic.drain()  # keeps the end marker: blocks() still ends instead of waiting forever
+    assert list(mic.blocks()) == []
+
+
+def test_wait_for_speech_counts_audio_not_wall_time():
+    speech, silence = np.ones(BLOCK, np.float32), np.zeros(BLOCK, np.float32)
+    assert wait_for_speech(FakeMic(np.zeros(0, np.float32), [silence] * 3 + [speech]), LoudVad(), wait_s=1.0)
+    stream = iter([silence] * 100)
+    assert not wait_for_speech(FakeMic(np.zeros(0, np.float32), stream), LoudVad(), wait_s=0.5)
+    assert len(list(stream)) == 100 - int(0.5 * SAMPLE_RATE / BLOCK)  # stopped after exactly 0.5 s of audio

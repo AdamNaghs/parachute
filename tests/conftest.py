@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from parachute import clipboard, keyboard
+from parachute import clipboard, keyboard, skydive
 
 
 @pytest.fixture(autouse=True)
@@ -74,3 +74,12 @@ def fake_pasteboard(monkeypatch):
     monkeypatch.setattr(clipboard, "_pasteboard", lambda: pb)
     monkeypatch.setattr(clipboard, "NSPasteboard", None)  # any other route to generalPasteboard() fails loudly
     return pb
+
+
+@pytest.fixture(autouse=True)
+def no_real_skydive(monkeypatch):
+    """Every Skydive lookup (AX roots, on-screen windows, is_running, quit) starts at _apps(): tests must fake
+    what they read. Live Skydive state made a test flaky (T14)."""
+    def real_lookup(*a):
+        pytest.fail("a test reached the real Skydive (skydive._apps); fake _windows/_ax_rows/is_running instead")
+    monkeypatch.setattr(skydive, "_apps", real_lookup)

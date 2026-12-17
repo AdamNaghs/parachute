@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 
 from parachute import config, skydive
-from parachute.audio import Mic, Vad, record_utterance
+from parachute.audio import Mic, Vad, record_utterance, wait_for_speech
 from parachute.ledger import Ledger, report
 from parachute.wake import WakeSpotter, parse_command
 
@@ -19,7 +19,8 @@ AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessib
 
 
 def _chime() -> None:
-    subprocess.Popen(["afplay", "/System/Library/Sounds/Tink.aiff"])
+    """Blocks until playback ends, so the follow-up never hears it (its frames are drained after)."""
+    subprocess.run(["afplay", "/System/Library/Sounds/Tink.aiff"], check=False)
 
 
 class Controller:
@@ -61,8 +62,15 @@ class Controller:
             self._end("exit")
         self._flush_mic()
 
-    def _listen(self) -> str:
+    def _listen(self, followup: bool = False) -> str | None:
+        """Record and transcribe one utterance. followup (after the bare wake word's chime): only audio from after
+        the chime counts (the lookback still holds the wake word), and None if nobody speaks within
+        capture.followup_wait_s."""
         c = self.cfg.capture
+        if followup:
+            self.mic.drain()
+            if not wait_for_speech(self.mic, self.vad, getattr(c, "followup_wait_s", 5.0)):
+                return None
         audio = record_utterance(self.mic, self.vad, c.end_silence_s, c.max_command_s)
         self.last_speech = self.heard_at = self.clock()
         text = self.stt.transcribe(audio)
@@ -81,8 +89,8 @@ class Controller:
         parsed = parse_command(text, w)
         if parsed and parsed[0] == "wake":  # bare "Computah": chime, then the next utterance is the command
             self.chime()
-            text = self._listen()
-            parsed = parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
+            text = self._listen(followup=True)
+            parsed = None if text is None else parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
         times = {"open_s": 0.0, "ensure_typing_s": 0.0, "type_s": 0.0}  # where latency_s went (no text)
 
         def timed(key, fn, *args):
@@ -95,6 +103,9 @@ class Controller:
         try:
             if warm:
                 timed("open_s", warm.result)  # re-raises a prewarm error here; the wait is what latency sees
+            if text is None:  # "Computah", then nothing: quietly back to listening for the wake word
+                self.ledger.log("no_followup")
+                return self._waste(warm_at)
             if parsed is None or parsed[0] == "wake":
                 self.ledger.log("false_trigger", text=text)
                 return self._waste(warm_at)

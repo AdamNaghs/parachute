@@ -1,11 +1,15 @@
 import json
 import threading
 import time
+from collections import deque
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 import parachute.__main__ as m
+from parachute.audio import record_utterance as real_record_utterance
+from parachute.audio import wait_for_speech as real_wait_for_speech
 from parachute.config import Config
 from parachute.ledger import Ledger, report
 
@@ -81,6 +85,7 @@ def fake_parse(text, cfg):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "record_utterance", lambda *a: BLOCK)
+    monkeypatch.setattr(m, "wait_for_speech", lambda *a: True)  # the follow-up tests below use the real one
     monkeypatch.setattr(m, "parse_command", fake_parse)
     cfg = Config()
     cfg.skydive.prewarm = False  # tests below the prewarm section cover the plain flow
@@ -88,7 +93,8 @@ def env(tmp_path, monkeypatch):
     stt.sky = sky
     path = tmp_path / "ledger.jsonl"
     chimes = []
-    ctl = m.Controller(cfg, None, spotter, Vad(), stt, sky, Ledger(str(path), now=time.time), clock,
+    ctl = m.Controller(cfg, SimpleNamespace(drain=lambda: None), spotter, Vad(), stt, sky,
+                       Ledger(str(path), now=time.time), clock,
                        chime=lambda: chimes.append(1))
 
     class E:
@@ -386,6 +392,86 @@ def test_bare_wake_chimes_then_takes_next_utterance(env):
     env.say("Computah", "open Finder")
     assert env.chimes == [1]
     assert env.sky.calls[-1] == ("send_command", "open Finder")
+
+
+WAKE, QUEUED, SPEECH = 0.5, 0.3, 0.9  # sample values: the wake word, audio captured before the chime ended, the command
+
+
+class StreamMic:
+    """Like Mic: one shared block stream; lookback() = the last 2 s of blocks read; drain() forgets the lookback
+    and everything captured but not read yet (`queued`)."""
+
+    def __init__(self, lookback, first, queued, after):
+        self.ring = deque(lookback, maxlen=20)
+        self.queue, self.after, self.drains = deque(first + queued), iter(after), 0
+
+    def blocks(self):
+        while self.queue:
+            b = self.queue.popleft()
+            self.ring.append(b)
+            yield b
+        for b in self.after:
+            self.ring.append(b)
+            yield b
+
+    def lookback(self):
+        return np.concatenate(self.ring)
+
+    def drain(self):
+        self.ring.clear()
+        self.queue.clear()
+        self.drains += 1
+
+
+class LoudVad:
+    def is_speech(self, block):
+        return bool(block.any())
+
+
+def blocks(value, n):
+    return [np.full(1600, value, np.float32) for _ in range(n)]
+
+
+@pytest.fixture
+def stream(env, monkeypatch):
+    """env's controller on a StreamMic with the real record_utterance and wait_for_speech; heard = STT input."""
+    monkeypatch.setattr(m, "record_utterance", real_record_utterance)
+    monkeypatch.setattr(m, "wait_for_speech", real_wait_for_speech)
+    heard, transcribe = [], env.stt.transcribe
+    env.stt.transcribe = lambda audio: (heard.append(audio), transcribe(audio))[1]
+    silence_end = int(env.cfg.capture.end_silence_s * 10)  # 1600-sample blocks are 0.1 s
+
+    def run(*texts, first=(), queued=(), after=()):
+        mic = StreamMic(blocks(WAKE, 5), list(first) + blocks(0, silence_end), list(queued), list(after))
+        env.ctl.mic, env.ctl.vad = mic, LoudVad()
+        env.say(*texts)
+        return mic
+    return SimpleNamespace(run=run, heard=heard, silence_end=silence_end)
+
+
+def test_one_breath_command_keeps_the_lookback(env, stream):
+    mic = stream.run("Computah, open Finder")
+    assert mic.drains == 0 and (stream.heard[0] == WAKE).any()  # the wake word is in what Whisper hears
+    assert env.sky.calls[-1] == ("send_command", "open Finder") and env.chimes == []
+
+
+def test_bare_wake_waits_through_a_pause_and_skips_pre_chime_audio(env, stream):
+    after = blocks(0, 20) + blocks(SPEECH, 5) + blocks(0, stream.silence_end)  # 2 s pause, then the command
+    mic = stream.run("Computah", "open Finder", queued=blocks(QUEUED, 6), after=after)
+    assert env.chimes == [1] and mic.drains == 1
+    followup = stream.heard[1]
+    assert (followup == SPEECH).any() and not (followup == WAKE).any() and not (followup == QUEUED).any()
+    assert env.sky.calls[-1] == ("send_command", "open Finder")
+    assert [e["event"] for e in env.events()] == ["wake", "command"]
+
+
+def test_bare_wake_then_silence_is_no_followup(env, stream):
+    wait_blocks = int(env.cfg.capture.followup_wait_s * 10)
+    stream.run("Computah", queued=blocks(QUEUED, 6), after=blocks(0, wait_blocks + 50))
+    assert env.chimes == [1] and len(stream.heard) == 1  # never transcribed again
+    assert [e["event"] for e in env.events()] == ["wake", "no_followup"] and env.events()[-1].keys() == {
+        "event", "ts"}
+    assert env.sky.calls == [] and not env.ctl.active
 
 
 def test_guard_fires_only_after_silence(env):

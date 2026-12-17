@@ -602,6 +602,7 @@ def ax(role, children=(), actions=(), **attrs):
 @pytest.fixture
 def fake_ax(monkeypatch):
     monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: el.get(name))
+    monkeypatch.setattr(skydive, "_windows", lambda: [])  # _state reads agent windows too: never the real ones
     monkeypatch.setattr(skydive, "_ax_actions", lambda el: el["actions"])
 
 

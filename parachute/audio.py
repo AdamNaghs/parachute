@@ -75,6 +75,18 @@ class Mic:
             self._ring.append(block)
             yield block
 
+    def drain(self) -> None:
+        """Forget everything captured so far (lookback and queued live blocks): the next block is newer than now."""
+        self._ring.clear()
+        while self._live:
+            try:
+                block = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if block is None:  # stream closed: keep the end marker for blocks()
+                self._q.put(None)
+                break
+
     def lookback(self) -> np.ndarray:
         """The last `lookback_s` seconds of audio, oldest first."""
         return np.concatenate(self._ring) if self._ring else np.zeros(0, np.float32)
@@ -100,6 +112,19 @@ class Vad:
         while not self._vad.empty():  # we only need the live flag; drop finished segments
             self._vad.pop()
         return self._vad.is_speech_detected()
+
+
+def wait_for_speech(mic: Mic, vad: Vad, wait_s: float) -> bool:
+    """Read blocks until the VAD hears speech (True; that block is then in mic.lookback()) or `wait_s` seconds of
+    audio pass without it (False). Counts audio, not wall-clock time."""
+    heard = 0
+    for block in mic.blocks():
+        if vad.is_speech(block):
+            return True
+        heard += len(block)
+        if heard >= wait_s * SAMPLE_RATE:
+            return False
+    return False
 
 
 TRAIL_KEEP_S = 0.25  # non-speech kept after the last speech block (the VAD already lags speech end ~0.2 s)
