@@ -33,7 +33,7 @@ from ApplicationServices import (
     AXUIElementSetMessagingTimeout,
 )
 
-from parachute import keyboard
+from parachute import clipboard, keyboard
 
 BUNDLE_PREFIX = "com.openai.sky."
 APP_BUNDLE_ID = "com.openai.sky.dive"
@@ -67,6 +67,7 @@ NEVER_PRESS = (STOP_SKYDIVE, DISMISS, STOP_AND_HIDE)  # _press_named refuses the
 assert not any("unmute" in x or x in NEVER_PRESS + (SPEAK, UNMUTE) for x in STOP_LISTENING)
 REPLAYD = "com.apple.replayd"
 on_press = None  # optional callback(label) for every label this module presses; the probe logs with it
+last_send = {"focus_retry": False, "clipboard_restore_failed": False}  # the last send_command; no text
 
 
 def _wait(pred, timeout_s: float, step_s: float = 0.1) -> bool:
@@ -344,24 +345,25 @@ def _type_first(c: str) -> bool:
     return False
 
 
-def send_command(text: str) -> bool:
-    """Type `text` into Skydive's Instructions field through the virtual HID keyboard, then press Return.
-    Returns True if it needed the focus retry.
+def send_command(text: str) -> None:
+    """Put `text` into Skydive's Instructions field and press Return. Sets `last_send` (no text in it).
 
     Skydive ignores synthetic key events, so keys go through the root keyboard helper (parachute.keyboard), which
     types into whatever has keyboard focus. The first char is typed alone to prove the composer has focus; if it
     misses (a visible panel left unfocused), one Control+Space focuses the panel (or hides it: then open() brings
-    it back focused) and the first char is retried once. Never presses while Skydive is busy. Each stage is
-    checked in the field via AX; on any mismatch this raises RuntimeError without pressing Return. Error messages
-    never contain the command text.
+    it back focused) and the first char is retried once. Never presses while Skydive is busy. Only then does the
+    rest go on the clipboard (this Mac only, marked transient) and get pasted with Command-V, so a command is never
+    pasted into the wrong app; the user's clipboard is put back afterwards. The field must then match exactly, or
+    this raises RuntimeError without pressing Return. Error messages never contain the command text.
     """
+    last_send.update(focus_retry=False, clipboard_restore_failed=False)
     text = keyboard.normalize(text)
     if not text:
         raise RuntimeError("command is empty after converting it to plain ASCII")
     if not is_visible():
         raise RuntimeError("Skydive panel is not visible; call open() first")
-    retried = not _type_first(text[0])
-    if retried:
+    if not _type_first(text[0]):
+        last_send["focus_retry"] = True
         if busy():  # Skydive ignores Control+Space while busy
             raise RuntimeError("Skydive's composer didn't have keyboard focus")
         # shortcut: one focus retry per command; add more only if live runs show a 2nd miss that a retry fixes
@@ -371,13 +373,16 @@ def send_command(text: str) -> bool:
         if not _type_first(text[0]):
             raise RuntimeError("Skydive's composer didn't have keyboard focus")
     if len(text) > 1:
-        keyboard.type_text(text[1:])
-    if not _wait(lambda: _field_text() == text, 1.5):
-        # shortcut: only the US keyboard layout is supported (the helper sends US key positions)
-        raise RuntimeError(f"typed command ({len(text)} chars) didn't match Skydive's field; not submitted "
-                           "(non-US keyboard layouts mistype)")
+        try:
+            with clipboard.holding(text[1:]):
+                # shortcut: Command-V goes out at the US V-key position; on other layouts the exact match catches it
+                keyboard.key("paste")
+                matched = _wait(lambda: _field_text() == text, 1.5)  # still holding: Skydive reads it on Command-V
+        finally:
+            last_send["clipboard_restore_failed"] = clipboard.restore_failed
+        if not matched:
+            raise RuntimeError(f"pasted command ({len(text)} chars) didn't match Skydive's field; not submitted")
     keyboard.key("return")
-    return retried
 
 
 def stop_task() -> None:

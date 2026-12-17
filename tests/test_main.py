@@ -23,6 +23,7 @@ class Sky:
     def __init__(self):
         self.calls, self.mic, self.visible, self.working, self.busy_reads = [], False, False, False, 0
         self.reply, self.end_step = False, "minimize"  # reply: Skydive's answer overlay is on screen
+        self.last_send = {"focus_retry": False, "clipboard_restore_failed": False}
 
     def mic_active(self):
         return self.mic
@@ -130,17 +131,30 @@ def test_command_event_times_each_step(env):
     transcribe = env.stt.transcribe
     env.stt.transcribe = lambda audio: (setattr(env.clock, "t", env.clock.t + 0.75), transcribe(audio))[1]
     env.sky.open, env.sky.ensure_typing = slow("open", 1.5), slow("ensure_typing", 0.25)
-    env.sky.send_command = slow("send_command", 2.0, result=True)  # needed the focus retry
+    send = slow("send_command", 2.0)
+    env.sky.send_command = lambda cmd: (env.sky.last_send.update(focus_retry=True), send(cmd))  # needed the retry
     env.say("Computah, open Safari")
     ev = env.events()[-1]
     assert ev["event"] == "command" and ev["latency_s"] == 4.5
     assert (ev["stt_s"], ev["open_s"], ev["ensure_typing_s"], ev["type_s"], ev["focus_retry"]) == (
         0.75, 1.5, 0.25, 2.0, True)
-    env.sky.send_command = slow("send_command", 0.5, result=False)
+    send = slow("send_command", 0.5)
+    env.sky.send_command = lambda cmd: (env.sky.last_send.update(focus_retry=False), send(cmd))
     env.say("Computah, go to apple.com")  # already open: no open step
     ev = env.events()[-1]
-    assert (ev["open_s"], ev["type_s"], ev["focus_retry"]) == (0.0, 0.5, False)
+    assert (ev["open_s"], ev["type_s"], ev["focus_retry"], ev["clipboard_restore_failed"]) == (0.0, 0.5, False, False)
     assert [k for k, v in ev.items() if isinstance(v, str)] == ["event", "text"]  # the only text stays "text"
+
+
+def test_clipboard_restore_failure_is_logged_without_contents(env):
+    def send(cmd):
+        env.sky.last_send["clipboard_restore_failed"] = True
+        raise RuntimeError("pasted command (11 chars) didn't match Skydive's field; not submitted")
+    env.sky.send_command = send
+    env.say("Computah, open Safari")
+    err = next(e for e in env.events() if e["event"] == "skydive_error")
+    assert err["clipboard_restore_failed"] is True and err["step"] == "send_command"
+    assert "open Safari" not in json.dumps(err)
 
 
 def test_stop_ends_session(env):

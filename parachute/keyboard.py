@@ -61,5 +61,5 @@ def type_text(text: str) -> None:
 
 
 def key(name: str) -> None:
-    """Press a named key: "return" or "backspace"."""
+    """Press a named key: "return", "backspace", or "paste" (Command-V, at the US V-key position)."""
     _request(f"KEY {name}", BASE_TIMEOUT_S)

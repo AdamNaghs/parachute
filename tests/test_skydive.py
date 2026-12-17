@@ -79,6 +79,8 @@ class FakeSkydive:
                                                                                                 "AXValue") else None)
         monkeypatch.setattr(skydive.keyboard, "type_text", self.type_text)
         monkeypatch.setattr(skydive.keyboard, "key", self.key)
+        self.pb = skydive.clipboard._pasteboard()  # conftest's fake: never the user's clipboard
+        self.pb.log = type("Log", (), {"append": lambda _, x: self.keys.append(x)})()  # interleave with keys
         monkeypatch.setattr(skydive, "quit", self.quit)
         monkeypatch.setattr(skydive.time, "sleep", lambda s: None)
 
@@ -123,10 +125,13 @@ class FakeSkydive:
     def type_text(self, t):
         self.keys.append(("type", t))
         if self.focus and self.panel != "hidden":
-            self.value = (self.value or "") + (t[:-1] if self.mangle and len(t) > 1 else t)  # mangle: loses a key
+            self.value = (self.value or "") + t
 
     def key(self, name):
         self.keys.append(("key", name))
+        if name == "paste" and self.focus and self.panel != "hidden":
+            t = self.pb.text()
+            self.value = (self.value or "") + (t[:-1] if self.mangle else t)  # mangle: the paste loses a char
         if name == "backspace" and self.focus and self.value:
             self.value = self.value[:-1]
         if name == "return" and self.on_return:
@@ -288,24 +293,86 @@ def test_end_session_minimize_and_quit(monkeypatch, fast_clock):
 CLEAR = ("set", "Instructions", "")
 
 
-def test_send_command_types_checks_then_returns(monkeypatch, fast_clock):
+PASTE = ["clipboard_write", ("key", "paste"), "clipboard_clear"]  # then "clipboard_restore" if anything was saved
+
+
+def test_send_command_types_first_char_then_pastes(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "muted")
     f.value = "stale draft"
+    f.pb.seed({"public.utf8-plain-text": b"the user's copy"})
     skydive.send_command("open Safari")
-    assert f.keys == [CLEAR, ("type", "o"), ("type", "pen Safari"), ("key", "return")]
-    f.keys, f.value = [], None
+    assert f.keys == [CLEAR, ("type", "o")] + PASTE + ["clipboard_restore", ("key", "return")]
+    assert f.value == "open Safari" and f.pb.text() == "the user's copy"
+    assert skydive.last_send == {"focus_retry": False, "clipboard_restore_failed": False}
+    f.keys.clear()
+    f.value = None
     skydive.send_command(" \u201ccaf\u00e9\u201d\n\U0001F680 ")  # normalized to plain ASCII first
-    assert f.keys == [CLEAR, ("type", '"'), ("type", 'cafe"'), ("key", "return")]
+    assert f.value == '"cafe"' and f.keys == [CLEAR, ("type", '"')] + PASTE + ["clipboard_restore", ("key", "return")]
+    f.keys.clear()
+    f.value = None
+    skydive.send_command("x")  # one char: nothing to paste, the clipboard is untouched
+    assert f.keys == [CLEAR, ("type", "x"), ("key", "return")]
+
+
+def test_send_command_paste_mismatch_restores_and_never_returns(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", mangle=True)
+    f.pb.seed({"public.utf8-plain-text": b"the user's copy"})
+    with pytest.raises(RuntimeError, match="didn't match") as e:
+        skydive.send_command("secret plan")
+    assert "secret" not in str(e.value) and "plan" not in str(e.value)
+    assert f.keys == [CLEAR, ("type", "s")] + PASTE + ["clipboard_restore"] and f.pb.text() == "the user's copy"
+
+
+@pytest.mark.parametrize("fail", ["paste", "wait"])
+def test_send_command_restores_when_paste_or_match_raises(monkeypatch, fast_clock, fail):
+    f = FakeSkydive(monkeypatch, "typing")
+    f.pb.seed({"public.utf8-plain-text": b"the user's copy"})
+    key = f.key
+
+    def broken_key(name):
+        if name == "paste" and fail == "paste":
+            raise RuntimeError("keyboard helper: ERR bad_request")
+        key(name)
+    monkeypatch.setattr(skydive.keyboard, "key", broken_key)
+    if fail == "wait":
+        field_text = skydive._field_text
+        monkeypatch.setattr(skydive, "_field_text", lambda: 1 / 0 if f.value and len(f.value) > 1 else field_text())
+    with pytest.raises(RuntimeError if fail == "paste" else ZeroDivisionError):
+        skydive.send_command("open Safari")
+    assert f.keys[-1] == "clipboard_restore" and f.pb.text() == "the user's copy" and ("key", "return") not in f.keys
+
+
+def test_send_command_restore_failure_is_flagged_not_raised(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    f.pb.seed({"public.utf8-plain-text": b"the user's copy"})
+    f.pb.writeObjects_ = lambda objs: 1 / 0
+    skydive.send_command("open Safari")
+    assert skydive.last_send["clipboard_restore_failed"] and f.keys[-1] == ("key", "return")
+
+
+def test_send_command_never_clobbers_a_copy_made_meanwhile(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    f.pb.seed({"public.utf8-plain-text": b"old"})
+    key = f.key
+
+    def key_then_user_copies(name):
+        key(name)
+        if name == "paste":
+            f.pb.clearContents()
+            f.pb.setString_forType_("the user's new copy", "public.utf8-plain-text")
+    monkeypatch.setattr(skydive.keyboard, "key", key_then_user_copies)
+    skydive.send_command("open Safari")
+    assert f.pb.text() == "the user's new copy" and "clipboard_restore" not in f.keys and f.keys[-1] == ("key", "return")
 
 
 MISS = [CLEAR, ("type", "o"), ("key", "backspace")]  # first char went to the front app: take it back
-REST = [CLEAR, ("type", "o"), ("type", "pen Safari"), ("key", "return")]
+REST = [CLEAR, ("type", "o")] + PASTE + [("key", "return")]
 
 
 def test_send_command_focus_retry_focuses_the_panel(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "typing", focus=False, unfocused=True)  # visible, but another app has focus
     skydive.send_command("open Safari")
-    assert f.keys == MISS + [MIN] + REST and f.panel == "typing"
+    assert f.keys == MISS + [MIN] + REST and f.panel == "typing" and skydive.last_send["focus_retry"]
 
 
 def test_send_command_focus_retry_reopens_a_panel_the_press_hid(monkeypatch, fast_clock):
@@ -339,14 +406,6 @@ def test_send_command_focus_retry_needs_accessibility(monkeypatch, fast_clock):
     with pytest.raises(PermissionError):
         skydive.send_command("open Safari")
     assert f.keys == MISS and posted == []
-
-
-def test_send_command_mismatch_never_returns_or_echoes_text(monkeypatch, fast_clock):
-    f = FakeSkydive(monkeypatch, "typing", mangle=True)
-    with pytest.raises(RuntimeError, match="didn't match") as e:
-        skydive.send_command("secret plan")
-    assert "secret" not in str(e.value) and "plan" not in str(e.value)
-    assert ("key", "return") not in f.keys and f.keys[-1] == ("type", "ecret plan")
 
 
 def test_send_command_errors_type_nothing(monkeypatch, fast_clock):

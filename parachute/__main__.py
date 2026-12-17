@@ -121,15 +121,16 @@ class Controller:
             if warm or timed("ensure_typing_s", self.sky.ensure_typing):  # the prewarm already ran ensure_typing
                 self.we_muted = True
             step = "send_command"
-            focus_retry = bool(timed("type_s", self.sky.send_command, cmd))
+            timed("type_s", self.sky.send_command, cmd)  # first char + paste + exact match + Return
         except (RuntimeError, PermissionError) as e:
-            self._error(step, e)
+            self._error(step, e, **({"clipboard_restore_failed": True} if step == "send_command" and
+                                    self.sky.last_send["clipboard_restore_failed"] else {}))
             if self.active or warm:
                 self._end("error")
             return
         self.last_command, self.busy_seen = self.clock(), False
         self.ledger.log("command", text=cmd, latency_s=round(self.last_command - self.heard_at, 2),
-                        stt_s=round(self.stt_s, 2), **times, focus_retry=focus_retry)
+                        stt_s=round(self.stt_s, 2), **times, **self.sky.last_send)
 
     def _prewarm(self) -> None:
         self.sky.open()
@@ -141,8 +142,8 @@ class Controller:
             step = self._end_session()
             self.ledger.log("prewarm_wasted", open_s=round(self.clock() - warm_at, 1), end_step=step)
 
-    def _error(self, step: str, e: Exception) -> None:
-        self.ledger.log("skydive_error", step=step, error=str(e))
+    def _error(self, step: str, e: Exception, **flags) -> None:
+        self.ledger.log("skydive_error", step=step, error=str(e), **flags)
         hint = f" {AX_HINT}" if isinstance(e, PermissionError) and "Accessibility" not in str(e) else ""
         print(f"parachute: Skydive {step} failed: {e}{hint}", file=sys.stderr, flush=True)
 
@@ -234,7 +235,7 @@ def _prewarm_wasted(path: str, now: float | None = None) -> dict[str, int]:
 class DryRun:
     """Wraps the skydive module: reads pass through, actions are printed instead of performed."""
 
-    READS = {"is_running", "is_visible", "mic_active", "busy", "state", "reply_on_screen"}
+    READS = {"is_running", "is_visible", "mic_active", "busy", "state", "reply_on_screen", "last_send"}
     RESULTS = {"ensure_typing": True, "ensure_voice": True, "end_session": "dry-run"}
 
     def __getattr__(self, name):
