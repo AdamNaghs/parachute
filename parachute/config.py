@@ -36,6 +36,7 @@ class Skydive:
     idle_timeout_s: float = 8.0  # end if Skydive never looks busy this long after the command (trivial answers never do)
     done_grace_s: float = 3.0  # end this long after Skydive stops looking busy ('Working' or its on-screen agent cursor)
     reply_linger_s: float = 10.0  # if Skydive drew an answer or question on screen, keep it up this long so you can read it
+    busy_wake: str = "listen"  # wake word while Skydive works: "listen" = turn on Skydive's mic so you talk to it; "queue" = send your command when it's done
     prewarm: bool = False  # off until T6 focus guard + calibration: it opens Skydive before Whisper confirms the wake word
 
 
