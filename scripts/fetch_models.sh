@@ -1,7 +1,8 @@
 #!/bin/sh
-# Download the on-device models into models/ (gitignored). Safe to re-run.
+# Download the on-device models into parachute/models/ (gitignored; Briefcase bundles them into the app).
+# Their licenses sit next to them (committed). Safe to re-run. An old ./models checkout keeps working too.
 set -e
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../parachute"
 mkdir -p models
 base=https://github.com/k2-fsa/sherpa-onnx/releases/download
 kws=sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01

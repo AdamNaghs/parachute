@@ -25,9 +25,10 @@ config.toml
 
 # Built helpers, downloaded models, generated audio, runtime logs
 helpers/bin/
-models/
+/models/
 testdata/clips/
 *.wav
 logs/
-parachute/models/
+parachute/models/*
+!parachute/models/*.LICENSE.txt
 parachute/bin/
