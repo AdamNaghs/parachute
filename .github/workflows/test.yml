@@ -6,7 +6,7 @@ jobs:
     runs-on: macos-latest  # Apple Silicon: mlx and CoreAudio process objects need it
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2  # setup-uv publishes no floating major tag
       - run: uv sync
       - run: scripts/build_helpers.sh
       # Model-dependent tests (wake-word recall, Whisper) skip without downloaded models.
