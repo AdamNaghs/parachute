@@ -263,9 +263,8 @@ class Controller:
         """delivery=voice, Skydive not busy, the wake already transcribed: a bare wake word, or (repeat) a one-breath
         command with no keyboard helper to type it. Open Skydive, clear its stale draft, turn its mic on, chime only
         once AX shows it listening, and mute it the moment the local VAD hears the end of speech. Whisper still
-        reads the audio, for stop phrases."""
+        reads the audio, for stop phrases. Speak waits for the room to go quiet first (_quiet_before_speak)."""
         t_wake, step = self.clock(), "open"
-        self.mic.drain()  # audio from here until Skydive listens is the overlap: speech too early for it (~0)
         try:
             if not self.active:
                 self.active, self.session_start = True, warm_at or t_wake
@@ -277,6 +276,8 @@ class Controller:
             if not self.sky.ensure_composer():  # the voice pill that won't expand: no controls to press
                 raise skydive.NoComposer()
             self._clear_draft()
+            before_s = self._quiet_before_speak()
+            t_quiet = self.clock()  # audio from here until Skydive listens is the overlap (~0)
             step = "ensure_voice"
             if not self.sky.ensure_voice():
                 raise RuntimeError("Skydive didn't start listening")
@@ -290,7 +291,7 @@ class Controller:
             self.ledger.log("voice_repeat_asked")
         self.chime()
         try:
-            audio, overlap_s, heard = self._voice_capture(t_listen - t_wake)
+            audio, overlap_s, heard = self._voice_capture(t_listen - t_quiet)
         finally:
             self.notice = None
         self._voice_mute()
@@ -300,7 +301,7 @@ class Controller:
         self.mic_s_session += listen_s
         self.last_poll = self.clock()
         if not heard:  # nothing said after the chime: back to listening for the wake word
-            self.ledger.log("voice_no_speech", voice_listen_s=listen_s, voice_overlap_s=overlap_s)
+            self.ledger.log("voice_no_speech", voice_listen_s=listen_s, voice_overlap_s=overlap_s, voice_speech_before_speak_s=before_s)
             return self._end("no_speech")
         self.last_speech = self.heard_at = self.clock()
         text = self.stt.transcribe(audio)
@@ -315,9 +316,30 @@ class Controller:
         self.last_command, self.busy_seen = self.clock(), False
         if parsed and parsed[0] == "command":
             self.ledger.log("command", text=parsed[1], delivery="voice", voice_listen_s=listen_s,
-                            voice_overlap_s=overlap_s, stt_s=round(self.stt_s, 2))
+                            voice_overlap_s=overlap_s, voice_speech_before_speak_s=before_s, stt_s=round(self.stt_s, 2))
         else:  # Skydive heard it and decides; the done/idle rule ends the session
-            self.ledger.log("voice_unparsed", voice_listen_s=listen_s, voice_overlap_s=overlap_s)
+            self.ledger.log("voice_unparsed", voice_listen_s=listen_s, voice_overlap_s=overlap_s, voice_speech_before_speak_s=before_s)
+
+    def _quiet_before_speak(self) -> float:
+        """Skydive only listens after the chime, so Speak waits until the local VAD has heard QUIET_BEFORE_SPEAK_S of
+        silence on the live stream (counted from now: what queued while Skydive opened is dropped), at most
+        SPEAK_WAIT_CAP_S (a TV, a noisy room), then goes ahead anyway. Returns the seconds of speech it saw."""
+        self.mic.drain()
+        waited = quiet = speech = 0.0
+        for block in self.mic.blocks():
+            dt = len(block) / SAMPLE_RATE
+            waited += dt
+            if self.vad.is_speech(block):
+                speech, quiet = speech + dt, 0.0
+            else:
+                quiet += dt
+            if quiet + 1e-6 >= QUIET_BEFORE_SPEAK_S or waited + 1e-6 >= SPEAK_WAIT_CAP_S:  # 1e-6: summed blocks
+                break
+        self.mic.drain()  # the lookback now holds that wait: never hand it to Whisper with the command
+        capped = quiet + 1e-6 < QUIET_BEFORE_SPEAK_S
+        debug(lambda: f"voice: waited {waited:.2f} s for silence before Speak (speech {speech:.2f} s, cap hit: "
+                      f"{'yes' if capped else 'no'})")
+        return round(speech, 2)
 
     def _clear_draft(self) -> None:
         """A draft left in the field would be sent along with what the user says. Length only, never the text;
@@ -574,6 +596,8 @@ class DryRun:
 BUSY_DROPPED = "Skydive was busy and couldn't listen; say it again when it's done"
 VOICE_REPEAT = "Say your command again after the chime"  # one breath, no keyboard helper: Skydive missed it
 HELPER_PING_S = 0.3  # the delivery-time helper check: short, the user is waiting
+QUIET_BEFORE_SPEAK_S = 0.3  # silence the local VAD must hear before voice mode presses Speak
+SPEAK_WAIT_CAP_S = 3.0  # ...but never wait longer than this for it (TV, noisy room): Speak anyway
 SOURCE_ONLY = "Typing needs the signed Parachute.app (see README); use --dry-run from source."
 LOCK_WAIT_S = 5.0  # the app: a relaunched Parachute may start before the old one has quit and freed the lock
 

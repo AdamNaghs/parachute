@@ -1501,7 +1501,7 @@ class ScriptMic:
     """0.1 s blocks after the wake word, loud (speech) or silent; reading one advances the clock by its length."""
 
     def __init__(self, env, script):
-        self.env, self.script, self.read = env, list(script), 0
+        self.env, self.script, self.read = env, iter(script), 0  # one stream, like Mic: blocks() resumes it
 
     def lookback(self):
         return np.zeros(1600, np.float32)
@@ -1559,7 +1559,8 @@ def voice(env, monkeypatch):
     return env
 
 
-VOICE_SPEECH = [0] * 5 + [1] * 10 + [0] * 10  # 0.5 s pause after the chime, 1 s of speech, then silence
+QUIET = [0] * 3  # the 0.3 s of silence voice mode hears before it presses Speak (N2e)
+VOICE_SPEECH = QUIET + [0] * 5 + [1] * 10 + [0] * 10  # then 0.5 s pause after the chime, 1 s of speech, silence
 LISTENED = ["open", "ensure_composer", "clear_draft", "ensure_voice", "chime"]
 
 
@@ -1567,13 +1568,14 @@ def test_voice_bare_wake_clears_the_draft_then_listens_then_chimes_then_mutes(vo
     voice.sky.draft = 17  # "What is 7 plus 5?" left from an earlier session
     voice.run(["Computah", "open Safari"], VOICE_SPEECH)
     end = 5 + 10 + int(voice.cfg.capture.end_silence_s * 10)  # muted the moment the VAD heard end_silence_s
-    assert voice.sky.calls == [(n,) for n in LISTENED] + [("ensure_typing", end)]
+    assert voice.sky.calls == [(n,) for n in LISTENED] + [("ensure_typing", len(QUIET) + end)]
     assert voice.stt.seen[0] == []  # nothing opened or pressed before the wake was classified
     ev = voice.events()
     assert ev[1] == {"ts": ev[1]["ts"], "event": "voice_cleared_draft", "chars": 17}  # length only, never the text
     cmd = ev[-1]
     assert cmd["event"] == "command" and cmd["text"] == "open Safari" and cmd["delivery"] == "voice"
     assert cmd["voice_listen_s"] == pytest.approx(end / 10) and cmd["voice_overlap_s"] == 0.0
+    assert cmd["voice_speech_before_speak_s"] == 0.0
     assert voice.ctl.active and not voice.sky.mic and not voice.ctl.voice_window and voice.pings == []
     assert voice.ctl.billed_s == voice.ctl.mic_s_session == pytest.approx(end / 10)  # billed: Skydive listened
 
@@ -1589,7 +1591,7 @@ def test_voice_an_empty_draft_logs_nothing_and_a_failed_clear_still_listens(voic
 
 def test_voice_no_speech_after_the_chime_mutes_and_ends(voice):
     voice.run(["Computah"], [0] * 80)
-    wait = int(voice.cfg.capture.followup_wait_s * 10)
+    wait = len(QUIET) + int(voice.cfg.capture.followup_wait_s * 10)
     assert voice.sky.calls[-3:] == [("chime",), ("ensure_typing", wait), ("end_session", "minimize_verified")]
     ev = voice.events()
     assert {"event": "voice_no_speech", "voice_overlap_s": 0.0}.items() <= ev[-2].items()
@@ -1644,7 +1646,7 @@ def test_voice_overlap_counts_speech_before_skydive_listened(voice):
         voice.clock.t += 0.5
         return True
     voice.sky.ensure_voice = ensure_voice
-    voice.run(["Computah", "open Safari"], [1] * 3 + [0] * 2 + [1] * 10 + [0] * 10)
+    voice.run(["Computah", "open Safari"], QUIET + [1] * 3 + [0] * 2 + [1] * 10 + [0] * 10)
     cmd = voice.events()[-1]
     assert cmd["event"] == "command" and cmd["voice_overlap_s"] == pytest.approx(0.3)
 
@@ -1706,7 +1708,8 @@ def test_voice_debug_lines_bare_wake_and_one_breath(voice, capsys, monkeypatch):
     assert lines == [
         "debug: voice: classified as a bare wake word",
         "debug: voice: draft cleared (17 chars)",
-        "debug: voice: Skydive listening 0.00 s after the wake was classified; chime now",
+        "debug: voice: waited 0.30 s for silence before Speak (speech 0.00 s, cap hit: no)",
+        "debug: voice: Skydive listening 0.30 s after the wake was classified; chime now",
         "debug: voice: speech 0.5-1.5 s after listening",
         "debug: voice: muted 2.30 s after listening; overlap 0.00 s",
         "debug: voice: classified as one breath (wake + command)",
@@ -1716,7 +1719,8 @@ def test_voice_debug_lines_bare_wake_and_one_breath(voice, capsys, monkeypatch):
         f"debug: voice: keyboard helper ping ({m.HELPER_PING_S} s): no answer ({keyboard.NOT_RUNNING})",
         "debug: voice: one breath with no keyboard helper: asking the user to say it again after the chime",
         "debug: voice: no draft to clear",
-        "debug: voice: Skydive listening 0.00 s after the wake was classified; chime now",
+        "debug: voice: waited 0.30 s for silence before Speak (speech 0.00 s, cap hit: no)",
+        "debug: voice: Skydive listening 0.30 s after the wake was classified; chime now",
         "debug: voice: speech 0.5-1.5 s after listening",
         "debug: voice: muted 2.30 s after listening; overlap 0.00 s",
     ]
@@ -1727,3 +1731,41 @@ def test_voice_debug_off_prints_no_debug_lines_and_never_the_draft(voice, capsys
     voice.run(["Computah", "open Safari"], VOICE_SPEECH)
     out = capsys.readouterr().out
     assert "debug:" not in out and '"chars": 17' in out
+
+
+def test_voice_speech_during_the_open_delays_speak_until_quiet(voice):
+    voice.run(["Computah", "open Safari"], [1] * 6 + [0, 0, 1] + QUIET + VOICE_SPEECH[len(QUIET):])
+    assert voice.sky.calls[3:5] == [("ensure_voice",), ("chime",)]  # the chime only after Skydive listened
+    cmd = voice.events()[-1]
+    assert cmd["event"] == "command" and cmd["voice_speech_before_speak_s"] == pytest.approx(0.7)
+    assert cmd["voice_overlap_s"] == 0.0
+    listened_from = voice.sky.calls[-1][1] - cmd["voice_listen_s"] * 10
+    assert listened_from == pytest.approx(12)  # Speak came after 1.2 s: the speech, then 0.3 s of silence
+
+
+def test_voice_continuous_speech_presses_speak_at_the_cap(voice, capsys):
+    voice.cfg.log.debug = True
+    voice.run(["Computah", "open Safari"], [1] * 30 + [1] * 10 + [0] * 10)  # a TV that never stops
+    cmd = voice.events()[-1]
+    assert cmd["event"] == "command" and cmd["voice_speech_before_speak_s"] == pytest.approx(m.SPEAK_WAIT_CAP_S)
+    assert "debug: voice: waited 3.00 s for silence before Speak (speech 3.00 s, cap hit: yes)" in \
+        capsys.readouterr().out.splitlines()
+    assert names(voice.sky)[3:5] == ["ensure_voice", "chime"]
+
+
+def test_voice_quiet_room_adds_only_the_quiet_check(voice):
+    at = {}
+    clear, ensure_voice = voice.sky.clear_draft, voice.sky.ensure_voice
+    voice.sky.clear_draft = lambda: at.setdefault("cleared", voice.clock.t) and clear()
+    voice.sky.ensure_voice = lambda: at.setdefault("speak", voice.clock.t) and ensure_voice()
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
+    assert at["speak"] - at["cleared"] == pytest.approx(m.QUIET_BEFORE_SPEAK_S)  # 0.3 s: three 0.1 s blocks
+    assert voice.events()[-1]["voice_speech_before_speak_s"] == 0.0
+
+
+def test_voice_repeat_path_gets_the_same_wait(voice):
+    voice.run(["Computah, open Safari", "open Safari"], [1] * 4 + QUIET + VOICE_SPEECH[len(QUIET):])
+    assert names(voice.sky)[:5] == LISTENED
+    assert [e["event"] for e in voice.events()] == ["wake", "voice_repeat_asked", "command"]
+    cmd = voice.events()[-1]
+    assert cmd["voice_speech_before_speak_s"] == pytest.approx(0.4) and cmd["voice_overlap_s"] == 0.0
