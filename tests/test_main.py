@@ -562,6 +562,13 @@ def test_busy_wake_never_grabs_focus_or_types(env, mode):
     assert set(names(env.sky)) <= {"ensure_voice", "chime"}  # not focus_composer/open/ensure_typing/send_command
 
 
+def test_bare_wake_never_regrabs_a_busy_skydive_outside_a_session(env):
+    env.ctl.chime = lambda: env.sky.calls.append(("chime",))
+    env.sky.visible = env.sky.working = True  # hand-opened Skydive doing a task; no active session
+    env.say("Computah", "open Finder")
+    assert "focus_composer" not in names(env.sky) and names(env.sky)[0] == "chime"
+
+
 def test_guard_fires_only_after_silence(env):
     env.sky.mic = True
     silent = env.cfg.guard.silent_listen_s

@@ -101,7 +101,8 @@ class Controller:
         text = self._listen()
         parsed = parse_command(text, w)
         if parsed and parsed[0] == "wake":  # bare "Computah": chime, then the next utterance is the command
-            if not busy and self.sky.is_visible():  # never take focus from a task Skydive is doing
+            # never take focus from a task Skydive is doing (also one it started outside our session)
+            if not busy and self.sky.is_visible() and not self.sky.busy():
                 self.sky.focus_composer()  # AX only; never raises. send_command regrabs again before typing
             if busy != "listen":  # listen already chimed
                 self.chime()
