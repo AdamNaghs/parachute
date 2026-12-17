@@ -119,6 +119,12 @@ Every design choice is judged by one question: **does it reduce the seconds Skyd
     - Fix: `com.apple.keyboardtype` → `keyboardtype` → `10203-5824-33 = 40` (ANSI).
     - Verified: `ktype = 40`, and the assistant no longer launches.
   - `NSWorkspace.runningApplications()` is stale in a process without a run loop: an app launched after start isn't listed.
+- **First live end-to-end "Computah" sessions** (2026-12-17 02:50, parachute 8815d5c, helper installed via setup_keyboard.sh): both worked.
+  - Session 1, "Open Calculator and calculate 12 times 12": typed and verified, done, lingered 10 s, one-press hide. open_s 20.4, mic 0.
+  - Session 2, a multi-step "close windows / clear the screen" command: the user confirmed it worked. open_s 28.5, mic 0.
+  - Issues → T11:
+    - latency_s was 10.0 s and 6.57 s (end of speech → Return);
+    - Whisper appended a hallucinated "Since 12.".
 - Unknown: whether a visible or minimized Skydive in **Typing** mode with no task bills. The ledger (T4) lets the user measure this.
 
 ## 3. Architecture
