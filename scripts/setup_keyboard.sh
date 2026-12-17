@@ -64,13 +64,13 @@ valid_delay() { # digits only, 1-20 (the helper's clamp)
 valid_team() { # a 10-character Apple Developer team ID
   case $1 in [A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]) ;; *) return 1 ;; esac
 }
-# Code requirement for a Developer ID build of identifier $1 by team $2; the same text as keyboard.cpp's
+# Code requirement for a notarized Developer ID build of identifier $1 by team $2; the same text as keyboard.cpp's
 # requirement_text(), which the release helper applies to parachute.app.
 requirement() {
-  printf 'anchor apple generic and identifier "%s" and certificate leaf[subject.OU] = "%s" and certificate 1[field.1.2.840.113635.100.6.2.6]' "$1" "$2"
+  printf 'anchor apple generic and identifier "%s" and certificate leaf[subject.OU] = "%s" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized' "$1" "$2"
 }
 verify_helper() { # $1 is parachute's keyboard helper, signed by our team (strict: no unsealed extras)
-  codesign --verify --strict --test-requirement="=$(requirement "$HELPER_ID" "$TEAM")" "$1"
+  codesign --verify --strict --test-requirement="=$(requirement "$HELPER_ID" "$TEAM")" -- "$1"
 }
 read_driver_state() { # sets DRIVER: enabled | waiting | inactive
   sysext=$(systemextensionsctl list) || fail "can't read the driver extension state (systemextensionsctl list failed)"
@@ -116,6 +116,7 @@ if [ -n "$KEY_DELAY_MS" ] && ! valid_delay "$KEY_DELAY_MS"; then fail "--key-del
 if [ -n "$BINARY$TEAM" ]; then
   [ -n "$BINARY" ] && [ -n "$TEAM" ] || fail "--binary and --team go together; $USAGE"
   valid_team "$TEAM" || fail "--team must be a 10-character Apple Developer team ID (A-Z, 0-9)"
+  case $BINARY in /*) ;; *) fail "--binary must be an absolute path" ;; esac # so it can never be read as an option
   [ -f "$BINARY" ] || fail "no helper binary at $BINARY"
 fi
 
@@ -193,7 +194,7 @@ NEW="$DIR/.parachute-keyboard.new"
 if [ -n "$BINARY" ]; then
   STEP="installing the helper"
   echo "3/6 Verifying the prebuilt helper and installing it to $DIR ..."
-  install -o root -g wheel -m 0755 "$BINARY" "$NEW"
+  install -o root -g wheel -m 0755 -- "$BINARY" "$NEW"
   # Verify the root-owned copy, not $BINARY, so the file can't be swapped between the check and the install.
   if ! verify_helper "$NEW"; then
     rm -f "$NEW"
@@ -204,7 +205,7 @@ else
   echo "3/6 Building the helper as $USER_NAME and installing it to $DIR ..."
   cd "$(dirname "$0")/.."
   sudo -H -u "$USER_NAME" scripts/build_keyboard.sh
-  install -o root -g wheel -m 0755 helpers/bin/parachute-keyboard "$NEW"
+  install -o root -g wheel -m 0755 -- helpers/bin/parachute-keyboard "$NEW"
 fi
 mv -f "$NEW" "$DIR/parachute-keyboard" # atomic swap
 

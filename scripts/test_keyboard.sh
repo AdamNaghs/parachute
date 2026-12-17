@@ -80,6 +80,17 @@ expect "run via a symlinked dir: canonical path matches" "ERR daemon_not_connect
 expect "other identifier refused" "ERR peer_not_parachute" "$("$OTHER" "$T/p.sock" 1)"
 expect "... logged as dynamic_check_failed" 1 "$(count 'rejected peer: dynamic_check_failed' "$T/p.log")"
 
+# A passed (cached) process whose executable is then replaced on disk: only a per-connection dynamic check sees it.
+mkdir "$T/swap"
+cp "$CLIENT" "$T/swap/$APP_ID"
+cp "$OTHER" "$T/swap/other"
+SWAPPER=$(realpath "$T/swap/$APP_ID")
+serve d kb-release-test "$TEST_REQ" "$SWAPPER"
+expect "a cached peer still gets the dynamic check on every connection" "ERR daemon_not_connected
+ERR peer_not_parachute" "$("$SWAPPER" "$T/d.sock" 2 swap "$T/swap/other")"
+expect "... one pass, then dynamic_check_failed" "1 1" \
+  "$(count 'peer check passed in' "$T/d.log") $(count 'rejected peer: dynamic_check_failed' "$T/d.log")"
+
 serve w kb-release-test "$TEST_REQ" /Applications/parachute.app
 expect "right identifier, wrong path refused" "ERR peer_not_parachute" "$("$CLIENT" "$T/w.sock" 1)"
 expect "... logged as wrong_path" 1 "$(count 'rejected peer: wrong_path' "$T/w.log")"
@@ -94,9 +105,20 @@ done
 for v in "$T/kb-release" helpers/bin/parachute-keyboard; do
   expect "$v has no test switch" no "$(strings "$v" | grep -q -e '--test-' && echo yes || echo no)"
 done
+unknown_flag() { # "yes" if the binary rejects a test-only flag with the usage line and exit 2, as build_keyboard.sh requires
+  rc=0
+  out=$("$@" 2>&1) || rc=$?
+  case "$rc $out" in "2 usage: "*) echo yes ;; *) echo no ;; esac
+}
+expect "release build rejects --test-serve as an unknown flag" yes \
+  "$(unknown_flag "$T/kb-release" --test-serve /nonexistent-parachute/s.sock)"
+expect "release build rejects --test-static as an unknown flag" yes \
+  "$(unknown_flag "$T/kb-release" --test-static /nonexistent-parachute x)"
+expect "... and that check catches a test build" no \
+  "$(unknown_flag "$T/kb-release-test" --test-serve /nonexistent-parachute/s.sock)"
 expect "build_keyboard.sh never defines PARACHUTE_TEST" 0 "$(count PARACHUTE_TEST scripts/build_keyboard.sh)"
 expect "source build has no --peer-requirement" 2 "$(helpers/bin/parachute-keyboard --peer-requirement >/dev/null 2>&1 || echo $?)"
-REQ_WANT="anchor apple generic and identifier \"$APP_ID\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6]"
+REQ_WANT="anchor apple generic and identifier \"$APP_ID\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized"
 expect "release peer requirement" "$REQ_WANT" "$("$T/kb-release" --peer-requirement)"
 
 # --- setup --check-only and uninstall, with stubs on PATH ---
@@ -149,7 +171,8 @@ stubs activated_enabled
 setup 0 "--check-only --binary, signature ok" --check-only --binary "$T/helper" --team "$TEAM"
 expect "setup verifies the helper's Developer ID requirement" "--verify
 --strict
---test-requirement==anchor apple generic and identifier \"$APP_ID.keyboard\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6]
+--test-requirement==anchor apple generic and identifier \"$APP_ID.keyboard\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized
+--
 $T/helper" "$(cat "$T/codesign.args")"
 expect "setup's requirement text = the helper's, identifier aside" "$REQ_WANT" \
   "$(sed -n 's/^--test-requirement==//p' "$T/codesign.args" | sed "s/\"$APP_ID.keyboard\"/\"$APP_ID\"/")"
@@ -165,6 +188,10 @@ setup 1 "--team without --binary" --check-only --team "$TEAM"
 setup 1 "lowercase team" --check-only --binary "$T/helper" --team abcde12345
 setup 1 "9-character team" --check-only --binary "$T/helper" --team ABCDE1234
 setup 1 "missing binary" --check-only --binary "$T/nope" --team "$TEAM"
+setup 1 "relative --binary (even an existing file)" --check-only --binary scripts/setup_keyboard.sh --team "$TEAM"
+expect "... says so" "--binary must be an absolute path" "$(cat "$T/err")"
+setup 1 "--binary -x" --check-only --binary -x --team "$TEAM"
+expect "... says so" "--binary must be an absolute path" "$(cat "$T/err")"
 setup 1 "unknown option" --check-only --bogus
 setup 1 "option without value" --check-only --team
 setup 1 "--key-delay-ms 21" --check-only --key-delay-ms 21

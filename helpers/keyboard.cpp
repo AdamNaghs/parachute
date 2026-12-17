@@ -268,10 +268,11 @@ consteval bool valid_team(std::string_view team) {
 static_assert(valid_team(PARACHUTE_TEAM_ID), "PARACHUTE_TEAM_ID must be a 10-character Apple team ID");
 
 // Code requirement for a Developer ID build of `identifier` by `team`: Apple-anchored, our team's leaf certificate,
-// issued by the Developer ID intermediate (certificate 1). setup_keyboard.sh builds the same text for the helper.
+// issued by the Developer ID intermediate (certificate 1), and notarized (which implies the hardened runtime and no
+// get-task-allow, so no injected code). setup_keyboard.sh builds the same text for the helper.
 static std::string requirement_text(const std::string& identifier, const std::string& team) {
   return "anchor apple generic and identifier \"" + identifier + "\" and certificate leaf[subject.OU] = \"" + team +
-         "\" and certificate 1[field.1.2.840.113635.100.6.2.6]";
+         "\" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized";
 }
 
 // What the peer must be. Only test builds (PARACHUTE_TEST) can point these elsewhere.
@@ -293,8 +294,8 @@ static bool compile_requirement() {
   return text.ref && SecRequirementCreateWithString(text.ref, kSecCSDefaultFlags, &peer_req) == errSecSuccess;
 }
 
-// Processes that passed the full check, keyed by pid + pidversion (which changes on exec and on pid reuse), so the
-// costly static check runs once per app process. Bounded; pruned when their processes exit.
+// Processes that passed the static check (b), keyed by pid + pidversion (which changes on exec and on pid reuse), so
+// that costly check runs once per app process; (a) and (c) still run on every connection. Bounded; pruned on exit.
 struct peer_pass {
   pid_t pid;
   int pidversion;
@@ -317,13 +318,6 @@ static std::string peer_rejection(int cfd) {
   audit_token_t token;
   socklen_t len = sizeof token;
   if (getsockopt(cfd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &len) != 0) return "no_audit_token";
-  pid_t pid = audit_token_to_pid(token);
-  int version = audit_token_to_pidversion(token);
-  auto hit = std::find_if(passed.begin(), passed.end(), [&](const peer_pass& p) { return p.pid == pid; });
-  if (hit != passed.end()) {
-    if (hit->pidversion == version) return "";
-    passed.erase(hit);  // same pid, different process: its pass doesn't carry over
-  }
   auto start = std::chrono::steady_clock::now();
   cf<CFDataRef> data{CFDataCreate(nullptr, reinterpret_cast<const UInt8*>(&token), sizeof token)};
   const void* keys[] = {kSecGuestAttributeAudit};
@@ -332,11 +326,18 @@ static std::string peer_rejection(int cfd) {
                                                &kCFTypeDictionaryValueCallBacks)};
   cf<SecCodeRef> code;
   if (SecCodeCopyGuestWithAttributes(nullptr, attrs.ref, kSecCSDefaultFlags, &code.ref) != errSecSuccess) return "no_code";
-  // (a) The running process: its signature is still valid and meets the requirement.
+  // (a) Every connection: the running process's signature is still valid and meets the requirement.
   if (SecCodeCheckValidity(code.ref, kSecCSDefaultFlags, peer_req) != errSecSuccess) return "dynamic_check_failed";
   // (c) It runs from the protected install location; compared exactly after canonicalising.
   if (code_path(code.ref) != peer_app_path) return "wrong_path";
-  // (b) The bundle on disk, sealed resources included: the app's .py files are resources, not code pages, so (a)
+  pid_t pid = audit_token_to_pid(token);
+  int version = audit_token_to_pidversion(token);
+  auto hit = std::find_if(passed.begin(), passed.end(), [&](const peer_pass& p) { return p.pid == pid; });
+  if (hit != passed.end()) {
+    if (hit->pidversion == version) return "";  // this process already passed (b)
+    passed.erase(hit);                           // same pid, different process: its pass doesn't carry over
+  }
+  // (b) Once per process, as it is costly: the bundle on disk, sealed resources included: the app's .py files are resources, not code pages, so (a)
   // alone would pass a modified copy.
   cf<SecStaticCodeRef> static_code;
   if (SecCodeCopyStaticCode(code.ref, kSecCSDefaultFlags, &static_code.ref) != errSecSuccess ||

@@ -1,6 +1,8 @@
 // Test client for scripts/test_keyboard.sh: connects to SOCKET COUNT times from this one process, sends PING on
 // each connection and prints each reply line. The release helper's peer check sees this binary's code identity
-// (linker-signed ad hoc, identifier = its file name), so the test builds it under different names.
+// (linker-signed ad hoc, identifier = its file name), so the test builds it under different names. With
+// "swap FILE", it renames FILE over its own executable (argv[0], an absolute path) after the first connection, so
+// the running code no longer matches its file on disk: only a per-connection dynamic check notices.
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,8 +12,9 @@
 #include <unistd.h>
 
 int main(int argc, char** argv) {
-  if (argc != 3) {
-    fprintf(stderr, "usage: %s SOCKET COUNT\n", argv[0]);
+  const char* swap = argc == 5 && strcmp(argv[3], "swap") == 0 ? argv[4] : NULL;
+  if (argc != 3 && !swap) {
+    fprintf(stderr, "usage: %s SOCKET COUNT [swap FILE]\n", argv[0]);
     return 2;
   }
   signal(SIGPIPE, SIG_IGN);  // a refused peer may be closed on before it writes
@@ -33,7 +36,12 @@ int main(int argc, char** argv) {
     }
     buf[n] = 0;
     printf("%s", n ? buf : "(no reply)\n");
+    fflush(stdout);
     close(fd);
+    if (swap && i == 0 && rename(swap, argv[0]) != 0) {
+      perror("rename");
+      return 1;
+    }
   }
   return 0;
 }

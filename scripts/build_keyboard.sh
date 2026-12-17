@@ -142,12 +142,23 @@ fi
   { echo "self-check failed: --keyboard-type-key" >&2; exit 1; }
 if [ -n "$RELEASE" ]; then
   # The peer requirement is compiled in and valid; the binary is arm64; and no test-only switch made it in.
-  want="anchor apple generic and identifier \"io.github.adamnaghs.parachute\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6]"
+  want="anchor apple generic and identifier \"io.github.adamnaghs.parachute\" and certificate leaf[subject.OU] = \"$TEAM\" and certificate 1[field.1.2.840.113635.100.6.2.6] and notarized"
   [ "$("$OUT" --peer-requirement)" = "$want" ] || { echo "self-check failed: --peer-requirement" >&2; exit 1; }
   [ "$(lipo -archs "$OUT")" = arm64 ] || { echo "self-check failed: not arm64-only" >&2; exit 1; }
   if strings "$OUT" | grep -q -e '--test-'; then
     echo "self-check failed: test-only switches in a release build" >&2
     exit 1
   fi
+  # Not only by its strings: each test-only flag must be unknown (usage line, exit 2). main() rejects unknown flags
+  # before any socket or HID setup, and even a test build could not bind this path.
+  for args in "--test-serve /nonexistent-parachute/s.sock" "--test-static /nonexistent-parachute x"; do
+    rc=0
+    # shellcheck disable=SC2086 # split into the flag and its arguments
+    out=$("$OUT" $args 2>&1) || rc=$?
+    case "$rc $out" in
+    "2 usage: "*) ;;
+    *) echo "self-check failed: a release build accepts ${args%% *}" >&2 && exit 1 ;;
+    esac
+  done
 fi
 echo "built $OUT (self-checks passed)"
