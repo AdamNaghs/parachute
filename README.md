@@ -25,6 +25,7 @@ The wake word, transcription and guard all run on-device: sherpa-onnx for the wa
 
 - macOS 26+ on Apple Silicon, with Skydive (ChatGPT for macOS)
 - [uv](https://docs.astral.sh/uv/) and the Xcode command line tools
+- Admin rights once, to install the keyboard helper (see below)
 
 ## Install
 
@@ -40,12 +41,41 @@ cp config.example.toml config.toml
 
 The Whisper model (about 1.5 GB) downloads on the first run.
 
+### Keyboard helper (one-time, needs your admin password)
+
+Skydive only accepts keystrokes that come from a keyboard, so parachute types your command through a virtual keyboard: Karabiner's DriverKit virtual HID device, driven by a small root helper (`helpers/keyboard.cpp`).
+
+```sh
+sudo scripts/setup_keyboard.sh      # about two minutes; safe to re-run
+sudo scripts/uninstall_keyboard.sh  # removes everything setup added
+```
+
+Setup:
+
+1. installs Karabiner-DriverKit-VirtualHIDDevice 9.0.0, checksum-verified. It skips this if the driver or Karabiner-Elements is already there.
+2. activates the driver. When asked, approve it in **System Settings > General > Login Items & Extensions > Driver Extensions**.
+3. builds the helper and installs a root-owned copy in `/Library/Application Support/parachute/`.
+4. registers the virtual keyboard as a US (ANSI) keyboard, so macOS doesn't open Keyboard Setup Assistant every time it appears.
+5. starts the helper, plus Karabiner's background service if Karabiner-Elements isn't installed, as LaunchDaemons (`io.github.adamnaghs.parachute.*`).
+6. checks that the helper answers.
+
+Uninstall removes the driver and the keyboard-type entry only if setup added them. It never touches Karabiner-Elements.
+
+How parachute uses it:
+
+- Commands are converted to plain ASCII first: accents stripped, smart quotes straightened, emoji dropped.
+- parachute types the first character and checks that it landed in Skydive's text box before typing the rest. It presses Enter only if the box then holds exactly your command.
+- If anything lands elsewhere, parachute deletes the stray character and doesn't submit.
+- Keep the **ABC / U.S.** input source. On other layouts the typed text won't match, so nothing is submitted.
+
+**Trade-off to know about.** Only your account can use the helper: its socket is `/var/run/parachute-keyboard.sock`, mode 0600, and it checks the caller's user id. But any program running as you can ask it to type, which normally needs Accessibility permission. Karabiner-Elements has the same property. The helper only types printable characters, Return and Backspace, and never logs what it types; its log is `/Library/Logs/parachute-keyboard.log`. If that trade-off isn't right for you, don't install it, or remove it with the uninstall script.
+
 ## Permissions
 
 In System Settings > Privacy & Security, give the terminal app you run parachute from:
 
 - **Microphone**, to hear the wake word.
-- **Accessibility**, to send keystrokes to Skydive. Without it, parachute stops with an error that says where to grant it.
+- **Accessibility**, to read Skydive's state, press its buttons, and open or hide it with Control+Space. Without it, parachute stops with an error that says where to grant it.
 
 ## Run
 
