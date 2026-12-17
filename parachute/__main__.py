@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
-from parachute import config, settings, skydive
+from parachute import config, keyboard, settings, skydive
 from parachute.audio import Mic, Vad, record_utterance, wait_for_speech
 from parachute.ledger import Ledger, report
 from parachute.wake import WakeSpotter, parse_command
@@ -413,6 +413,9 @@ class DryRun:
         return act
 
 
+SOURCE_ONLY = "Typing needs the signed parachute.app (see README); use --dry-run from source."
+
+
 def _binary() -> str:
     """The program we run as: Python, or inside parachute.app Briefcase's stub (it leaves sys.executable empty;
     argv[0] is the stub, and the rest of argv is ours: no -m)."""
@@ -435,8 +438,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--wav", help="feed this WAV file instead of the mic")
     p.add_argument("--dry-run", action="store_true", help="print Skydive actions instead of doing them")
     args = p.parse_args(argv)
-    cmd = args.cmd or ("app" if in_app_bundle() else "run")
-    cfg_path = config.resolve(args.config)
+    bundle = in_app_bundle()
+    # The keyboard helper types only for the signed app, so inside it no caller may pick the audio, the config or
+    # the models, unless it's a dry run, which never types (R3 review, finding 1).
+    locked = bundle and not args.dry_run
+    if locked and (given := [flag for flag, v in (("--wav", args.wav), ("--config", args.config)) if v]):
+        print(f"parachute: {' and '.join(given)} only with --dry-run inside parachute.app", file=sys.stderr, flush=True)
+        sys.exit(2)  # an int: Briefcase's stub shows its crash dialog only for a SystemExit message
+    cmd = args.cmd or ("app" if bundle else "run")
+    cfg_path = config.HOME_CONFIG if locked else config.resolve(args.config)  # not ./config.toml: cwd is the caller's
     cfg = config.load(cfg_path)
 
     if cmd == "report":
@@ -454,6 +464,8 @@ def main(argv: list[str] | None = None) -> None:
             os.dup2(fd, std)
         os.close(fd)
         sys.stdout.reconfigure(line_buffering=True)
+    if locked and os.environ.pop("PARACHUTE_MODELS", None) is not None:
+        print("parachute: ignoring PARACHUTE_MODELS inside parachute.app; using the bundled models", flush=True)
     lock = config.single_instance(config.LOCK)  # held until exit; exec (restart) releases it for the new image
     if lock is None:
         print("parachute is already running", file=sys.stderr, flush=True)
@@ -461,6 +473,12 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(1)  # an int code: Briefcase's stub shows its crash dialog for a SystemExit message, not for this
         from parachute.menubar import alert_already_running
         return alert_already_running()  # then a normal exit 0: no crash dialog
+    if not bundle and not args.dry_run:  # the strict helper refuses any client but /Applications/parachute.app
+        try:
+            keyboard.ping()
+        except RuntimeError:  # refused or not installed: say it once, before anything opens Skydive
+            print(SOURCE_ONLY, file=sys.stderr, flush=True)
+            sys.exit(1)
 
     from parachute.stt import Transcriber, load_message  # lazy: loads MLX, not needed for `report`
 
@@ -492,7 +510,7 @@ def main(argv: list[str] | None = None) -> None:
     ctl.loading = load_message(cfg.stt.model)
     ctl.thread = threading.Thread(target=ctl.warm_then_run, args=(banner,), name="parachute-loop", daemon=True)
     ctl.thread.start()
-    bundle = in_app_bundle()  # a dry run never touches the helper's socket or the login item
+    # a dry run never touches the helper's socket or the login item
     setup = Setup(System(), team_id() if bundle else None, NSUserName(), helper=not args.dry_run,
                   login=bundle and not args.dry_run)
     print(f"setup: team {setup.team or 'none (install needs a signed build)'}", flush=True)

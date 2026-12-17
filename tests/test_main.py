@@ -1,7 +1,10 @@
 import json
+import os
+import sys
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,7 +13,7 @@ import pytest
 import parachute.__main__ as m
 from parachute.audio import record_utterance as real_record_utterance
 from parachute.audio import wait_for_speech as real_wait_for_speech
-from parachute import config, settings
+from parachute import config, keyboard, settings, setup
 from parachute.config import Config
 from parachute.ledger import Ledger, report
 
@@ -1067,6 +1070,7 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
         def is_alive(self):
             return True
     monkeypatch.setattr(m.threading, "Thread", Thread)
+    monkeypatch.setattr(keyboard, "ping", lambda: "OK ready")  # a helper that serves this source run
 
     class Setup:  # fake: no AX, microphone or helper socket calls
         def __init__(self, system, team, user, helper, login):
@@ -1132,6 +1136,7 @@ def test_cli_falls_back_to_config_wake_word_if_the_override_cannot_be_spotted(tm
     monkeypatch.setattr(m, "Vad", lambda: Vad())
     monkeypatch.setattr(m, "WakeSpotter", spotter)
     monkeypatch.setattr(m.Controller, "run", lambda self: built.append(("run", self.status()["wake_word"])))
+    monkeypatch.setattr(keyboard, "ping", lambda: "OK ready")
     settings.save("wake.word", "Qxz")
     settings.save("wake.aliases", ["qux"])
     (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
@@ -1189,7 +1194,7 @@ def second_instance(tmp_path, monkeypatch):
     alerts = []
     monkeypatch.setattr(menubar, "alert_already_running", lambda: alerts.append(1))
     held = config.single_instance(config.LOCK)
-    yield alerts, ["--config", str(tmp_path / "c.toml")]
+    yield alerts, ["--dry-run", "--config", str(tmp_path / "c.toml")]  # in the app, --config needs --dry-run
     held.close()
 
 
@@ -1229,3 +1234,141 @@ def test_speech_model_failure_stops_with_a_reason(env):
     with pytest.raises(OSError):
         env.ctl.warm_then_run("banner")
     assert (env.ctl.loading, env.ctl.last_error) == (None, "speech model failed to load (OSError)")
+
+
+# --- R3 review, finding 1: inside parachute.app nothing a caller passes may pick the audio, config or models ---
+
+class Reached(Exception):
+    pass
+
+
+@pytest.fixture
+def app_main(monkeypatch):
+    """main() inside parachute.app, stopped at config.load (which records the path it was given)."""
+    monkeypatch.setattr(m, "in_app_bundle", lambda: True)
+    loaded = []
+
+    def load(path):
+        loaded.append(path)
+        raise Reached
+    monkeypatch.setattr(m.config, "load", load)
+    return loaded
+
+
+@pytest.mark.parametrize("args, refused", [
+    (["run", "--wav", "x.wav"], "--wav"),
+    (["run", "--config", "x.toml"], "--config"),
+    (["--wav", "x.wav", "--config", "x.toml"], "--wav and --config"),
+    (["report", "--config", "x.toml"], "--config"),
+])
+def test_the_app_argv_parser_refuses_wav_and_config_without_dry_run(app_main, args, refused, capsys):
+    with pytest.raises(SystemExit) as exit_:
+        m.main(args)
+    assert exit_.value.code == 2 and app_main == []  # an int: Briefcase's stub shows no crash dialog
+    assert capsys.readouterr().err == f"parachute: {refused} only with --dry-run inside parachute.app\n"
+
+
+@pytest.mark.parametrize("args", [["run", "--dry-run", "--wav", "x.wav", "--config", "x.toml"],
+                                  ["--dry-run", "--config", "x.toml"]])
+def test_the_app_takes_wav_and_config_with_dry_run(app_main, args):
+    with pytest.raises(Reached):
+        m.main(args)
+    assert app_main == [Path("x.toml")]
+
+
+def test_the_app_reads_only_its_home_config(app_main, tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text("")
+    monkeypatch.chdir(tmp_path)  # the caller picks the cwd: its ./config.toml doesn't count
+    with pytest.raises(Reached):
+        m.main(["run"])
+    assert app_main == [config.HOME_CONFIG]
+
+
+def test_only_run_app_and_report_exist(app_main, capsys):
+    with pytest.raises(SystemExit) as exit_:
+        m.main(["type"])
+    assert exit_.value.code == 2 and "invalid choice: 'type'" in capsys.readouterr().err
+
+
+def test_source_runs_keep_wav_config_and_the_cwd_config(app_main, tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "in_app_bundle", lambda: False)
+    with pytest.raises(Reached):
+        m.main(["run", "--wav", "x.wav", "--config", "y.toml"])
+    (tmp_path / "config.toml").write_text("")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(Reached):
+        m.main(["run"])
+    assert app_main == [Path("y.toml"), Path("config.toml")]
+
+
+def test_the_app_ignores_parachute_models_unless_dry_run(second_instance, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config, "HOME_CONFIG", tmp_path / "c.toml")
+    evil = tmp_path / "evil"
+    monkeypatch.setenv("PARACHUTE_MODELS", str(evil))
+    with pytest.raises(SystemExit):
+        m.main(["run"])  # stops at the lock another parachute holds, after the models check
+    assert "PARACHUTE_MODELS" not in os.environ and config.models_dir() != evil
+    assert "parachute: ignoring PARACHUTE_MODELS inside parachute.app" in capsys.readouterr().out
+    monkeypatch.setenv("PARACHUTE_MODELS", str(evil))
+    with pytest.raises(SystemExit):
+        m.main(["run", "--dry-run", "--config", str(tmp_path / "c.toml")])
+    assert config.models_dir() == evil
+
+
+def test_a_dry_run_never_reaches_the_keyboard_helper(env, monkeypatch, capsys):
+    """The app takes --wav only with --dry-run, so no dry-run path may ping, type or press a key."""
+    for name in ("ping", "type_text", "key"):
+        monkeypatch.setattr(keyboard, name, lambda *a, _n=name, **k: pytest.fail(f"keyboard.{_n} in a dry run"))
+
+    class Typing:  # skydive as DryRun sees it: every action types through the helper, as skydive.py's do
+        def __getattr__(self, name):
+            attr = getattr(env.sky, name)
+            if name in m.DryRun.READS or not callable(attr):
+                return attr
+
+            def act(*args):
+                keyboard.type_text("x")
+                return attr(*args)
+            return act
+    monkeypatch.setattr(m, "skydive", Typing())
+    env.ctl.sky = m.DryRun()
+    env.cfg.skydive.prewarm = True
+    env.say("Computah, open Safari")
+    env.sky.working = True
+    poll(env, 2)
+    env.sky.working = False
+    poll(env, int(env.cfg.skydive.done_grace_s) + 2)
+    env.say("Computah, stop")
+    out = capsys.readouterr().out
+    assert "[dry-run] skydive.send_command('open Safari',)" in out and "[dry-run] skydive.end_session" in out
+    # the app's warm-up PING is setup's first poll; main builds Setup(helper=False) for --dry-run
+    monkeypatch.setattr(setup.System, "trusted", lambda self: True)
+    monkeypatch.setattr(setup.System, "mic", lambda self: setup.AUTHORIZED)
+    s = setup.Setup(setup.System(), "ABCDE12345", "adam", helper=False)
+    for now in (0, 3, 100):
+        s.poll(now)
+
+
+# --- source runs: the strict helper serves only the signed /Applications/parachute.app ---
+
+@pytest.mark.parametrize("refusal", ["ERR peer_not_parachute", "no socket"])
+def test_a_source_run_the_helper_refuses_says_so_once_and_stops(refusal, tmp_path, monkeypatch, capsys):
+    pings = []
+
+    def refuse():
+        pings.append(1)
+        raise RuntimeError(f"keyboard helper: {refusal}")
+    if refusal != "no socket":  # else the real client, against conftest's missing socket path
+        monkeypatch.setattr(keyboard, "ping", refuse)
+    monkeypatch.setitem(sys.modules, "parachute.stt", None)  # importing it would mean main went on
+    with pytest.raises(SystemExit) as exit_:
+        m.main(["run", "--config", str(tmp_path / "c.toml")])
+    assert exit_.value.code == 1 and len(pings) == (refusal != "no socket")  # one ping, no retry
+    assert capsys.readouterr().err == m.SOURCE_ONLY + "\n"
+
+
+def test_a_source_dry_run_never_asks_the_helper(tmp_path, monkeypatch):
+    monkeypatch.setattr(keyboard, "ping", lambda *a: pytest.fail("ping in a dry run"))
+    monkeypatch.setitem(sys.modules, "parachute.stt", None)
+    with pytest.raises(ImportError):  # went on to load the speech model: past the helper check
+        m.main(["run", "--dry-run", "--config", str(tmp_path / "c.toml")])
