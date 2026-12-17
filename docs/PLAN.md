@@ -328,6 +328,7 @@ Why sign:
 - The keyboard helper can check that the caller really is parachute.app.
 
 Phases:
+- **R0: DONE 2026-12-17.** The Developer ID Application certificate was made on the website (Xcode refused with a stale "only the Account Holder" error). The notary credentials were validated and stored as keychain profile `briefcase-macOS-<TEAM>`.
 - **R0, user (needs the Account Holder role):**
   - create a **Developer ID Application** certificate in Xcode → Settings → Accounts → Manage Certificates. Only the Apple Development certificate exists today.
   - store notarization credentials with `xcrun notarytool store-credentials`, using an app-specific password. The user does this themselves; secrets never go in chat.
@@ -356,6 +357,7 @@ Phases:
 Not planned: auto-update (Sparkle; users check Releases), Intel builds (MLX needs Apple Silicon), Mac App Store (sandboxing rules out the helper and AX control).
 
 ## 7. Open questions (planner tracks these)
+- Answered live 2026-12-17 ~11:17: AXPress "Speak to Skydive" works while Skydive is busy (`busy_listen listening=true`, then the session ended normally). TV dialogue saying "Computer…" wakes parachute through the `computer` alias (with prewarm on, Skydive opened about 10 s for it). This is a recall vs false-trigger trade-off; the user decides.
 - Answered live at 03:05 with helper 6f7944f: ⌘V from the virtual keyboard pastes into Skydive's composer (85 chars, exact match, in 0.05 s). Saving the clipboard (0.01 s) and restoring it raised no macOS prompt.
 
 - Answered by live runs 1–3 (see §2): 'Working' drops mid-task, so T10 uses the agent windows instead. A clarifying question keeps its context across hide and reopen.
