@@ -85,7 +85,7 @@ def test_view_stats_and_check_marks(tmp_path):
     assert checked == {"dimmed", "paused", "app_vocab", "skydive.busy_wake=queue", "stt.language=",
                        "capture.end_silence_s=1.2", "capture.followup_wait_s=12", "skydive.done_grace_s=1",
                        "skydive.reply_linger_s=5"}
-    assert {"mic_busy", "prewarm", "guard", "skydive.busy_wake=listen", "stt.language=en",
+    assert {"mic_busy", "prewarm", "guard", "debug", "skydive.busy_wake=listen", "stt.language=en",
             "capture.end_silence_s=0.8", "skydive.reply_linger_s=10"} <= {k for k, x in v.items() if x is False}
 
 
@@ -190,6 +190,22 @@ def test_save_and_restart_writes_nothing_and_never_restarts_on_a_bad_value():
         menubar.save_and_restart(ctl, {"wake.word": "jarvis", "wake.stop_phrases": []})
     assert "jarvis" not in str(e.value)  # errors name the key, never the text
     assert not settings.PATH.exists() and ctl.calls == []
+
+
+def test_debug_logging_item_toggles_the_setting_live_and_logs_one_fixed_line(capsys, tmp_path):
+    ctl = FakeController()
+    rep = ledger.report(str(tmp_path / "none.jsonl"), NOW)
+    assert menubar.view(ctl.status(), ctl.cfg, rep, NOW)["debug"] is False
+    menubar.toggle_debug(ctl)
+    assert (ctl.calls, ctl.cfg.log.debug) == ([("apply", {"log.debug": True})], True)  # saved, applied, no restart
+    assert menubar.view(ctl.status(), ctl.cfg, rep, NOW)["debug"] is True
+    assert capsys.readouterr().out.splitlines()[-1] == "parachute: debug logging on (the log now records what you say)"
+    menubar.toggle_debug(ctl)
+    assert (ctl.calls[-1], ctl.cfg.log.debug, settings.load()) == (("apply", {"log.debug": False}), False,
+                                                                    {"log.debug": False})
+    assert menubar.view(ctl.status(), ctl.cfg, rep, NOW)["debug"] is False
+    assert capsys.readouterr().out == "parachute: debug logging off\n"
+    assert menubar.DEBUG_LABEL == "Debug logging (records what you say)"
 
 
 LIVE_ITEMS = {  # the menu action each live item runs -> what it saves

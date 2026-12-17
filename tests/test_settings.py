@@ -21,7 +21,7 @@ EVERY = {
     "skydive.busy_wake": "queue", "skydive.mic_while_busy": "on", "skydive.prewarm": True,
     "skydive.reply_linger_s": 20, "skydive.done_grace_s": 1, "capture.end_silence_s": 1.6,
     "capture.followup_wait_s": 12, "stt.language": "", "stt.initial_prompt": "Jarvis. Figma, Linear.",
-    "stt.app_vocab": True, "guard.enabled": False, "paused": True,
+    "stt.app_vocab": True, "guard.enabled": False, "log.debug": True, "paused": True,
 }
 
 
@@ -85,6 +85,23 @@ def test_bad_new_values_in_the_file_are_dropped(capsys):
     assert settings.load() == {"guard.enabled": True}
     out = capsys.readouterr().out
     assert out.count("settings: ignoring") == 3 and "a\tb" not in out and "'ok'" not in out  # keys only
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_log_debug_accepts_real_booleans(value):
+    settings.save("log.debug", value)
+    cfg = Config()
+    assert settings.apply_overrides(cfg) == {"log.debug": value} and cfg.log.debug is value
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_log_debug_rejects_and_drops_anything_but_a_boolean(value, capsys):
+    with pytest.raises(ValueError):
+        settings.save("log.debug", value)
+    settings.PATH.write_text(json.dumps({"log.debug": value}))
+    cfg = Config()
+    assert settings.apply_overrides(cfg) == {} and cfg.log.debug is False
+    assert capsys.readouterr().out == "settings: ignoring bad or unknown setting 'log.debug'\n"
 
 
 def test_save_many_writes_nothing_if_any_value_is_bad():

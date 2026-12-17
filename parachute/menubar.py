@@ -24,6 +24,9 @@ TIMING_LABELS = {
     "skydive.done_grace_s": "Hide Skydive after a task ends",
     "skydive.reply_linger_s": "Keep answers on screen",
 }
+DEBUG_LABEL = "Debug logging (records what you say)"
+DEBUG_LOG = {True: "parachute: debug logging on (the log now records what you say)",
+             False: "parachute: debug logging off"}  # constants: never any user text
 CHOICES = {"skydive.busy_wake": ("listen", "queue"), "stt.language": ("en", ""), **settings.TIMINGS}
 
 
@@ -70,6 +73,7 @@ def view(status: dict, cfg, rep: dict, now: float, setup=None) -> dict:
         "prewarm": cfg.skydive.prewarm,
         "app_vocab": cfg.stt.app_vocab,
         "guard": cfg.guard.enabled,
+        "debug": cfg.log.debug,
         **{f"{key}={v}": _get(cfg, key) == v for key, values in CHOICES.items() for v in values},
         "wake": f'Wake word: "{cfg.wake.word}"…',
         **(setup.view() if setup else {}),
@@ -110,6 +114,12 @@ def toggle_app_vocab(ctl) -> bool:
     on = not ctl.cfg.stt.app_vocab
     change(ctl, "stt.app_vocab", on)
     return on
+
+
+def toggle_debug(ctl) -> None:
+    on = not ctl.cfg.log.debug
+    change(ctl, "log.debug", on)
+    print(DEBUG_LOG[on], flush=True)
 
 
 def toggle_mic_while_busy(ctl) -> None:
@@ -395,6 +405,7 @@ def run_menubar(controller, config_path: str, setup) -> None:
     path = Path(config_path).resolve()
     add(menu, "edit", "Edit config.toml…", lambda: subprocess.Popen(["open", "-t", str(config.ensure_exists(path))]))
     add(menu, "log", "Show log", lambda: subprocess.Popen(["open", "-t", str(config.LOG)]))
+    add(menu, "debug", DEBUG_LABEL, lambda: toggle_debug(ctl))
     menu.addItem_(sep())
     add(menu, "uninstall", "", lambda: _confirm("uninstall", setup.uninstall))
     add(menu, "uninstalling", "")
