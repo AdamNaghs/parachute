@@ -12,7 +12,7 @@ from AppKit import (NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicat
                     NSView)
 from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
-from parachute import ledger, settings, wake
+from parachute import config, ledger, settings, wake
 
 ERROR_S = 60  # the status line shows an error this long
 ICON = Path(__file__).parent / "assets" / "parachute.svg"
@@ -38,6 +38,8 @@ def _error(status: dict, now: float) -> str | None:
 def status_line(status: dict, now: float) -> str:
     if status["state"] == "stopped":  # the listener thread died: never expires, never looks like "Listening"
         return f"Stopped: {(status['last_error'] or 'listener stopped')[:60]}. Choose Restart parachute."
+    if status["state"] == "loading":
+        return status["loading"]
     if err := _error(status, now):
         return f"Error: {err}"[:80]
     return {"paused": "Paused", "busy": "Skydive working…", "session": "Skydive session open"}.get(
@@ -52,7 +54,7 @@ def view(status: dict, cfg, rep: dict, now: float) -> dict:
     """Menu item key -> its title (str) or check mark (bool); "dimmed" greys out the menu bar icon.
     Choice items are keyed "<setting>=<value>"."""
     return {
-        "dimmed": status["state"] in ("paused", "stopped"),
+        "dimmed": status["state"] in ("paused", "stopped", "loading"),
         "status": status_line(status, now),
         "today": stats_line("Today:", rep["today"]),
         "week": stats_line("7 days:", rep["last 7 days"]),
@@ -206,6 +208,11 @@ def _ask(text: str, info: str, *rows, button: str = "Save") -> list[str] | None:
     return None
 
 
+def alert_already_running() -> None:
+    """A second `parachute app` says so once, then exits."""
+    _alert("parachute is already running", "Use its menu bar item, or quit it there first.")
+
+
 def _or_alert(title: str, action) -> None:
     """Run a dialog's save; a ValueError (bad input, nothing saved) becomes an alert naming the problem."""
     try:
@@ -311,8 +318,9 @@ def run_menubar(controller, config_path: str = "config.toml") -> None:
         lambda: change(ctl, "skydive.prewarm", not ctl.cfg.skydive.prewarm))
     add(menu, "guard", "Mute Skydive if it listens on its own",
         lambda: change(ctl, "guard.enabled", not ctl.cfg.guard.enabled))
-    path = str(Path(config_path).resolve())
-    add(menu, "edit", "Edit config.toml…", lambda: subprocess.Popen(["open", "-t", path]))
+    path = Path(config_path).resolve()
+    add(menu, "edit", "Edit config.toml…", lambda: subprocess.Popen(["open", "-t", str(config.ensure_exists(path))]))
+    add(menu, "log", "Show log", lambda: subprocess.Popen(["open", "-t", str(config.LOG)]))
     menu.addItem_(sep())
     add(menu, "restart", "Restart parachute", ctl.restart)
     add(menu, "quit", "Quit parachute", quit_)

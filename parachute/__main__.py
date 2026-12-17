@@ -49,6 +49,7 @@ class Controller:
         self.billed_s = 0.0  # this session: seconds Skydive was busy or listening (what OpenAI bills)
         self.last_error = self.last_error_ts = None  # short fixed text for the menu bar: never str(e) (may hold text)
         self.thread = None  # the loop's thread under `parachute app`; None when the loop runs on the main thread
+        self.loading = None  # the menu's text while Whisper loads (`parachute app`), else None
         self._down, self._down_lock = False, threading.Lock()
         self.session_start = self.last_command = self.last_busy = 0.0
         self.busy_seen = False  # Skydive looked busy since the last command
@@ -113,13 +114,27 @@ class Controller:
         restart (self.wake)."""
         self.paused = settings.apply_overrides(self.cfg).get("paused", False)
 
+    def warm_then_run(self, banner: str) -> None:
+        """Load (or download) Whisper, then run(). Under `parachute app` this is the loop thread, so the menu is up
+        first and says "loading"; wake words are only heard once Whisper is loaded (the mic opens in run())."""
+        try:
+            self.stt.warm()
+        except Exception as e:
+            self.last_error, self.last_error_ts = f"speech model failed to load ({type(e).__name__})", time.time()
+            raise
+        finally:
+            self.loading = None
+        if not self._down:  # Quit while loading: never open the mic
+            print(banner, flush=True)
+            self.run()
+
     def status(self) -> dict:
         """Menu bar (main thread, every second): values cached by the loop's last poll, never Skydive/AX calls."""
         stopped = self.thread is not None and not self.thread.is_alive()  # a dead listener is never "Listening"
-        state = ("stopped" if stopped else "paused" if self.paused else "busy" if self.active and self.busy_now else
-                 "session" if self.active else "idle")
+        state = ("stopped" if stopped else "loading" if self.loading else "paused" if self.paused else
+                 "busy" if self.active and self.busy_now else "session" if self.active else "idle")
         return {"state": state, "last_error": self.last_error, "last_error_ts": self.last_error_ts,
-                "wake_word": self.wake.word}
+                "wake_word": self.wake.word, "loading": self.loading}
 
     def _listen(self, followup: bool = False) -> str | None:
         """Record and transcribe one utterance. followup (after the bare wake word's chime): only audio from after
@@ -397,17 +412,27 @@ class DryRun:
         return act
 
 
+def in_app_bundle(executable: str | None = None) -> bool:
+    """True inside parachute.app (Briefcase's stub, <name>.app/Contents/MacOS/<name>). Framework Python's own
+    Python.app doesn't count."""
+    exe = executable or sys.executable
+    return ".app/Contents/" in exe and "/Python.app/" not in exe
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="parachute", description="Wake-word gate for OpenAI Skydive.")
-    p.add_argument("cmd", nargs="?", choices=["run", "app", "report"], default="run",
-                   help="run: headless; app: plus a menu bar item; report: usage totals")
-    p.add_argument("--config", default="config.toml")
+    p.add_argument("cmd", nargs="?", choices=["run", "app", "report"],
+                   help="run: headless; app: plus a menu bar item; report: usage totals. "
+                        "Default: run, or app inside parachute.app")
+    p.add_argument("--config", help="default: ./config.toml if it exists, else ~/.parachute/config.toml")
     p.add_argument("--wav", help="feed this WAV file instead of the mic")
     p.add_argument("--dry-run", action="store_true", help="print Skydive actions instead of doing them")
     args = p.parse_args(argv)
-    cfg = config.load(args.config)
+    cmd = args.cmd or ("app" if in_app_bundle() else "run")
+    cfg_path = config.resolve(args.config)
+    cfg = config.load(cfg_path)
 
-    if args.cmd == "report":
+    if cmd == "report":
         wasted = _prewarm_wasted(cfg.log.ledger)
         for period, s in report(cfg.log.ledger).items():
             print(f"{period}: {s['sessions']} sessions, {s['open_min']:.1f} min Skydive open, "
@@ -415,7 +440,21 @@ def main(argv: list[str] | None = None) -> None:
                   f"{s['false_triggers']} false triggers, {wasted[period]} prewarm wasted")
         return
 
-    from parachute.stt import Transcriber  # lazy: loads MLX, not needed for `report`
+    # argv None: the real entry point (python -m, the console script, the app); tests always pass argv
+    if argv is None and not sys.stdout.isatty():  # e.g. opened from Finder: stdout is /dev/null
+        fd = config.open_log(config.LOG)
+        for std in (1, 2):  # the fds, not sys.stdout: C libraries' output goes there too
+            os.dup2(fd, std)
+        os.close(fd)
+        sys.stdout.reconfigure(line_buffering=True)
+    lock = config.single_instance(config.LOCK)  # held until exit; exec (restart) releases it for the new image
+    if lock is None:
+        if cmd == "app":
+            from parachute.menubar import alert_already_running
+            alert_already_running()
+        sys.exit("parachute is already running")
+
+    from parachute.stt import Transcriber, load_message  # lazy: loads MLX, not needed for `report`
 
     toml_wake = copy.deepcopy(cfg.wake)
     overrides = settings.apply_overrides(cfg)  # menu bar settings.json over config.toml, before anything uses cfg
@@ -429,20 +468,20 @@ def main(argv: list[str] | None = None) -> None:
         cfg.wake = toml_wake
         spotter = WakeSpotter(cfg.wake)
     stt = Transcriber(cfg.stt, cfg.wake.word)
-    stt.warm()
     mic = Mic.from_wav(args.wav, cfg.capture.lookback_s) if args.wav else Mic(cfg.capture.lookback_s)
     vad = Vad()
     ctl = Controller(cfg, mic, spotter, vad, stt, DryRun() if args.dry_run else skydive,
                      Ledger(cfg.log.ledger))
     ctl.paused = overrides.get("paused", False)  # a pause survives a restart
-    print(f"parachute listening for '{cfg.wake.word}'" + (" (dry run)" if args.dry_run else ""), flush=True)
-    if args.cmd == "run":
-        return ctl.run()
+    banner = f"parachute listening for '{cfg.wake.word}'" + (" (dry run)" if args.dry_run else "")
+    if cmd == "run":
+        return ctl.warm_then_run(banner)
     from parachute.menubar import run_menubar  # lazy: AppKit, only for the menu bar
 
-    ctl.thread = threading.Thread(target=ctl.run, name="parachute-loop", daemon=True)
+    ctl.loading = load_message(cfg.stt.model)
+    ctl.thread = threading.Thread(target=ctl.warm_then_run, args=(banner,), name="parachute-loop", daemon=True)
     ctl.thread.start()
-    run_menubar(ctl, args.config)  # takes the main thread until Quit
+    run_menubar(ctl, cfg_path)  # takes the main thread until Quit
 
 
 if __name__ == "__main__":

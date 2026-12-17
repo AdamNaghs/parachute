@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from parachute.config import Wake
+from parachute.config import Wake, models_dir
 from parachute.wake import KWS_MODEL, parse_command
 
 ROOT = Path(__file__).resolve().parent.parent
-MODELS = ROOT / "models"
+MODELS = models_dir()
 CLIPS = ROOT / "testdata/clips/wake"
 VOICES = ["Daniel (English (UK))", "Flo (English (UK))", "Samantha (English (US))", "Eddy (English (US))",
           "Reed (English (US))", "Karen", "Moira", "Tessa", "Aman", "Rishi"]

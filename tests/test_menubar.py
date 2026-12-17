@@ -41,6 +41,7 @@ def test_icon_asset_ships_with_the_package():
 
 @pytest.mark.parametrize("status, line, dimmed", [
     ({}, 'Listening for "computah"', False),
+    ({"state": "loading", "loading": "Loading speech model…"}, "Loading speech model…", True),
     ({"state": "session"}, "Skydive session open", False),
     ({"state": "busy"}, "Skydive working…", False),
     ({"state": "paused"}, "Paused", True),

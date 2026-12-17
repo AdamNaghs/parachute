@@ -1,7 +1,15 @@
 """Typed config loaded from config.toml. Unknown keys raise TypeError so typos fail loudly."""
+import fcntl
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+
+HOME = Path("~/.parachute").expanduser()
+HOME_CONFIG = HOME / "config.toml"
+LOG = HOME / "parachute.log"
+LOCK = HOME / "parachute.lock"
+EXAMPLE = Path(__file__).parent / "config.example.toml"
 
 
 @dataclass
@@ -70,3 +78,53 @@ def load(path: str | Path = "config.toml") -> Config:
     if unknown:
         raise TypeError(f"unknown config sections: {sorted(unknown)}")
     return Config(**{name: cls(**data.get(name, {})) for name, cls in sections.items()})
+
+
+def resolve(arg: str | None, home: Path = HOME_CONFIG) -> Path:
+    """--config if given; else ./config.toml if it exists (a dev checkout); else ~/.parachute/config.toml (load()
+    gives defaults while it's missing)."""
+    if arg:
+        return Path(arg)
+    return Path("config.toml") if Path("config.toml").exists() else home
+
+
+def ensure_exists(path: Path) -> Path:
+    """Create `path` from the packaged config.example.toml unless it exists: never overwrites."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(path, "x") as f:  # "x": fails if the file exists, even if it appeared just now
+            f.write(EXAMPLE.read_text())
+    except FileExistsError:
+        pass
+    return path
+
+
+def models_dir() -> Path:
+    """$PARACHUTE_MODELS; else <package>/models (bundled in the app; scripts/fetch_models.sh); else ./models (old
+    checkouts)."""
+    if env := os.environ.get("PARACHUTE_MODELS"):
+        return Path(env)
+    bundled = Path(__file__).parent / "models"
+    return bundled if bundled.is_dir() else Path("models")
+
+
+def single_instance(path: Path):
+    """An exclusive flock on `path`, held while the returned file stays open (exec and exit release it); None if
+    another parachute holds it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return None
+    return f
+
+
+def open_log(path: Path, cap: int = 5 * 2**20) -> int:
+    """An append fd for `path`. Over `cap` bytes, it first becomes path.1 (one rollover, the old .1 is dropped).
+    shortcut: the size is checked at startup (and each restart) only; check per write if a run ever logs 5 MB."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size > cap:
+        os.replace(path, f"{path}.1")
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)

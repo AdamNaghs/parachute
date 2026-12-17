@@ -7,15 +7,15 @@ import numpy as np
 import sentencepiece as spm
 import sherpa_onnx
 
-from parachute.config import Wake
+from parachute.config import Wake, models_dir
 
 KWS_MODEL = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
 _STEM = "epoch-12-avg-2-chunk-16-left-64"
 
 
-def keyword_lines(cfg: Wake, model_dir: str = "models") -> str:
+def keyword_lines(cfg: Wake, model_dir: str | Path | None = None) -> str:
     """`<bpe tokens> :<boost> #<threshold> @<word>` for cfg.word and every alias that tokenizes."""
-    d = Path(model_dir) / KWS_MODEL
+    d = Path(model_dir or models_dir()) / KWS_MODEL
     vocab = {line.split()[0] for line in (d / "tokens.txt").read_text().splitlines() if line.strip()}
     sp = spm.SentencePieceProcessor(model_file=str(d / "bpe.model"))
     lines = []
@@ -32,14 +32,14 @@ def keyword_lines(cfg: Wake, model_dir: str = "models") -> str:
 
 
 class WakeSpotter:
-    """sherpa-onnx KeywordSpotter with the English gigaspeech KWS model in models/.
+    """sherpa-onnx KeywordSpotter with the English gigaspeech KWS model in config.models_dir().
 
     The keyword comes from config text (cfg.word) and is tokenized at startup with
     the model BPE (same as sherpa_onnx.text2token), so changing the word needs only a restart.
     """
 
-    def __init__(self, cfg: Wake, model_dir: str = "models"):
-        d = Path(model_dir) / KWS_MODEL
+    def __init__(self, cfg: Wake, model_dir: str | Path | None = None):
+        d = Path(model_dir or models_dir()) / KWS_MODEL
         self._kws = sherpa_onnx.KeywordSpotter(
             tokens=str(d / "tokens.txt"),
             encoder=str(d / f"encoder-{_STEM}.onnx"),

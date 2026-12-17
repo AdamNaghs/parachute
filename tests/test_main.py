@@ -10,7 +10,7 @@ import pytest
 import parachute.__main__ as m
 from parachute.audio import record_utterance as real_record_utterance
 from parachute.audio import wait_for_speech as real_wait_for_speech
-from parachute import settings
+from parachute import config, settings
 from parachute.config import Config
 from parachute.ledger import Ledger, report
 
@@ -19,8 +19,11 @@ BLOCK = np.zeros(1600, dtype=np.float32)
 
 @pytest.fixture(autouse=True)
 def tmp_settings(tmp_path, monkeypatch):
-    """Tests never read or write the real ~/.parachute/settings.json (main() and apply_settings read it)."""
+    """Tests never read or write the real ~/.parachute/settings.json (main() and apply_settings read it), nor take
+    the real single-instance lock or write the real log."""
     monkeypatch.setattr(settings, "PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "LOCK", tmp_path / "parachute.lock")
+    monkeypatch.setattr(config, "LOG", tmp_path / "parachute.log")
 
 
 class Clock:
@@ -908,7 +911,7 @@ def test_session_end_turns_off_the_mic_we_turned_on(env, action):
 
 def test_status_is_cached_and_never_asks_skydive(env):
     st = env.ctl.status
-    assert st() == {"state": "idle", "last_error": None, "last_error_ts": None, "wake_word": "computah"}
+    assert st() == {"state": "idle", "last_error": None, "last_error_ts": None, "wake_word": "computah", "loading": None}
     env.say("Computah, uninstall Ollama")
     assert st()["state"] == "session"
     env.sky.working = True
@@ -1044,6 +1047,7 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
     import parachute.menubar as menubar
     stt = types.ModuleType("parachute.stt")
     stt.Transcriber = lambda cfg, word: SimpleNamespace(warm=lambda: None)  # no MLX
+    stt.load_message = lambda model: "Loading speech model…"
     monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
     words, calls = [], []
     monkeypatch.setattr(m, "Mic", lambda lookback: LoopMic())
@@ -1052,7 +1056,7 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
     monkeypatch.setattr(m.Controller, "run", lambda self: calls.append(("run", threading.current_thread())))
 
     class Thread:
-        def __init__(self, target, name, daemon):
+        def __init__(self, target, args, name, daemon):
             calls.append(("thread", daemon))
             self.target = target
 
@@ -1072,8 +1076,9 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
         assert calls == [("run", threading.main_thread())]
         return
     ctl = calls[2][1]
-    assert calls == [("thread", True), "start", ("menubar", ctl, str(tmp_path / "c.toml"))]
-    assert ctl.paused and ctl.status()["wake_word"] == "Jarvis" and ctl.thread.target == ctl.run
+    assert calls == [("thread", True), "start", ("menubar", ctl, tmp_path / "c.toml")]
+    assert ctl.paused and ctl.status()["wake_word"] == "Jarvis" and ctl.thread.target == ctl.warm_then_run
+    assert ctl.status()["state"] == "loading"  # the menu is up before Whisper (warm runs in the thread)
 
 
 def test_done_grace_and_guard_enabled_are_read_live(env):
@@ -1102,6 +1107,7 @@ def test_cli_falls_back_to_config_wake_word_if_the_override_cannot_be_spotted(tm
     stt = types.ModuleType("parachute.stt")
     prompts = []
     stt.Transcriber = lambda cfg, word: prompts.append(word) or SimpleNamespace(warm=lambda: None)
+    stt.load_message = lambda model: "Loading speech model…"
     monkeypatch.setitem(__import__("sys").modules, "parachute.stt", stt)
     built = []
 
@@ -1137,3 +1143,49 @@ def test_status_stopped_when_the_listener_died(env):
     env.ctl.last_error_ts -= 3600  # an hour later: the error text has expired, the state hasn't
     st = env.ctl.status()
     assert st["state"] == "stopped" and st["last_error"] == "listener stopped (OSError)"
+
+
+@pytest.mark.parametrize("exe, inside", [
+    ("/Applications/parachute.app/Contents/MacOS/parachute", True),
+    ("/repo/.venv/bin/python", False),
+    ("/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python", False),
+])
+def test_in_app_bundle(exe, inside):
+    assert m.in_app_bundle(exe) is inside
+
+
+@pytest.mark.parametrize("argv, alerted", [(["run"], False), ([], True)])  # inside the app, no command means app
+def test_second_instance_exits_1_and_the_app_alerts_once(tmp_path, monkeypatch, argv, alerted):
+    from parachute import menubar
+    monkeypatch.setattr(m, "in_app_bundle", lambda: True)
+    alerts = []
+    monkeypatch.setattr(menubar, "alert_already_running", lambda: alerts.append(1))
+    held = config.single_instance(config.LOCK)
+    with pytest.raises(SystemExit) as exit_:
+        m.main([*argv, "--config", str(tmp_path / "c.toml")])
+    assert str(exit_.value.code) == "parachute is already running" and alerts == ([1] if alerted else [])
+    held.close()
+
+
+def test_warm_then_run_shows_loading_and_listens_only_after(env):
+    seen = []
+    env.stt.warm = lambda: seen.append(env.ctl.status()["state"])
+    env.ctl.run = lambda: seen.append("run")
+    env.ctl.loading = "Loading speech model…"
+    env.ctl.warm_then_run("banner")
+    assert seen == ["loading", "run"] and env.ctl.status()["state"] == "idle"
+
+
+def test_quit_while_loading_never_opens_the_mic(env):
+    env.stt.warm = env.ctl.shutdown
+    env.ctl.run = lambda: pytest.fail("run() after Quit")
+    env.ctl.warm_then_run("banner")
+
+
+def test_speech_model_failure_stops_with_a_reason(env):
+    def fail():
+        raise OSError("no network")
+    env.stt.warm, env.ctl.loading = fail, "Downloading speech model (about 1.6 GB)…"
+    with pytest.raises(OSError):
+        env.ctl.warm_then_run("banner")
+    assert (env.ctl.loading, env.ctl.last_error) == (None, "speech model failed to load (OSError)")

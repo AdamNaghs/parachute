@@ -69,3 +69,14 @@ def test_transcribe_reads_language_and_prompt_live(monkeypatch):
     cfg.language, cfg.initial_prompt = "", "Slack."  # menu bar: auto-detect, new prompt, no restart
     t.transcribe(np.zeros(160, np.float32))
     assert [(c["language"], c["initial_prompt"]) for c in calls] == [("en", "Jarvis. Skydive."), (None, "Jarvis. Slack.")]
+
+
+def test_load_message_says_downloading_only_when_the_weights_are_missing(tmp_path):
+    from parachute.stt import load_message
+    assert load_message(str(tmp_path)) == "Loading speech model…"  # a local folder
+    assert load_message("org/name", cache_dir=str(tmp_path)) == "Downloading speech model (about 1.6 GB)…"
+    repo = tmp_path / "models--org--name"
+    (repo / "refs").mkdir(parents=True)
+    (repo / "refs" / "main").write_text("abc")
+    (repo / "snapshots" / "abc").mkdir(parents=True)
+    assert load_message("org/name", cache_dir=str(tmp_path)) == "Loading speech model…"

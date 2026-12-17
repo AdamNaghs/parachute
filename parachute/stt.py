@@ -3,6 +3,8 @@ from pathlib import Path
 
 import mlx_whisper
 import numpy as np
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 from mlx_whisper.tokenizer import get_tokenizer
 
 from parachute.config import Stt
@@ -34,6 +36,17 @@ def build_prompt(cfg: Stt, wake_word: str = "") -> str:
             break
         kept.append(name)
     return f"{base} {', '.join(kept)}".strip()
+
+
+def load_message(model: str, cache_dir: str | None = None) -> str:
+    """The menu's status while Transcriber.warm() runs. mlx-whisper downloads a repo id that isn't a local folder
+    and isn't in the Hugging Face cache yet."""
+    if not Path(model).expanduser().exists():
+        try:
+            snapshot_download(model, local_files_only=True, cache_dir=cache_dir)
+        except (LocalEntryNotFoundError, HFValidationError):
+            return "Downloading speech model (about 1.6 GB)…"
+    return "Loading speech model…"
 
 
 class Transcriber:

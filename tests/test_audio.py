@@ -7,9 +7,10 @@ import pytest
 
 from parachute.audio import (BLOCK, SAMPLE_RATE, TRAIL_KEEP_S, WAV_PAD_S, Mic, Vad, record_utterance,
                              wait_for_speech)
+from parachute.config import models_dir
 
 ROOT = Path(__file__).resolve().parent.parent
-needs_vad = pytest.mark.skipif(not (ROOT / "models/silero_vad.onnx").exists(), reason="run scripts/fetch_models.sh")
+needs_vad = pytest.mark.skipif(not (models_dir() / "silero_vad.onnx").exists(), reason="run scripts/fetch_models.sh")
 
 
 def _write_wav(path: Path, samples: np.ndarray, rate: int = SAMPLE_RATE) -> None:
@@ -41,7 +42,7 @@ def test_vad_and_record_utterance(tmp_path):
     subprocess.run([ROOT / "scripts/make_clips.sh", tmp_path, "Samantha (English (US))",
                     "Computah, open Safari and go to apple dot com", "u"], check=True, capture_output=True)
     _write_wav(tmp_path / "s.wav", np.zeros(SAMPLE_RATE, np.float32))
-    vad = Vad(str(ROOT / "models"))
+    vad = Vad()
     assert not any(vad.is_speech(b) for b in Mic.from_wav(str(tmp_path / "s.wav")).blocks())
 
     mic = Mic.from_wav(str(tmp_path / "u.wav"), lookback_s=1.0)

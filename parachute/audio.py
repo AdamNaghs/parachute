@@ -9,6 +9,8 @@ import numpy as np
 import sherpa_onnx
 import sounddevice as sd
 
+from parachute.config import models_dir
+
 SAMPLE_RATE = 16_000
 BLOCK = 1_600  # 0.1 s of float32 mono samples per block
 WAV_PAD_S = 1.0  # silence around WAVs, like a live mic: the streaming KWS misses words at stream start/end
@@ -95,9 +97,9 @@ class Mic:
 class Vad:
     """sherpa-onnx silero VAD. `is_speech(block)` is True while the user is talking."""
 
-    def __init__(self, model_dir: str = "models"):
+    def __init__(self, model_dir: str | Path | None = None):
         cfg = sherpa_onnx.VadModelConfig()
-        cfg.silero_vad.model = str(Path(model_dir) / "silero_vad.onnx")
+        cfg.silero_vad.model = str(Path(model_dir or models_dir()) / "silero_vad.onnx")
         cfg.silero_vad.min_silence_duration = 0.2  # record_utterance does its own end-silence timing
         cfg.sample_rate = SAMPLE_RATE
         self._window = cfg.silero_vad.window_size
