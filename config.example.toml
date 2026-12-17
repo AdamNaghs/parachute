@@ -16,6 +16,7 @@ app_vocab = false                       # also add your installed app names to t
 [capture]
 lookback_s = 2.0                        # audio kept from before the trigger (contains the wake word)
 end_silence_s = 0.8                     # this much silence ends your command
+followup_wait_s = 5.0                   # after "Computah" alone and its chime, wait this long for you to start talking
 max_command_s = 15.0
 
 [skydive]

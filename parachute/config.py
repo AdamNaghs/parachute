@@ -25,6 +25,7 @@ class Stt:
 class Capture:
     lookback_s: float = 2.0
     end_silence_s: float = 0.8
+    followup_wait_s: float = 5.0  # after a bare wake word's chime, wait this long for you to start speaking
     max_command_s: float = 15.0
 
 
