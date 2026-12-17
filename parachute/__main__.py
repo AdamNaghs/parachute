@@ -65,7 +65,9 @@ class Controller:
         c = self.cfg.capture
         audio = record_utterance(self.mic, self.vad, c.end_silence_s, c.max_command_s)
         self.last_speech = self.heard_at = self.clock()
-        return self.stt.transcribe(audio)
+        text = self.stt.transcribe(audio)
+        self.stt_s = self.clock() - self.heard_at
+        return text
 
     def _on_wake(self) -> None:
         w = self.cfg.wake
@@ -81,10 +83,18 @@ class Controller:
             self.chime()
             text = self._listen()
             parsed = parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
+        times = {"open_s": 0.0, "ensure_typing_s": 0.0, "type_s": 0.0}  # where latency_s went (no text)
+
+        def timed(key, fn, *args):
+            t0 = self.clock()
+            try:
+                return fn(*args)
+            finally:
+                times[key] = round(self.clock() - t0, 2)
         step = "prewarm"
         try:
             if warm:
-                warm.result()  # re-raises a prewarm error here
+                timed("open_s", warm.result)  # re-raises a prewarm error here; the wait is what latency sees
             if parsed is None or parsed[0] == "wake":
                 self.ledger.log("false_trigger", text=text)
                 return self._waste(warm_at)
@@ -106,19 +116,20 @@ class Controller:
                 if not warm:
                     self._flush_mic()
                     step = "open"
-                    self.sky.open()
+                    timed("open_s", self.sky.open)
             step = "ensure_typing"
-            if warm or self.sky.ensure_typing():  # the prewarm already ran ensure_typing
+            if warm or timed("ensure_typing_s", self.sky.ensure_typing):  # the prewarm already ran ensure_typing
                 self.we_muted = True
             step = "send_command"
-            self.sky.send_command(cmd)
+            focus_retry = bool(timed("type_s", self.sky.send_command, cmd))
         except (RuntimeError, PermissionError) as e:
             self._error(step, e)
             if self.active or warm:
                 self._end("error")
             return
         self.last_command, self.busy_seen = self.clock(), False
-        self.ledger.log("command", text=cmd, latency_s=round(self.last_command - self.heard_at, 2))
+        self.ledger.log("command", text=cmd, latency_s=round(self.last_command - self.heard_at, 2),
+                        stt_s=round(self.stt_s, 2), **times, focus_retry=focus_retry)
 
     def _prewarm(self) -> None:
         self.sky.open()

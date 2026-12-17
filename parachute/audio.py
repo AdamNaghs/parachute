@@ -102,8 +102,12 @@ class Vad:
         return self._vad.is_speech_detected()
 
 
+TRAIL_KEEP_S = 0.25  # non-speech kept after the last speech block (the VAD already lags speech end ~0.2 s)
+
+
 def record_utterance(mic: Mic, vad: Vad, end_silence_s: float, max_s: float) -> np.ndarray:
-    """mic.lookback() + following blocks until `end_silence_s` of non-speech or `max_s` total."""
+    """mic.lookback() + following blocks until `end_silence_s` of non-speech or `max_s` total, minus trailing
+    non-speech beyond TRAIL_KEEP_S: Whisper invents words from it (live: "Since 12." was never said)."""
     out = [mic.lookback()]
     total, silent = len(out[0]), 0
     for block in mic.blocks():
@@ -112,4 +116,5 @@ def record_utterance(mic: Mic, vad: Vad, end_silence_s: float, max_s: float) -> 
         silent = 0 if vad.is_speech(block) else silent + len(block)
         if silent >= end_silence_s * SAMPLE_RATE or total >= max_s * SAMPLE_RATE:
             break
-    return np.concatenate(out)
+    audio = np.concatenate(out)
+    return audio[:len(audio) - max(0, silent - int(TRAIL_KEEP_S * SAMPLE_RATE))]

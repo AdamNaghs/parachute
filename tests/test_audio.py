@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from parachute.audio import BLOCK, SAMPLE_RATE, WAV_PAD_S, Mic, Vad, record_utterance
+from parachute.audio import BLOCK, SAMPLE_RATE, TRAIL_KEEP_S, WAV_PAD_S, Mic, Vad, record_utterance
 
 ROOT = Path(__file__).resolve().parent.parent
 needs_vad = pytest.mark.skipif(not (ROOT / "models/silero_vad.onnx").exists(), reason="run scripts/fetch_models.sh")
@@ -52,5 +52,34 @@ def test_vad_and_record_utterance(tmp_path):
     assert len(utt) / SAMPLE_RATE > 2.0  # the whole ~3 s command
     assert len(list(gen)) > 0, "should stop on silence before the WAV's padded end"
 
-    capped = record_utterance(Mic.from_wav(str(tmp_path / "u.wav")), vad, end_silence_s=10, max_s=1.0)
+    talking = type("Vad", (), {"is_speech": lambda self, b: True})()  # cut off mid-speech: nothing trimmed
+    capped = record_utterance(Mic.from_wav(str(tmp_path / "u.wav")), talking, end_silence_s=10, max_s=1.0)
     assert len(capped) == SAMPLE_RATE
+
+
+class FakeMic:
+    def __init__(self, lookback, blocks):
+        self._lookback, self._blocks = lookback, blocks
+
+    def lookback(self):
+        return self._lookback
+
+    def blocks(self):
+        yield from self._blocks
+
+
+class LoudVad:
+    def is_speech(self, block):
+        return bool(block.any())
+
+
+def test_record_utterance_trims_trailing_silence_only():
+    speech, silence = np.ones(BLOCK, np.float32), np.zeros(BLOCK, np.float32)
+    lead = np.zeros(SAMPLE_RATE // 2, np.float32)  # lookback before the wake word: always kept
+    blocks = [silence, speech, speech, silence, speech] + [silence] * 20  # a pause mid-command stays
+    utt = record_utterance(FakeMic(lead, blocks), LoudVad(), end_silence_s=20 * BLOCK / SAMPLE_RATE, max_s=15)
+    keep = len(lead) + 5 * BLOCK
+    assert len(utt) == keep + int(TRAIL_KEEP_S * SAMPLE_RATE)
+    assert np.array_equal(utt[:keep], np.concatenate([lead] + blocks[:5])) and not utt[keep:].any()
+    no_speech = record_utterance(FakeMic(lead, [silence] * 20), LoudVad(), 20 * BLOCK / SAMPLE_RATE, 15)
+    assert len(no_speech) == len(lead) + int(TRAIL_KEEP_S * SAMPLE_RATE)

@@ -120,6 +120,29 @@ def test_command_opens_types_and_logs(env):
     assert names(env.sky)[3:] == ["ensure_typing", "send_command"]
 
 
+def test_command_event_times_each_step(env):
+    def slow(name, secs, result=True):
+        def call(*a):
+            env.sky.calls.append((name, *a))
+            env.clock.t += secs
+            return result
+        return call
+    transcribe = env.stt.transcribe
+    env.stt.transcribe = lambda audio: (setattr(env.clock, "t", env.clock.t + 0.75), transcribe(audio))[1]
+    env.sky.open, env.sky.ensure_typing = slow("open", 1.5), slow("ensure_typing", 0.25)
+    env.sky.send_command = slow("send_command", 2.0, result=True)  # needed the focus retry
+    env.say("Computah, open Safari")
+    ev = env.events()[-1]
+    assert ev["event"] == "command" and ev["latency_s"] == 4.5
+    assert (ev["stt_s"], ev["open_s"], ev["ensure_typing_s"], ev["type_s"], ev["focus_retry"]) == (
+        0.75, 1.5, 0.25, 2.0, True)
+    env.sky.send_command = slow("send_command", 0.5, result=False)
+    env.say("Computah, go to apple.com")  # already open: no open step
+    ev = env.events()[-1]
+    assert (ev["open_s"], ev["type_s"], ev["focus_retry"]) == (0.0, 0.5, False)
+    assert [k for k, v in ev.items() if isinstance(v, str)] == ["event", "text"]  # the only text stays "text"
+
+
 def test_stop_ends_session(env):
     env.say("Computah, open Safari")
     env.clock.t += 5

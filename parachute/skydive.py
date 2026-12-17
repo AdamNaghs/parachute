@@ -344,8 +344,9 @@ def _type_first(c: str) -> bool:
     return False
 
 
-def send_command(text: str) -> None:
+def send_command(text: str) -> bool:
     """Type `text` into Skydive's Instructions field through the virtual HID keyboard, then press Return.
+    Returns True if it needed the focus retry.
 
     Skydive ignores synthetic key events, so keys go through the root keyboard helper (parachute.keyboard), which
     types into whatever has keyboard focus. The first char is typed alone to prove the composer has focus; if it
@@ -359,7 +360,8 @@ def send_command(text: str) -> None:
         raise RuntimeError("command is empty after converting it to plain ASCII")
     if not is_visible():
         raise RuntimeError("Skydive panel is not visible; call open() first")
-    if not _type_first(text[0]):
+    retried = not _type_first(text[0])
+    if retried:
         if busy():  # Skydive ignores Control+Space while busy
             raise RuntimeError("Skydive's composer didn't have keyboard focus")
         # shortcut: one focus retry per command; add more only if live runs show a 2nd miss that a retry fixes
@@ -375,6 +377,7 @@ def send_command(text: str) -> None:
         raise RuntimeError(f"typed command ({len(text)} chars) didn't match Skydive's field; not submitted "
                            "(non-US keyboard layouts mistype)")
     keyboard.key("return")
+    return retried
 
 
 def stop_task() -> None:

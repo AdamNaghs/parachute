@@ -48,4 +48,5 @@ class Transcriber:
             path_or_hf_repo=self.cfg.model,
             initial_prompt=self.prompt or None,
             language=self.cfg.language or None,
+            condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
         )["text"].strip()
