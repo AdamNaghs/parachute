@@ -42,5 +42,20 @@ formal_name = "parachute"
 sources = ["parachute"]
 universal_build = false                  # arm64 only: MLX needs Apple Silicon
 min_os_version = "14.0"
-permission.microphone = "parachute listens on this Mac for its wake word, then turns what you say into text for Skydive. Audio never leaves the Mac."
+icon = "parachute/assets/parachute"     # .icns made by scripts/make_icon.py
+permission.microphone = "parachute listens on this Mac for your wake word and transcribes your command on this Mac."
+entitlement."com.apple.security.device.audio-input" = true  # the hardened runtime's mic key (permission.* adds the sandbox one)
 info."LSUIElement" = true                # menu bar only, no Dock icon
+# torch and what only it pulls in: mlx-whisper requires torch, but only its unused torch_whisper.py imports it (~0.6 GB)
+cleanup_paths = [
+    "parachute.app/Contents/Resources/app_packages/torch*",  # torch, torchgen and their dist-info
+    "parachute.app/Contents/Resources/app_packages/functorch*",
+    "parachute.app/Contents/Resources/app_packages/sympy*",
+    "parachute.app/Contents/Resources/app_packages/isympy.py",
+    "parachute.app/Contents/Resources/app_packages/mpmath*",
+    "parachute.app/Contents/Resources/app_packages/networkx*",
+    "parachute.app/Contents/Resources/app_packages/jinja2*",
+    "parachute.app/Contents/Resources/app_packages/markupsafe*",
+    "parachute.app/Contents/Resources/app_packages/bin/torch*",
+    "parachute.app/Contents/Resources/app_packages/bin/isympy",
+]
