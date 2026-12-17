@@ -3,10 +3,11 @@
 //
 //   parachute-keyboard --uid N [--socket PATH] [--key-delay-ms N]   daemon (root); serves only uid N on PATH (0600)
 //   parachute-keyboard --map TEXT [--key-delay-ms N]   print the reports TEXT would send; no root
+//   parachute-keyboard --map-key NAME           print the reports KEY NAME would send; no root
 //   parachute-keyboard --keyboard-type-key       print our keyboard's com.apple.keyboardtype key; no root
 //
 // Protocol, one request line -> one reply line:
-//   PING -> OK ready | ERR <reason>;  TYPE <printable ASCII, max 500> -> OK;  KEY return|backspace -> OK
+//   PING -> OK ready | ERR <reason>;  TYPE <printable ASCII, max 500> -> OK;  KEY return|backspace|paste -> OK
 // Privacy: typed text is the user's voice command; it is never logged or echoed.
 // Build: scripts/build_keyboard.sh. Install: sudo scripts/setup_keyboard.sh.
 #include <pqrs/karabiner/driverkit/virtual_hid_device_driver.hpp>
@@ -43,6 +44,7 @@ constexpr auto request_timeout = std::chrono::seconds(5);  // to receive one who
 struct key {
   value_t usage;
   bool shift;
+  bool command = false;
 };
 
 // US ANSI layout: every printable ASCII char (0x20-0x7E) -> HID usage + left_shift.
@@ -117,6 +119,24 @@ static std::vector<key> keys_for(const std::string& text) {  // text must have p
   return keys;
 }
 
+// The whitelist of KEY names: the socket never sends any other key or modifier combination.
+static std::optional<key> named_key(const std::string& name) {
+  using namespace pqrs::hid::usage::keyboard_or_keypad;
+  if (name == "return") return key{keyboard_return_or_enter, false};
+  if (name == "backspace") return key{keyboard_delete_or_backspace, false};
+  if (name == "paste") return key{keyboard_v, false, true};  // Command-V
+  return std::nullopt;
+}
+
+// --map output: "key <label> <usage> <shift>[ cmd]" per key report, "release" for the empty report (no keys, no modifiers).
+static void print_report(const std::optional<key>& r, const std::string& label) {
+  if (r) {
+    std::printf("key %s 0x%02x %d%s\n", label.c_str(), unsigned(type_safe::get(r->usage)), r->shift, r->command ? " cmd" : "");
+  } else {
+    std::printf("release\n");
+  }
+}
+
 static int map_mode(const std::string& text) {
   if (auto i = first_unsupported(text); i != std::string::npos) {
     std::printf("ERR unsupported_char %s\n", hex(text[i]).c_str());
@@ -124,13 +144,18 @@ static int map_mode(const std::string& text) {
   }
   std::printf("key_delay_ms %lld\n", (long long)key_delay.count());
   size_t i = 0;
-  for (const auto& r : reports(keys_for(text))) {
-    if (r) {
-      std::printf("key %02x 0x%02x %d\n", (unsigned char)text[i++], unsigned(type_safe::get(r->usage)), r->shift);
-    } else {
-      std::printf("release\n");
-    }
+  for (const auto& r : reports(keys_for(text))) print_report(r, r ? hex(text[i++]) : "");
+  return 0;
+}
+
+static int map_key_mode(const std::string& name) {
+  auto k = named_key(name);
+  if (!k) {
+    std::printf("ERR bad_request\n");
+    return 2;
   }
+  std::printf("key_delay_ms %lld\n", (long long)key_delay.count());
+  for (const auto& r : reports({*k})) print_report(r, name);
   return 0;
 }
 
@@ -173,13 +198,15 @@ static std::string not_ready_reason() {
 static void post(const std::optional<key>& k) {
   hr::keyboard_input report;
   if (k && k->shift) report.modifiers.insert(hr::modifier::left_shift);
+  if (k && k->command) report.modifiers.insert(hr::modifier::left_command);
   if (k) report.keys.insert(type_safe::get(k->usage));
   client->async_post_report(report);
 }
 
 static void release_all() { post(std::nullopt); }
 
-// Releases every key when it goes out of scope, so no exit path leaves a key down to auto-repeat.
+// Releases every key and modifier (an empty report) when it goes out of scope, so no exit path leaves a key or
+// Command down (a stuck Command would turn the user's typing into shortcuts).
 struct release_guard {
   ~release_guard() { release_all(); }
 };
@@ -195,10 +222,10 @@ static std::string handle(const std::string& line) {
     // Every char is checked before the first key goes down.
     if (auto i = first_unsupported(text); i != std::string::npos) return "ERR unsupported_char " + hex(text[i]);
     keys = keys_for(text);
-  } else if (line == "KEY return") {
-    keys = {key{pqrs::hid::usage::keyboard_or_keypad::keyboard_return_or_enter, false}};
-  } else if (line == "KEY backspace") {
-    keys = {key{pqrs::hid::usage::keyboard_or_keypad::keyboard_delete_or_backspace, false}};
+  } else if (line.rfind("KEY ", 0) == 0) {
+    auto k = named_key(line.substr(4));
+    if (!k) return "ERR bad_request";
+    keys = {*k};
   } else {
     return "ERR bad_request";
   }
@@ -368,7 +395,7 @@ static int daemon_mode(const char* path, uid_t uid) {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--keyboard-type-key") return keyboard_type_key_mode();
-  std::optional<std::string> map_text;
+  std::optional<std::string> map_text, map_key;
   const char* path = "/var/run/parachute-keyboard.sock";
   std::optional<uid_t> uid;
   bool ok = argc % 2 == 1;
@@ -377,13 +404,16 @@ int main(int argc, char** argv) {
     const char* value = argv[i + 1];
     if (flag == "--map") {
       map_text = value;
+    } else if (flag == "--map-key") {
+      map_key = value;
     } else if (flag == "--socket") {
       path = value;
     } else if (flag == "--key-delay-ms") {
       char* end;
       unsigned long v = std::strtoul(value, &end, 10);
       ok = std::isdigit((unsigned char)*value) && !*end;  // digits only (strtoul would also take a sign or spaces)
-      key_delay = std::chrono::milliseconds(std::clamp(v, 1UL, 50UL));
+      // 1-20: even all-repeated text (two reports per char) then fits keyboard.py's 40 ms/char reply timeout.
+      key_delay = std::chrono::milliseconds(std::clamp(v, 1UL, 20UL));
     } else if (flag == "--uid") {
       char* end;
       unsigned long v = std::strtoul(value, &end, 10);
@@ -394,10 +424,11 @@ int main(int argc, char** argv) {
     }
   }
   if (ok && map_text) return map_mode(*map_text);
+  if (ok && map_key) return map_key_mode(*map_key);
   if (!ok || !uid) {
     std::fprintf(stderr,
-                 "usage: parachute-keyboard --uid N [--socket PATH] [--key-delay-ms 1-50] | --map TEXT [--key-delay-ms 1-50]"
-                 " | --keyboard-type-key\n");
+                 "usage: parachute-keyboard --uid N [--socket PATH] [--key-delay-ms 1-20] | --map TEXT [--key-delay-ms 1-20]"
+                 " | --map-key NAME | --keyboard-type-key\n");
     return 2;
   }
   if (*uid == 0) {

@@ -72,10 +72,24 @@ check "single char" 'key_delay_ms 12
 key 61 0x04 0
 release' --map "a"
 check "empty text types nothing" 'key_delay_ms 12' --map ""
-# --key-delay-ms is clamped to 1-50 and must be digits only.
-check "delay 30" "key_delay_ms 30" --map "" --key-delay-ms 30
+# --key-delay-ms is clamped to 1-20 and must be digits only.
+check "delay 15" "key_delay_ms 15" --map "" --key-delay-ms 15
 check "delay clamp low" "key_delay_ms 1" --map "" --key-delay-ms 0
-check "delay clamp high" "key_delay_ms 50" --map "" --key-delay-ms 999
+check "delay clamp high" "key_delay_ms 20" --map "" --key-delay-ms 21
+check "delay clamp huge" "key_delay_ms 20" --map "" --key-delay-ms 999
+# KEY names: paste is Command+V in one report, then the empty report that releases both V and Command.
+check "KEY paste" 'key_delay_ms 12
+key paste 0x19 0 cmd
+release' --map-key paste
+check "KEY return" 'key_delay_ms 12
+key return 0x28 0
+release' --map-key return
+check "KEY backspace" 'key_delay_ms 12
+key backspace 0x2a 0
+release' --map-key backspace
+for bad in tab v cmd+v "paste " Paste ""; do # only the whitelist; never other keys or modifier combos
+  check "KEY '$bad' refused" "ERR bad_request" --map-key "$bad"
+done
 for bad in -5 " 5" 5x ""; do
   if helpers/bin/parachute-keyboard --map "" --key-delay-ms "$bad" >/dev/null 2>&1; then
     echo "self-check failed: --key-delay-ms '$bad' was accepted" >&2

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs parachute's virtual-keyboard helper: Karabiner's DriverKit virtual HID keyboard (pinned v9.0.0)
 # plus helpers/keyboard.cpp as a root LaunchDaemon serving only you. Safe to re-run (e.g. after updating
-# the helper). Run: sudo scripts/setup_keyboard.sh [--key-delay-ms 1-50]    Undo: sudo scripts/uninstall_keyboard.sh
+# the helper). Run: sudo scripts/setup_keyboard.sh [--key-delay-ms 1-20]    Undo: sudo scripts/uninstall_keyboard.sh
 # --key-delay-ms sets the helper's pause after each key report; without it a re-run keeps the installed value,
 # and a fresh install uses the helper's built-in default.
 set -eu
@@ -19,9 +19,9 @@ KBTYPE=/Library/Preferences/com.apple.keyboardtype
 LABEL=io.github.adamnaghs.parachute
 HELPER_PLIST="/Library/LaunchDaemons/$LABEL.keyboard.plist"
 
-valid_delay() { # digits only, 1-50
+valid_delay() { # digits only, 1-20 (the helper's clamp)
   case $1 in "" | *[!0-9]* | ???*) return 1 ;; esac
-  [ "$1" -ge 1 ] && [ "$1" -le 50 ]
+  [ "$1" -ge 1 ] && [ "$1" -le 20 ]
 }
 # Prints the --key-delay-ms value from the installed helper plist $1, if it has one.
 installed_key_delay() {
@@ -39,7 +39,7 @@ KEY_DELAY_MS=
 if [ $# -eq 2 ] && [ "$1" = --key-delay-ms ] && valid_delay "$2"; then
   KEY_DELAY_MS=$2
 elif [ $# -ne 0 ]; then
-  echo "usage: sudo $0 [--key-delay-ms 1-50]" >&2
+  echo "usage: sudo $0 [--key-delay-ms 1-20]" >&2
   exit 1
 fi
 
