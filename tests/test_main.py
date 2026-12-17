@@ -1,0 +1,257 @@
+import json
+import time
+
+import numpy as np
+import pytest
+
+import parachute.__main__ as m
+from parachute.config import Config
+from parachute.ledger import Ledger, report
+
+BLOCK = np.zeros(1600, dtype=np.float32)
+
+
+class Clock:
+    t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class Sky:
+    def __init__(self):
+        self.calls, self.mic, self.visible = [], False, False
+
+    def mic_active(self):
+        return self.mic
+
+    def is_visible(self):
+        return self.visible
+
+    def end_session(self, action):
+        self.calls.append(("end_session", action))
+        return "minimize"
+
+    def __getattr__(self, name):
+        return lambda *a: self.calls.append((name, *a)) or True
+
+
+class Spotter:
+    fire = False
+
+    def feed(self, block):
+        fired, self.fire = self.fire, False
+        return fired
+
+
+class Vad:
+    speech = False
+
+    def is_speech(self, block):
+        return self.speech
+
+
+class Stt:
+    def __init__(self):
+        self.texts = []
+
+    def transcribe(self, audio):
+        return self.texts.pop(0)
+
+
+def fake_parse(text, cfg):
+    words = text.lower().replace(",", "").split()
+    if not words or words[0] != "computah":
+        return None
+    rest = text.split(None, 1)[1] if len(words) > 1 else ""
+    return ("stop", "") if rest.lower() == "stop" else ("command", rest) if rest else ("wake", "")
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "record_utterance", lambda *a: BLOCK)
+    monkeypatch.setattr(m, "parse_command", fake_parse)
+    cfg = Config()
+    clock, sky, spotter, stt = Clock(), Sky(), Spotter(), Stt()
+    path = tmp_path / "ledger.jsonl"
+    chimes = []
+    ctl = m.Controller(cfg, None, spotter, Vad(), stt, sky, Ledger(str(path), now=time.time), clock,
+                       chime=lambda: chimes.append(1))
+
+    class E:
+        pass
+    e = E()
+    e.__dict__.update(cfg=cfg, clock=clock, sky=sky, spotter=spotter, stt=stt, ctl=ctl, path=path, chimes=chimes)
+
+    def say(*texts):
+        stt.texts += texts
+        spotter.fire = True
+        ctl.on_block(BLOCK)
+    e.say = say
+    e.events = lambda: [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+    return e
+
+
+def names(sky):
+    return [c[0] for c in sky.calls]
+
+
+def test_command_opens_types_and_logs(env):
+    env.say("Computah, open Safari")
+    assert env.sky.calls == [("open",), ("ensure_typing",), ("send_command", "open Safari")]
+    assert env.ctl.active
+    ev = env.events()
+    assert [e["event"] for e in ev] == ["wake", "command"]
+    assert ev[1]["text"] == "open Safari" and "latency_s" in ev[1]
+    env.say("Computah, go to apple.com")  # already ACTIVE: no second open
+    assert names(env.sky)[3:] == ["ensure_typing", "send_command"]
+
+
+def test_stop_ends_session(env):
+    env.say("Computah, open Safari")
+    env.clock.t += 5
+    env.say("Computah stop")
+    assert names(env.sky)[-2:] == ["stop_task", "end_session"]
+    assert ("end_session", "minimize_verified") in env.sky.calls
+    assert not env.ctl.active
+    end = env.events()[-1]
+    assert end["event"] == "session_end" and end["end_reason"] == "stop" and end["open_s"] == 5.0
+    assert end["end_step"] == "minimize"
+
+
+def test_stop_while_idle_and_hidden_is_ignored(env):
+    env.say("Computah stop")
+    assert env.sky.calls == []
+    assert [e["event"] for e in env.events()] == ["wake", "stop_ignored"]
+
+
+def test_stop_while_idle_ends_hand_opened_skydive(env):
+    env.sky.visible = True
+    env.say("Computah stop")
+    assert names(env.sky) == ["stop_task", "end_session"]
+    end = env.events()[-1]
+    assert end["event"] == "session_end" and end["open_s"] == 0.0 and end["end_reason"] == "stop"
+
+
+def test_idle_timeout_ends_session(env):
+    env.say("Computah, open Safari")
+    env.clock.t += env.cfg.skydive.idle_timeout_s
+    env.ctl.on_block(BLOCK)
+    assert env.ctl.active
+    env.clock.t += 0.1
+    env.ctl.on_block(BLOCK)
+    assert not env.ctl.active and names(env.sky)[-1] == "end_session"
+    assert env.events()[-1]["end_reason"] == "idle"
+
+
+def test_false_trigger_does_nothing(env):
+    env.say("hey there")
+    assert env.sky.calls == [] and not env.ctl.active
+    assert [e["event"] for e in env.events()] == ["wake", "false_trigger"]
+
+
+def test_bare_wake_chimes_then_takes_next_utterance(env):
+    env.say("Computah", "open Finder")
+    assert env.chimes == [1]
+    assert env.sky.calls[-1] == ("send_command", "open Finder")
+
+
+def test_guard_fires_only_after_silence(env):
+    env.sky.mic = True
+    silent = env.cfg.guard.silent_listen_s
+    for _ in range(int(silent) - 1):
+        env.clock.t += 1
+        env.ctl.on_block(BLOCK)
+    assert "ensure_typing" not in names(env.sky)
+    env.clock.t += 1
+    env.ctl.on_block(BLOCK)
+    assert names(env.sky) == ["ensure_typing"]
+    assert env.events()[-1]["event"] == "guard"
+    env.clock.t += 1  # no second press until another full silent period
+    env.ctl.on_block(BLOCK)
+    assert names(env.sky) == ["ensure_typing"]
+
+
+def test_guard_waits_while_user_speaks(env):
+    env.sky.mic = True
+    env.ctl.vad.speech = True
+    for _ in range(30):
+        env.clock.t += 1
+        env.ctl.on_block(BLOCK)
+    assert env.sky.calls == []
+
+
+def test_mic_seconds_in_and_out_of_session(env):
+    env.sky.mic = True
+    for _ in range(3):  # 3 s of hand-opened Skydive listening
+        env.clock.t += 1
+        env.ctl.on_block(BLOCK)
+    env.say("Computah, open Safari")  # flushes the outside span
+    for _ in range(2):
+        env.clock.t += 1
+        env.ctl.on_block(BLOCK)
+    env.ctl.shutdown()
+    ev = env.events()
+    assert {"event": "mic", "s": 3.0}.items() <= next(e for e in ev if e["event"] == "mic").items()
+    end = ev[-1]
+    assert end["event"] == "session_end" and end["end_reason"] == "exit" and end["skydive_mic_s"] == 2.0
+
+
+def test_report_sums(tmp_path):
+    now = time.time()
+    lines = [
+        {"ts": now - 1, "event": "session_end", "open_s": 120, "skydive_mic_s": 30},
+        {"ts": now - 1, "event": "mic", "s": 30},
+        {"ts": now - 1, "event": "guard"},
+        {"ts": now - 1, "event": "false_trigger", "text": "x"},
+        {"ts": now - 3 * 86400, "event": "session_end", "open_s": 60, "skydive_mic_s": 0},
+        {"ts": now - 3 * 86400, "event": "false_trigger", "text": "y"},
+        {"ts": now - 10 * 86400, "event": "session_end", "open_s": 999, "skydive_mic_s": 999},
+    ]
+    path = tmp_path / "l.jsonl"
+    path.write_text("".join(json.dumps(l) + "\n" for l in lines))
+    r = report(str(path), now)
+    assert r["today"] == {"sessions": 1, "open_min": 2.0, "listen_min": 1.0, "guard": 1, "false_triggers": 1}
+    assert r["last 7 days"] == {"sessions": 2, "open_min": 3.0, "listen_min": 1.0, "guard": 1, "false_triggers": 2}
+
+
+def test_cli_report(tmp_path, capsys):
+    (tmp_path / "c.toml").write_text(f'[log]\nledger = "{tmp_path / "l.jsonl"}"\n')
+    m.main(["report", "--config", str(tmp_path / "c.toml")])
+    assert "today: 0 sessions" in capsys.readouterr().out
+
+
+def poll(env, n=1):
+    for _ in range(n):
+        env.clock.t += 1
+        env.ctl.on_block(BLOCK)
+
+
+def test_self_mute_is_logged_and_not_undone(env):
+    env.say("Computah, open Safari")
+    env.sky.mic = True  # user switched Skydive to voice by hand
+    poll(env, 2)
+    env.sky.mic = False  # user told Skydive "stop listening"
+    poll(env, 2)
+    assert names(env.sky) == ["open", "ensure_typing", "send_command"]
+    assert "self_mute" in [e["event"] for e in env.events()]
+
+
+def test_own_mute_is_not_self_mute(env):
+    def ensure_typing():  # like the real one: returns once the mic is off
+        env.sky.calls.append(("ensure_typing",))
+        env.sky.mic = False
+    env.sky.ensure_typing = ensure_typing
+    env.sky.mic = True
+    poll(env, 2)
+    env.say("Computah, open Safari")  # our ensure_typing turns it off
+    poll(env, 2)
+    env.sky.mic = True
+    poll(env, int(env.cfg.guard.silent_listen_s) + 2)  # guard's ensure_typing turns it off
+    assert ("guard" in [e["event"] for e in env.events()]) and env.sky.mic is False
+    env.sky.mic = True
+    poll(env, 1)
+    env.say("Computah stop")  # end_session: session over, mic off is ours too
+    env.sky.mic = False
+    poll(env, 2)
+    assert "self_mute" not in [e["event"] for e in env.events()]

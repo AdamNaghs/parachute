@@ -1,0 +1,175 @@
+"""Entry point, state machine, usage guard and usage ledger. OWNER: task T4."""
+import argparse
+import subprocess
+import time
+
+from parachute import config, skydive
+from parachute.audio import Mic, Vad, record_utterance
+from parachute.ledger import Ledger, report
+from parachute.wake import WakeSpotter, parse_command
+
+POLL_S = 1.0
+
+
+def _chime() -> None:
+    subprocess.Popen(["afplay", "/System/Library/Sounds/Tink.aiff"])
+
+
+class Controller:
+    """IDLE until a command opens Skydive (ACTIVE); ends it on stop, idle timeout or shutdown.
+
+    Every POLL_S it also polls Skydive's mic: counts listening seconds and runs the guard.
+    """
+
+    def __init__(self, cfg, mic, spotter, vad, transcriber, sky, ledger, clock=time.monotonic, chime=_chime):
+        self.cfg, self.mic, self.spotter, self.vad = cfg, mic, spotter, vad
+        self.stt, self.sky, self.ledger, self.clock, self.chime = transcriber, sky, ledger, clock, chime
+        now = clock()
+        self.active = False
+        self.session_start = self.last_command = 0.0
+        self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
+        self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
+        self.mic_s_session = self.mic_s_outside = 0.0
+
+    def on_block(self, block) -> None:
+        if self.vad.is_speech(block):
+            self.last_speech = self.clock()
+        if self.spotter.feed(block):
+            self._on_wake()
+        now = self.clock()
+        if self.active and now - self.last_command > self.cfg.skydive.idle_timeout_s:
+            self._end("idle")
+        if now - self.last_poll >= POLL_S:
+            self._poll(now)
+
+    def shutdown(self) -> None:
+        if self.active:
+            self._end("exit")
+        self._flush_mic()
+
+    def _listen(self) -> str:
+        c = self.cfg.capture
+        audio = record_utterance(self.mic, self.vad, c.end_silence_s, c.max_command_s)
+        self.last_speech = self.heard_at = self.clock()
+        return self.stt.transcribe(audio)
+
+    def _on_wake(self) -> None:
+        w = self.cfg.wake
+        self.ledger.log("wake")
+        text = self._listen()
+        parsed = parse_command(text, w)
+        if parsed and parsed[0] == "wake":  # bare "Computah": chime, then the next utterance is the command
+            self.chime()
+            text = self._listen()
+            parsed = parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
+        if parsed is None or parsed[0] == "wake":
+            self.ledger.log("false_trigger", text=text)
+            return
+        kind, cmd = parsed
+        if kind == "stop":
+            if not self.active and not self.sky.is_visible():  # nothing to stop; Esc would hit the front app
+                self.ledger.log("stop_ignored")
+                return
+            self.sky.stop_task()
+            self._end("stop")
+            return
+        if not self.active:
+            self._flush_mic()
+            self.sky.open()
+            self.active, self.session_start = True, self.clock()
+        self.sky.ensure_typing()
+        self.we_muted = True
+        self.sky.send_command(cmd)
+        self.last_command = self.clock()
+        self.ledger.log("command", text=cmd, latency_s=round(self.last_command - self.heard_at, 2))
+
+    def _end(self, reason: str) -> None:
+        step = self.sky.end_session(self.cfg.skydive.end_action)
+        open_s = self.clock() - self.session_start if self.active else 0.0
+        self.ledger.log("session_end", open_s=round(open_s, 1), skydive_mic_s=round(self.mic_s_session, 1),
+                        end_reason=reason, end_step=step)
+        self.active, self.mic_s_session = False, 0.0
+
+    def _flush_mic(self) -> None:
+        """Log Skydive listening that happened outside our sessions (e.g. opened by hand)."""
+        if self.mic_s_outside:
+            self.ledger.log("mic", s=round(self.mic_s_outside, 1))
+            self.mic_s_outside = 0.0
+
+    def _poll(self, now: float) -> None:
+        # shortcut: mic seconds are sampled once per poll (±1 s per span), fine for minute-level reports
+        dt, self.last_poll = now - self.last_poll, now
+        on = self.sky.mic_active()
+        if on:
+            if not self.mic_on:
+                self.mic_on_since = now
+            if self.active:
+                self.mic_s_session += dt
+            else:
+                self.mic_s_outside += dt
+        elif self.mic_on:
+            self._flush_mic()
+            if self.active and not self.we_muted:  # Skydive muted itself ("stop listening"): never undo it
+                self.ledger.log("self_mute")
+        self.mic_on, self.we_muted = on, False
+        g = self.cfg.guard
+        # max(.., last_guard): wait a full silent period between presses so Command+D can't flip-flop
+        if on and g.enabled and now - max(self.last_speech, self.last_guard) >= g.silent_listen_s:
+            self.sky.ensure_typing()
+            self.last_guard, self.we_muted = now, True
+            self.ledger.log("guard", mic_on_s=round(now - self.mic_on_since, 1))
+
+
+class DryRun:
+    """Wraps the skydive module: reads pass through, actions are printed instead of performed."""
+
+    READS = {"is_running", "is_visible", "mic_active"}
+    RESULTS = {"ensure_typing": True, "ensure_voice": True, "end_session": "dry-run"}
+
+    def __getattr__(self, name):
+        if name in self.READS:
+            return getattr(skydive, name)
+
+        def act(*args):
+            print(f"[dry-run] skydive.{name}{args}", flush=True)
+            return self.RESULTS.get(name)
+        return act
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="parachute", description="Wake-word gate for OpenAI Skydive.")
+    p.add_argument("cmd", nargs="?", choices=["run", "report"], default="run")
+    p.add_argument("--config", default="config.toml")
+    p.add_argument("--wav", help="feed this WAV file instead of the mic")
+    p.add_argument("--dry-run", action="store_true", help="print Skydive actions instead of doing them")
+    args = p.parse_args(argv)
+    cfg = config.load(args.config)
+
+    if args.cmd == "report":
+        for period, s in report(cfg.log.ledger).items():
+            print(f"{period}: {s['sessions']} sessions, {s['open_min']:.1f} min Skydive open, "
+                  f"{s['listen_min']:.1f} min Skydive listening, {s['guard']} guard interventions, "
+                  f"{s['false_triggers']} false triggers")
+        return
+
+    from parachute.stt import Transcriber  # lazy: loads MLX, not needed for `report`
+
+    stt = Transcriber(cfg.stt)
+    stt.warm()
+    mic = Mic.from_wav(args.wav, cfg.capture.lookback_s) if args.wav else Mic(cfg.capture.lookback_s)
+    vad = Vad()
+    ctl = Controller(cfg, mic, WakeSpotter(cfg.wake), vad, stt, DryRun() if args.dry_run else skydive,
+                     Ledger(cfg.log.ledger))
+    print(f"parachute listening for '{cfg.wake.word}'" + (" (dry run)" if args.dry_run else ""), flush=True)
+    with mic:
+        try:
+            for block in mic.blocks():
+                ctl.on_block(block)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            ctl.shutdown()
+
+
+if __name__ == "__main__":
+    main()

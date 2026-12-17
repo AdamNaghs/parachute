@@ -1,0 +1,30 @@
+# Copy to config.toml and edit. Every key is optional; defaults live in parachute/config.py.
+
+[wake]
+word = "computah"                       # change the wake word here, then restart. No training needed.
+aliases = ["computer", "compute", "compute ah", "komputah", "computa"]  # other spellings Whisper may produce
+stop_phrases = ["stop", "cancel", "never mind", "that's all", "done"]  # "Computah, stop" ends the session
+boost = 1.0                             # sherpa-onnx boosting score: higher triggers more easily
+threshold = 0.2                         # sherpa-onnx trigger threshold: lower triggers more easily
+
+[stt]
+model = "mlx-community/whisper-large-v3-turbo"
+language = "en"                         # "" = auto-detect (adds ~0.85 s per command)
+initial_prompt = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."  # names Whisper should spell right
+
+[capture]
+lookback_s = 2.0                        # audio kept from before the trigger (contains the wake word)
+end_silence_s = 0.8                     # this much silence ends your command
+max_command_s = 15.0
+
+[skydive]
+delivery = "text"                       # text: we type your command (no listening billed). voice: see docs/PLAN.md T7
+end_action = "minimize_verified"        # minimize | minimize_verified | quit
+idle_timeout_s = 20.0                   # end the session this long after your last command
+
+[guard]
+enabled = true
+silent_listen_s = 15.0                  # Skydive's mic on while you're silent this long -> switch it to Typing
+
+[log]
+ledger = "~/.parachute/ledger.jsonl"

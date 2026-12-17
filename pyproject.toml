@@ -1,0 +1,32 @@
+[project]
+name = "parachute"
+version = "0.1.0"
+description = "Local wake-word gate for OpenAI Skydive that keeps it from burning usage while you're silent"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "AdamNaghs" }]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "sounddevice",           # mic capture (PortAudio)
+    "sherpa-onnx",           # keyword spotter + silero VAD, on-device
+    "sentencepiece",         # sherpa_onnx.text2token needs it for the BPE keyword model
+    "mlx-whisper",           # Whisper large-v3-turbo on Apple Silicon GPU
+    "pyobjc-framework-Quartz",           # CGEvent keystrokes, CGWindowList
+    "pyobjc-framework-Cocoa",            # NSWorkspace / NSRunningApplication
+    "pyobjc-framework-ApplicationServices",  # Accessibility (AX) tree, activity detection
+]
+
+[project.urls]
+Repository = "https://github.com/AdamNaghs/parachute"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[project.scripts]
+parachute = "parachute.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv
+venv/
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# macOS
+.DS_Store
+
+# Editor / local tooling
+nimbalyst-local/
+.mcp.json
+.vscode/
+.idea/
+
+# Secrets & local config (commit config.example.toml instead)
+config.toml
+.env
+
+*.onnx
+
+# Built helpers, downloaded models, generated audio, runtime logs
+helpers/bin/
+models/
+testdata/clips/
+*.wav

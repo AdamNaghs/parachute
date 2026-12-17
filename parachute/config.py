@@ -1,0 +1,65 @@
+"""Typed config loaded from config.toml. Unknown keys raise TypeError so typos fail loudly."""
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class Wake:
+    word: str = "computah"
+    aliases: list[str] = field(default_factory=lambda: ["computer", "compute", "compute ah", "komputah", "computa"])
+    stop_phrases: list[str] = field(default_factory=lambda: ["stop", "cancel", "never mind", "that's all", "done"])
+    boost: float = 1.0
+    threshold: float = 0.2
+
+
+@dataclass
+class Stt:
+    model: str = "mlx-community/whisper-large-v3-turbo"
+    language: str = "en"  # auto-detect costs a second encoder pass (~0.85 s)
+    initial_prompt: str = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."
+
+
+@dataclass
+class Capture:
+    lookback_s: float = 2.0
+    end_silence_s: float = 0.8
+    max_command_s: float = 15.0
+
+
+@dataclass
+class Skydive:
+    delivery: str = "text"
+    end_action: str = "minimize_verified"
+    idle_timeout_s: float = 20.0
+
+
+@dataclass
+class Guard:
+    enabled: bool = True
+    silent_listen_s: float = 15.0
+
+
+@dataclass
+class Log:
+    ledger: str = "~/.parachute/ledger.jsonl"
+
+
+@dataclass
+class Config:
+    wake: Wake = field(default_factory=Wake)
+    stt: Stt = field(default_factory=Stt)
+    capture: Capture = field(default_factory=Capture)
+    skydive: Skydive = field(default_factory=Skydive)
+    guard: Guard = field(default_factory=Guard)
+    log: Log = field(default_factory=Log)
+
+
+def load(path: str | Path = "config.toml") -> Config:
+    path = Path(path)
+    data = tomllib.loads(path.read_text()) if path.exists() else {}
+    sections = {name: f.default_factory for name, f in Config.__dataclass_fields__.items()}
+    unknown = data.keys() - sections.keys()
+    if unknown:
+        raise TypeError(f"unknown config sections: {sorted(unknown)}")
+    return Config(**{name: cls(**data.get(name, {})) for name, cls in sections.items()})

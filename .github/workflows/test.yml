@@ -1,0 +1,13 @@
+name: tests
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: macos-latest  # Apple Silicon: mlx and CoreAudio process objects need it
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv sync
+      - run: scripts/build_helpers.sh
+      # Model-dependent tests (wake-word recall, Whisper) skip without downloaded models.
+      - run: uv run pytest -q

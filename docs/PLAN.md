@@ -1,0 +1,179 @@
+# parachute: design and task specs
+
+parachute is built by AI worker sessions coordinated by a planner. This file is both the design doc and their only shared brief: verified Skydive facts, architecture, file ownership, rules, and per-task acceptance criteria. Every worker reads it in full first.
+Repo: https://github.com/AdamNaghs/parachute (branch `main`).
+
+## 1. Goal
+
+**Spend as little of the user's Skydive usage allowance as possible while keeping hands-free voice control.**
+
+OpenAI Skydive (ChatGPT for macOS, launched 2026-12-14) controls the Mac by voice or typed text. It bills the shared ChatGPT/Codex allowance: "Usage starts when you type or Skydive begins listening", and "listening in the background counts even when you're not speaking". Pro 100 gets about 5 hours of Skydive a week. Every second Skydive listens while the user is silent is wasted allowance.
+
+parachute is a local Python daemon. It listens on-device (free) for a configurable wake word ("Computah"), transcribes the command locally with Whisper, then opens Skydive, switches it to Typing (so it isn't billing for listening), types the command, and closes Skydive down again when the work is done.
+
+Every design choice is judged by one question: **does it reduce the seconds Skydive is listening or open?**
+
+## 2. Verified facts about Skydive (2026-12-16, Skydive 26.1214.1002552, macOS 27.2, Apple M4, 24 GB)
+
+- App: `~/.codex/skydive/Skydive.app`, bundle id `com.openai.sky.dive`. Helper service: `com.openai.sky.CUAService`. Both show up as CoreAudio client processes.
+- **Control+Space** opens Skydive. Pressing it again **minimizes** it; it does not end the session. It starts almost instantly.
+- **Command+D** switches between Voice and Typing. In the expanded text field, a mic icon mutes.
+- **Esc twice within 1 s** stops the current task (Esc in a text field with a draft clears the draft).
+- No URL scheme, AppleScript, Shortcuts or API. No idle timeout. No wake word.
+- Saved preferences/custom instructions persist across sessions, so quitting Skydive loses little.
+- `helpers/bin/micwatch` (built from `helpers/micwatch.swift` by `scripts/build_helpers.sh`) prints `pid<TAB>isRunningInput<TAB>bundleID` for every CoreAudio client. This is ground truth for "Skydive is listening (billing)". Verified working, needs no permissions.
+- User-reported: you can tell Skydive "stop listening" by voice and it stops listening by itself. parachute must treat this as a normal state: decide everything from `mic_active()`, never from what parachute last pressed, and resume with "Computah". Unknown: whether self-mute leaves Skydive in Typing mode or in Voice-muted, whether micwatch then shows input 0, and whether Command+D resumes listening from that state.
+- **Billing is by time.** Credits are charged "by the second": 50 credits/min at Default; the help article's example implies ~500/min at Fastest (10x). The clock runs while Skydive is **listening or acting** (the union, as far as we know). Typing a request also starts usage.
+- **Skydive never speaks.** Output is on-screen text in its panel, overlay drawings/notes and its own cursor.
+- In Voice mode it listens **while it acts**; you can redirect it by voice mid-task, and it can start acting before you finish speaking. No documented auto-stop of listening after a task; OpenAI and reviewers advise muting or minimizing between tasks. **So the waste is listening while Skydive is NOT acting** (before you speak, and after it finishes). Muting while it acts saves nothing and loses voice redirects.
+- Stop (button) ends the current task and keeps Skydive open. Your own mouse movement or typing pauses Skydive. At 50% of an allowance window it pauses, stops listening and asks to continue. Review pause of "a few seconds" before sending or deleting.
+- From the app binary's UI strings (not yet seen live): "Listening", "Microphone muted", "Unmute microphone", "Voice paused", a "Working" pill, a Stop button, "Stop Skydive and Hide Composer", and a second stop shortcut "Command Shift Period". These suggest Skydive's state can be read, and its buttons pressed, through the Accessibility tree with no keystrokes (to be confirmed by the probe).
+- Unknown: whether a visible or minimized Skydive in **Typing** mode with no task bills. The ledger (T4) lets the user measure this.
+
+## 3. Architecture
+
+```mermaid
+flowchart LR
+  mic[Mic 16 kHz] --> spot[WakeSpotter sherpa-onnx KWS]
+  spot -- fired --> rec[record_utterance lookback + until silence]
+  rec --> stt[Transcriber Whisper large-v3-turbo]
+  stt --> parse[parse_command]
+  parse -- command --> sky[skydive: open, ensure_typing, send_command]
+  parse -- stop --> end[skydive.end_session]
+  sky --> active[ACTIVE: idle timer, guard]
+  active -- timeout or stop --> end
+  watch[micwatch poll 1 s] --> guard[Guard: Skydive mic on + user silent -> ensure_typing]
+```
+
+- **Two-stage wake**: the KWS model (tiny, always on) fires on "computah". Then Whisper transcribes lookback + command and `parse_command` must find the wake word or an alias at the start. This rejects false triggers and gives the command text in one Whisper call.
+- **Stop**: "Computah, stop" (any of `stop_phrases`) → `stop_task()` + `end_session()`.
+- **Guard**: whether or not parachute opened Skydive, if Skydive's mic is on and parachute's VAD hears no user speech for `guard.silent_listen_s`, call `ensure_typing()`. This catches sessions the user started by hand. Once T6 lands, the guard must also require that Skydive is **not working**: silence while Skydive acts is normal and muting then saves nothing.
+- **Ledger**: one JSON line per event in `~/.parachute/ledger.jsonl`; `parachute report` sums it.
+
+## 4. Repo layout and file ownership
+
+Parallel sessions share one checkout. **Only edit files your task owns.** If you need a change in someone else's file, write it in your final report instead.
+
+| Path | Owner | Status |
+|---|---|---|
+| `docs/PLAN.md`, `config.example.toml`, `parachute/config.py`, `pyproject.toml`, `.gitignore` | planner | done; ask before changing |
+| `helpers/micwatch.swift`, `scripts/build_helpers.sh`, `scripts/make_clips.sh` | planner | done |
+| `parachute/audio.py`, `parachute/wake.py`, `scripts/fetch_models.sh`, `tests/test_wake.py`, `tests/test_audio.py` | T1 | stub |
+| `parachute/stt.py`, `scripts/accent_eval.py`, `tests/test_stt.py` | T2 | stub |
+| `parachute/skydive.py`, `scripts/skydive_probe.py`, `tests/test_skydive.py` | T3 | stub |
+| `parachute/__main__.py`, `parachute/ledger.py`, `tests/test_main.py` | T4 | stub |
+| `README.md` | T5 | outdated |
+| `scripts/activity_probe.py`; adds `is_busy()` to `skydive.py` after T3 lands | T6 | later |
+| voice-delivery changes in `__main__.py`/`skydive.py` after T4 lands | T7 | later |
+
+The stubs in `parachute/*.py` are the **interface contract**: keep their names, signatures and docstring behaviour. You may add private helpers.
+
+## 5. Rules for every worker session
+
+1. **Never spend the user's Skydive usage.** Do not open, focus, type into, or send keystrokes to Skydive yourself. Do not run anything that presses Control+Space or Command+D. Steps that need real Skydive go into a script the **user** runs (`scripts/*_probe.py`), which asks before each step and always leaves Skydive minimized-and-muted or quit.
+2. **Never post mouse events** anywhere in parachute. Keyboard only.
+3. Python env: `uv sync` then `uv run pytest -q`. Python 3.12 (`.python-version`). The checkout is on a slow SMB network share, so `.venv` is a symlink to local disk (`~/.venvs/parachute`, already set up and synced). **Never delete or recreate `.venv` in the checkout.** Put large or generated files (downloaded models, audio clips, scratch work) where the specs say; `models/` and `testdata/clips/` are gitignored. Don't add dependencies without saying why in your report; if you must, edit `pyproject.toml` minimally and run `uv sync`.
+4. Test audio without speaking: `scripts/make_clips.sh OUT_DIR "Daniel (English (UK))" "Computah, open Safari"` writes a 16 kHz WAV. Accent voices: `say -v '?' | grep -E 'en_(US|GB|IN|AU|IE|ZA)'` (for example Daniel/Flo/Eddy en_GB, Aman en_IN, plus en_AU/en_IE/en_ZA voices if installed). Generated audio goes in `testdata/clips/` (gitignored).
+5. Keep code small: no options, layers or features this file doesn't ask for. Comment only the non-obvious why. A known limitation gets `# shortcut: <limit>, <when to upgrade>`.
+6. Library APIs: check current docs (Context7 or the library repo) before using sherpa-onnx, mlx-whisper, sounddevice or pyobjc APIs. Don't guess.
+7. Git: commit only your owned files, with the Nimbalyst commit tool (`developer_git_commit_proposal`); fall back to plain git if it rejects the repo. Before pushing: `git pull --rebase origin main`, then `git push origin main`. Message style: `feat: ...`, `test: ...`, under 72 chars per line.
+8. Finish with a short report: what works, how you verified it (commands + results), anything the user must run by hand, and any change you need in a file you don't own.
+
+## 6. Tasks
+
+Wave 1 (T1–T4) run in parallel. T5 starts when T1–T4 are merged. Then the planner renames the project to **parachute**. Then T6 and T8 in parallel, then T7.
+
+### T1: Ears (audio capture, VAD, wake word)
+
+Implement `parachute/audio.py` and `parachute/wake.py` per their stubs.
+
+- `scripts/fetch_models.sh` downloads into `models/` (gitignored): the sherpa-onnx **English** KWS model `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` (from the sherpa-onnx GitHub releases, `kws-models` tag) and `silero_vad.onnx`. Idempotent.
+- `Mic`: sounddevice `InputStream`, 16 kHz mono float32, 0.1 s blocks through a queue; ring buffer of `lookback_s`. `Mic.from_wav(path)` yields the same blocks from a WAV file (resample only if needed) and then ends.
+- `Vad`: `sherpa_onnx.VoiceActivityDetector` with silero; `is_speech(block)`.
+- `WakeSpotter`: `sherpa_onnx.KeywordSpotter`. Build the keywords text from `cfg.word` (plus each alias that tokenizes) with `sherpa_onnx.text2token` and the model's `bpe.model`/`tokens.txt`. Per line: tokens, then `:<boost> #<threshold> @<word>`. Pass it inline to `create_stream(...)` (no file needed). Reset the stream after a detection.
+- `parse_command`: pure function, case/punctuation-insensitive; fuzzy match for the first one or two words against word + aliases (`difflib.SequenceMatcher` ratio ≥ 0.8 is fine). Returns per the stub docstring.
+- Tests: `tests/test_wake.py` unit-tests `parse_command` (e.g. "Computer, open Safari." → ("command", "open Safari."); "Computah stop" → ("stop", ""); "Hey there" → None). Recall check (can be a skipped-if-no-models test or a script): generate "Computah, <command>" clips in ≥5 accent voices plus ≥10 clips **without** the wake word; feed each through `Mic.from_wav` + `WakeSpotter`; print hit rate and false triggers.
+- **Acceptance**: ≥ 90 % KWS hits on wake clips across accents, 0 false triggers on the negative clips at the chosen default `boost`/`threshold` (update the defaults in your report if needed; the planner changes `config.py`). Changing `wake.word` in a config to another word (try "jarvis") works on restart. If the KWS model can't reach 90 % on "computah", report numbers and try spelling variants in the keyword line (e.g. "COMPUTER", "COMPUTA") before giving up.
+
+### T2: Speech-to-text quality and accents
+
+Implement `parachute/stt.py` per its stub with `mlx_whisper.transcribe` (`path_or_hf_repo=cfg.model`, `initial_prompt`, `language` or None for auto, default temperature fallback). `warm()` transcribes 1 s of silence so weights are downloaded and loaded.
+
+- `scripts/accent_eval.py`: ~15 realistic Skydive commands (e.g. "Computah, open Brave and search for flights to Lisbon", "Computah, reply to the last Slack message saying I'll be late") × ≥6 English accent voices via `scripts/make_clips.sh`. Print per-voice word error rate (simple word-level edit distance, no new dependency) and median/95th-percentile latency.
+- `tests/test_stt.py`: one test that transcribes one generated clip and checks key words appear; skip if the model isn't downloaded.
+- **Acceptance**: median latency < 1.0 s for a ~4 s command on this M4; mean WER < 10 % across voices. Report the table. If a voice is much worse, try `initial_prompt`/`language="en"` and report which defaults to use.
+
+### T3: Hands (driving Skydive safely)
+
+Implement `parachute/skydive.py` per its stub. Facts in section 2.
+
+- `mic_active()`: run `helpers/bin/micwatch` (build it with `scripts/build_helpers.sh` if missing), true if any line with bundle id starting `com.openai.sky.` has input `1`. Subprocess per call is fine (called about once a second).
+- `is_running()`/`quit()`: `NSRunningApplication.runningApplicationsWithBundleIdentifier_(APP_BUNDLE_ID)`; `terminate()`, wait ≤ 3 s, then `forceTerminate()`.
+- `is_visible()`: `CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, ...)`, any window whose owner PID is Skydive's.
+- Keystrokes: Quartz `CGEventCreateKeyboardEvent` + `CGEventSetFlags`, posted with `CGEventPost(kCGHIDEventTap, ...)` so global shortcuts fire. `send_command` types with `CGEventKeyboardSetUnicodeString` in chunks of ≤ 20 chars (doesn't clobber the clipboard), then Return. Needs Accessibility permission for the process running parachute: detect with `AXIsProcessTrusted()` and raise a clear error telling the user where to grant it.
+- `open()`: if not running, launch with `NSWorkspace` by bundle id and wait for it; if not visible, Control+Space; wait until visible (≤ 2 s).
+- `end_session()` per the stub's ladder. Log nothing here; return the step.
+- `scripts/skydive_probe.py` (**the user runs this, not you**): checks Accessibility permission, then step by step with an Enter-to-continue prompt and a printout of `is_running/is_visible/mic_active` after each: open → note whether Skydive starts in Voice or Typing → ensure_typing → send_command("What time is it?") → wait 10 s → end_session("minimize_verified"). It must answer: does the text field have focus after open? does Command+D reliably flip the mic? does minimizing stop the mic? Print a summary the user can paste back.
+- `tests/test_skydive.py`: tests for pure logic only (micwatch output parsing, end_session ladder with the low-level calls monkeypatched). Nothing that sends keys.
+- **Acceptance**: tests pass; `mic_active()` correctly reports another app recording (verify by recording with `sounddevice` in a test process: its own PID shows input 1); probe script reviewed and ready for the user.
+
+### T4: Brain (state machine, guard, ledger, CLI)
+
+Implement `parachute/__main__.py` and `parachute/ledger.py`.
+
+- A `Controller` class with injected dependencies (spotter, vad, transcriber, skydive module, ledger, clock) and `on_block(block)`; the real loop only feeds mic blocks to it. States: `IDLE`, `ACTIVE` (Skydive session opened by us).
+  - Wake fired → `record_utterance` → `transcribe` → `parse_command`:
+    - None → log `false_trigger`, stay.
+    - ("stop") → `stop_task()` then `end_session(cfg.skydive.end_action)` → IDLE.
+    - ("wake") with no command → play `afplay /System/Library/Sounds/Tink.aiff` and listen again once for a command (T7 will add voice mode here).
+    - ("command", text) → if IDLE: `open()`; then `ensure_typing()`; `send_command(text)`; ACTIVE; reset idle timer.
+  - ACTIVE and `now - last_command > idle_timeout_s` → `end_session` → IDLE. (T6 will replace this with "Skydive not busy".)
+  - Guard (any state, every ~1 s): `mic_active()` true and VAD has heard no user speech for `guard.silent_listen_s` → `ensure_typing()`; log `guard`.
+  - While transcribing (blocking ~1 s), blocks queue up in `Mic`; that's fine.
+- Ledger (`parachute/ledger.py`): append JSON lines `{ts, event, ...}` for `wake`, `false_trigger`, `command` (text, latency), `session_end` (open_s, skydive_mic_s while open, end_reason, end_step), `guard` (mic seconds saved estimate). Track Skydive mic-on seconds from the 1 s polls, both inside and outside our sessions.
+- CLI: `parachute` (run), `parachute --config PATH`, `parachute --wav FILE` (feed a WAV instead of the mic), `parachute --dry-run` (print Skydive actions instead of performing them; **use this for all your own testing**), `parachute report` (today and last 7 days: sessions, Skydive open minutes, Skydive listening minutes, guard interventions, false triggers).
+- `tests/test_main.py`: fakes for every dependency and a fake clock. Cover: command flow calls open→ensure_typing→send_command; stop phrase ends session; idle timeout ends session; false trigger does nothing; guard fires only after silence; ledger lines written; report sums correctly.
+- **Acceptance**: tests pass without models or Skydive. `parachute --dry-run --wav <clip>` works once T1/T2 are merged (if they aren't yet, say so in your report).
+
+### T5: Integration and docs (after T1–T4 are merged)
+
+- `uv run pytest -q` green; fix integration mismatches (coordinate via report if it's in another task's file and that task is done, then you may edit it).
+- Run end to end in `--dry-run --wav` with clips in 3 accents, including a stop command and a false-trigger clip.
+- Rewrite `README.md`: what it saves, install (`uv sync`, `scripts/fetch_models.sh`, `scripts/build_helpers.sh`, `cp config.example.toml config.toml`), permissions (Microphone, Accessibility for the terminal), how to change the wake word, `parachute report`, and the **calibration step**: open Skydive in Typing mode and leave it idle 10 minutes while watching the ChatGPT usage meter; if it doesn't move, `end_action = "minimize"` is enough, otherwise use `minimize_verified`/`quit`.
+- In the wake-word section, note: recall comes mostly from a common-English alias ("computer" for "computah"); a custom word with no such twin may trigger less reliably, so add aliases for it.
+- List for the user: run `scripts/skydive_probe.py`, then the first live test ("Computah, open Safari and go to apple.com").
+
+### T6: Read and drive Skydive through Accessibility; detect "done acting" (CORE, after the rename)
+
+The billing clock is listening ∪ acting, so the key signal is "Skydive has finished acting". This replaces the fixed idle timeout.
+- Inputs: the probe output (AX tree snapshots in each state, the working timeline, self-mute behaviour).
+- `skydive.state() -> str`: one of `hidden`, `idle_typing`, `listening`, `muted`, `voice_paused`, `working`, `review`, read from Skydive's AX tree (labels such as "Listening", "Microphone muted", "Voice paused", the "Working" pill, the Stop button). micwatch stays the ground truth for "is the mic on".
+- Prefer AX actions over keystrokes wherever the tree allows it: AXPress on the mic/unmute button instead of Command+D, AXPress on Stop instead of Esc twice, set the text field's AXValue and confirm instead of typing. AX actions target Skydive's elements directly, so nothing can land in another app. Keep keystrokes only for Control+Space and as a fallback, behind the focus guard.
+- Controller: "done" = state left `working`/`review` and stayed out for 2 s. Then start the done-timer (T7) and the idle timer; `idle_timeout_s` remains only as a hard cap if state can't be read.
+- Guard: fire only when the mic is on, state is not `working`/`review`, and the user has been silent `silent_listen_s`.
+- Ledger: log state transitions; `parachute report` shows estimated billed minutes = time in (mic on ∪ working).
+- Tests with the AX source faked.
+
+### T7: Voice-first mode with mute-when-done (after T6)
+
+The natural Skydive experience is talking to it. Keep that, and cut only the listening that happens while it isn't acting.
+- `skydive.delivery = "voice"` (becomes the default once this is solid): "Computah" alone → open if needed, unmute/ensure_voice; the user talks to Skydive directly, including mid-task redirects.
+- When Skydive is done acting (T6) and the user hasn't spoken for `voice.done_grace_s` (default 4 s), mute Skydive. "Computah" unmutes it.
+- **Local follow-up window** (user-requested): for `voice.followup_s` (default 8 s) after muting, parachute listens locally without needing the wake word. If the user speaks, transcribe locally and send the text to Skydive (AXValue or typing), so a quick follow-up never re-opens Skydive's mic.
+- Self-mute: when Skydive's mic goes off without parachute acting (the user said "stop listening", or a custom instruction made Skydive mute itself), log `self_mute`, treat it like mute-when-done, and never undo it.
+- "Computah, <command>" still uses typed delivery (one-shot, no listening at all).
+- Ledger: listening seconds per voice turn, so `parachute report` can compare voice vs typed cost.
+
+### T8: Small wins (after T5, parallel with T6)
+- Open Skydive (Typing) in parallel with Whisper transcription in the typed path to hide latency; the command is sent once both finish.
+- Auto-extend Whisper's `initial_prompt` with installed app names (`/Applications`, `~/Applications`) at startup.
+- README: recommended Skydive settings (Model speed Default, not Fastest: ~10x the cost per minute; try Action speed Fast) and the recommended Skydive custom instructions text, exactly: "When you've finished a task, stop listening. I'll wake you when I need you again."
+
+## 7. Open questions (planner tracks these)
+
+- Is an open/minimized Skydive in Typing mode billed while idle? → user calibration (T5).
+- Does the text field have focus right after Control+Space? Does minimizing stop the mic? → `scripts/skydive_probe.py` (T3, user-run).
+- Does the 3.3M KWS model hit "computah" reliably across accents? → T1 numbers.
+- What state does Skydive's own "stop listening" leave it in, and how do we resume? → user's manual self-mute check.
+- Can Skydive's state (listening / muted / working / review) be read from its Accessibility tree, and can its buttons be pressed with AXPress? → extended probe (user-run).
+- Does a custom instruction like "stop listening when you finish a task" make Skydive mute itself reliably? → user test.

@@ -1,0 +1,114 @@
+"""parse_command unit tests + KWS recall check on `say` clips.
+
+Sweep boost/threshold and print numbers: uv run python tests/test_wake.py [word ...]
+"""
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from parachute.config import Wake
+from parachute.wake import KWS_MODEL, parse_command
+
+ROOT = Path(__file__).resolve().parent.parent
+MODELS = ROOT / "models"
+CLIPS = ROOT / "testdata/clips/wake"
+VOICES = ["Daniel (English (UK))", "Flo (English (UK))", "Samantha (English (US))", "Eddy (English (US))",
+          "Reed (English (US))", "Karen", "Moira", "Tessa", "Aman", "Rishi"]
+COMMANDS = ["{w}, open Safari", "{w}, what's the weather tomorrow?", "{w} stop"]
+NEGATIVES = [
+    "Open Safari and go to apple dot com", "What's the weather like tomorrow?",
+    "Can you compute the total for this column?", "I commute to the office by train.",
+    "Let's grab lunch at noon.", "The meeting moved to Thursday afternoon.",
+    "Please send the report to Sarah.", "Turn the volume down a little.",
+    "Hey, how are you doing today?", "I think the cat is hungry again.",
+    "Copy that and paste it in the document.", "Stop, cancel, never mind.",
+]
+NEG_VOICES = ["Daniel (English (UK))", "Samantha (English (US))", "Aman"]
+# Recommended KWS defaults from the sweep (__main__); config.py still has boost=2.0, threshold=0.25.
+TUNED = dict(boost=1.0, threshold=0.2)
+needs_models = pytest.mark.skipif(not (MODELS / KWS_MODEL / "tokens.txt").exists(),
+                                  reason="run scripts/fetch_models.sh")
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Computer, open Safari.", ("command", "open Safari.")),
+    ("Computah stop", ("stop", "")),
+    ("Computah, never mind!", ("stop", "")),
+    ("Computah.", ("wake", "")),
+    ("Hey there", None),
+    ("My computer is slow", None),
+    ("The computer is slow", None),
+    ("Your computer is slow", None),
+    ("", None),
+    ("compute ah, Open Brave", ("command", "Open Brave")),
+    ("Komputa, reply to Sam: I'll be late.", ("command", "reply to Sam: I'll be late.")),
+    ("Computah, stop the music", ("command", "stop the music")),
+    ("Hey computer, open Safari", ("command", "open Safari")),
+    ("On the computer, open Safari", ("command", "open Safari")),
+    ("Um, so, okay, computer, open Safari", None),  # 3 fillers
+    ("I left it on the computer", None),
+    ("Okay compute, open Mail", ("command", "open Mail")),
+    ("Hey Computah stop", ("stop", "")),
+])
+def test_parse_command(text, expected):
+    assert parse_command(text, Wake()) == expected
+
+
+def test_parse_command_custom_word():
+    cfg = Wake(word="jarvis", aliases=[])
+    assert parse_command("Jarvis, open Mail", cfg) == ("command", "open Mail")
+    assert parse_command("Computah, open Mail", cfg) is None
+
+
+def _clip(voice: str, text: str) -> Path:
+    path = CLIPS / (voice.split()[0] + "_" + "".join(c if c.isalnum() else "_" for c in text)[:60] + ".wav")
+    if not path.exists():
+        subprocess.run([ROOT / "scripts/make_clips.sh", CLIPS, voice, text, path.stem],
+                       check=True, capture_output=True)
+    return path
+
+
+def _fires(cfg: Wake, path: Path) -> int:
+    from parachute.audio import Mic
+    from parachute.wake import WakeSpotter
+    spotter, mic = WakeSpotter(cfg, str(MODELS)), Mic.from_wav(str(path))
+    return sum(spotter.feed(b) for b in mic.blocks())
+
+
+def evaluate(cfg: Wake, say_word: str = "Computah") -> tuple[float, list[str], list[str]]:
+    """(hit rate on wake clips, texts of negative clips the KWS fired on, misses)."""
+    pos = [_clip(v, c.format(w=say_word)) for v in VOICES for c in COMMANDS]
+    misses = [p.stem for p in pos if not _fires(cfg, p)]
+    false = [t for v in NEG_VOICES for t in NEGATIVES if _fires(cfg, _clip(v, t))]
+    return 1 - len(misses) / len(pos), false, misses
+
+
+def _check(name: str, cfg: Wake, say_word: str) -> None:
+    rate, false, misses = evaluate(cfg, say_word)
+    print(f"{name}: hit rate {rate:.0%}, KWS false-trigger clips {len(false)}, misses {misses}")
+    assert rate >= 0.9
+    # A KWS false trigger is free (local Whisper re-check); it only matters if the transcript passes.
+    # Whisper turbo transcribes these `say` clips verbatim, so the spoken text stands in for it.
+    assert all(parse_command(t, cfg) is None for t in false), false
+
+
+@needs_models
+def test_recall_default_word():
+    _check("computah", replace(Wake(), **TUNED), "Computah")
+
+
+@needs_models
+def test_recall_custom_word():
+    _check("jarvis", Wake(word="jarvis", aliases=[], **TUNED), "Jarvis")
+
+
+if __name__ == "__main__":
+    for word in sys.argv[1:] or ["computah"]:
+        base = Wake() if word == "computah" else Wake(word=word, aliases=[])
+        for boost in (1.0, 1.5, 2.0, 3.0):
+            for th in (0.1, 0.15, 0.2, 0.25, 0.3, 0.4):
+                rate, false, misses = evaluate(replace(base, boost=boost, threshold=th), word.title())
+                print(f"{word} boost={boost} threshold={th}: hits {rate:.0%} false {len(false)} misses {misses}")
