@@ -33,7 +33,7 @@ class Skydive:
     delivery: str = "text"
     end_action: str = "minimize_verified"
     idle_timeout_s: float = 20.0
-    prewarm: bool = True  # open Skydive (Typing) while Whisper transcribes, to hide latency
+    prewarm: bool = False  # off until T6 focus guard + calibration: it opens Skydive before Whisper confirms the wake word
 
 
 @dataclass
