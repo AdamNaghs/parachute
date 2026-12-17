@@ -226,6 +226,8 @@ class Controller:
             return
         if busy == "queue" and voice:  # Skydive couldn't listen and a spoken command can't be typed: dropped
             self.ledger.log("busy_dropped", **self._adopt())
+            # never silent; no error sound exists (the only one is the "talk now" chime), so the menu says it
+            self.last_error, self.last_error_ts = BUSY_DROPPED, time.time()
             return
         if busy == "queue":  # sent when the done rule fires; a newer command replaces it
             self.held = cmd
@@ -519,6 +521,7 @@ class DryRun:
         return act
 
 
+BUSY_DROPPED = "Skydive was busy and couldn't listen; say it again when it's done"
 SOURCE_ONLY = "Typing needs the signed Parachute.app (see README); use --dry-run from source."
 LOCK_WAIT_S = 5.0  # the app: a relaunched Parachute may start before the old one has quit and freed the lock
 

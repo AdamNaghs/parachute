@@ -1564,6 +1564,9 @@ def test_voice_busy_without_skydive_listening_drops_the_command(voice):
     voice.sky.working, voice.sky.visible = True, False  # hidden: ensure_voice would need Control+Space
     voice.run("Computah, also delete its models", [])
     assert voice.sky.calls == [] and voice.ctl.held is None and voice.events()[-1]["event"] == "busy_dropped"
+    st = voice.ctl.status()  # never silent: the menu's error line says so (no chime: that means "talk now")
+    assert st["last_error"] == "Skydive was busy and couldn't listen; say it again when it's done"
+    assert st["last_error_ts"] is not None
 
 
 def test_voice_dry_run_presses_nothing(voice, monkeypatch, capsys):
