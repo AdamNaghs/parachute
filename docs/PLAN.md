@@ -255,6 +255,10 @@ Skydive reads only hardware-level keys (§2), so typed delivery goes through Kar
 
 ## 7. Open questions (planner tracks these)
 
+- Done detection (T6b) in the live test after T9:
+  - Does 'Working' stay up through a long multi-step task, or does it drop for more than done_grace_s between steps and get the session cut off early?
+  - What happens when Skydive asks a clarifying question? 'Working' goes away and we close after 3 s, so the user answers with "Computah, …". Does Skydive keep the conversation's context across that?
+
 - Is an open/minimized Skydive in Typing mode billed while idle? → user calibration (T5).
 - Does the text field have focus right after Control+Space? Does minimizing stop the mic? → `scripts/skydive_probe.py` (T3, user-run).
 - Does the 3.3M KWS model hit "computah" reliably across accents? → T1 numbers.
