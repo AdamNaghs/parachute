@@ -5,8 +5,9 @@
     uv run python scripts/skydive_probe.py --auto          # unattended: no prompts, step f skipped
     uv run python scripts/skydive_probe.py --steps abch    # only these steps (works with --auto too)
 
-Uses only Control+Space and Accessibility (AX) actions on Skydive's own elements, plus Return sent to Skydive's
-own process to submit a command. Nothing depends on Skydive having keyboard focus. Steps wait for Enter (s skips).
+Uses Control+Space, Accessibility (AX) actions on Skydive's own elements, and skydive.send_command, which types
+through the virtual-keyboard helper into whatever has keyboard focus (it checks the field first).
+Steps wait for Enter (s skips).
 Ctrl+C at any point still stops Skydive listening and minimizes it (or quits it). Every sample shows
 listening=<from AX> and replayd=<micwatch input of com.apple.replayd> so the two can be compared.
 The full log, with AX tree dumps, goes to ~/.parachute/probe-<timestamp>.txt; ~/.parachute/probe-latest.txt
@@ -142,19 +143,27 @@ def field_value():
 
 
 def submit(prefix: str, text: str) -> tuple | None:
-    """Stop listening, set the Instructions text, Return to Skydive's pid; no waiting. Returns the sample taken
-    just before Return, or None (with <prefix>_submit_err recorded) if the text couldn't be set."""
+    """Stop listening, then skydive.send_command (virtual keyboard: types, checks the field, presses Return).
+    Returns the sample taken just before Return, or None (with <prefix>_submit_err recorded) if it failed."""
     skydive.open()
     skydive.ensure_typing()
-    field = skydive._ax_named(skydive._ax_rows(), skydive.INSTRUCTIONS)
-    err = skydive._ax_set_value(field[2], text) if field else "no Instructions field"
-    log(f"  set Instructions={text!r}: err={err}")
-    if err:
-        summary[f"{prefix}_submit_err"] = err
+    before, key = [], skydive.keyboard.key
+
+    def sample_then_key(name):  # sample right before Return, so follow() sees Skydive's first reaction
+        if name == "return":
+            before.append(sample())
+        key(name)
+    skydive.keyboard.key = sample_then_key
+    try:
+        skydive.send_command(text)
+    except RuntimeError as e:
+        log(f"  send {text!r}: {e}")
+        summary[f"{prefix}_submit_err"] = str(e)
         return None
-    before = sample()
-    skydive._return_to_skydive()
-    return before
+    finally:
+        skydive.keyboard.key = key
+    log(f"  sent {text!r}")
+    return before[0]
 
 
 def follow(prefix: str, before: tuple, seconds: float, until) -> list[str]:
@@ -234,7 +243,7 @@ def main() -> int:
         watch("muted", 4)  # does replayd drop to 0 while muted?
         summary["c_replayd_after_mute_4s"] = sample()[1]
 
-    if step("de", f"Submit {TASK!r} (AXValue + Return to Skydive's pid), then a task timeline from Return "
+    if step("de", f"Submit {TASK!r} (send_command: virtual keyboard), then a task timeline from Return "
                   "(at least 10 s, until nothing changes for 15 s, max 60 s). Don't touch the mouse."):
         before = submit("d", TASK)
         if before:

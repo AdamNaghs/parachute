@@ -51,8 +51,9 @@ class FakeSkydive:
     restores (Skydive resumes its last mode). `replayd` models micwatch's com.apple.replayd line."""
 
     def __init__(self, monkeypatch, panel, expand_to="listening", minimize_stops_listening=True, set_value_err=0,
-                 sticky=False):
+                 sticky=False, focus=True, mangle=False):
         self.sticky = sticky  # Control+Space doesn't hide the panel (seen after a task)
+        self.focus, self.mangle, self.on_return = focus, mangle, None  # fake virtual keyboard
         self.panel, self.last, self.running, self.replayd = panel, panel, True, False
         self.moves = {("pill", "Expand voice input"): expand_to, ("listening", "Mute microphone"): "muted",
                       ("connecting", "Cancel voice connection"): "typing",
@@ -71,7 +72,10 @@ class FakeSkydive:
         monkeypatch.setattr(skydive, "_ax_rows", self.rows)
         monkeypatch.setattr(skydive, "_ax_press", self.ax_press)
         monkeypatch.setattr(skydive, "_ax_set_value", self.set_value)
-        monkeypatch.setattr(skydive, "_return_to_skydive", lambda: self.keys.append("return_to_pid"))
+        monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: self.value if (el, name) == ("Instructions",
+                                                                                                "AXValue") else None)
+        monkeypatch.setattr(skydive.keyboard, "type_text", self.type_text)
+        monkeypatch.setattr(skydive.keyboard, "key", self.key)
         monkeypatch.setattr(skydive, "quit", self.quit)
         monkeypatch.setattr(skydive.time, "sleep", lambda s: None)
 
@@ -109,6 +113,18 @@ class FakeSkydive:
         self.value = value
         return self.set_value_err
 
+    def type_text(self, t):
+        self.keys.append(("type", t))
+        if self.focus and self.panel != "hidden":
+            self.value = (self.value or "") + (t[:-1] if self.mangle and len(t) > 1 else t)  # mangle: loses a key
+
+    def key(self, name):
+        self.keys.append(("key", name))
+        if name == "backspace" and self.focus and self.value:
+            self.value = self.value[:-1]
+        if name == "return" and self.on_return:
+            self.on_return()
+
     def quit(self):
         self.keys.append("quit")
         self.running, self.panel, self.replayd = False, "hidden", False
@@ -133,7 +149,7 @@ def test_press_refuses_everything_but_control_space(monkeypatch):
     monkeypatch.setattr(skydive, "_post", lambda key, down, flags=0: posted.append((key, down, flags)))
     monkeypatch.setattr(skydive.time, "sleep", lambda s: None)
     cmd = int(skydive.Quartz.kCGEventFlagMaskCommand)
-    for key, flags in [(skydive._RETURN, 0), (skydive._SPACE, 0), (2, cmd), (53, 0), (0, 0), (skydive._SPACE, cmd)]:
+    for key, flags in [(36, 0), (skydive._SPACE, 0), (2, cmd), (53, 0), (0, 0), (skydive._SPACE, cmd)]:
         with pytest.raises(RuntimeError, match="Control\\+Space"):
             skydive._press(key, flags)
     assert posted == []
@@ -261,22 +277,54 @@ def test_end_session_minimize_and_quit(monkeypatch, fast_clock):
         skydive.end_session("nap")
 
 
-def test_send_command_sets_value_then_returns_to_pid(monkeypatch, fast_clock):
+CLEAR = ("set", "Instructions", "")
+
+
+def test_send_command_types_checks_then_returns(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "muted")
+    f.value = "stale draft"
     skydive.send_command("open Safari")
-    assert f.keys == [("set", "Instructions", "open Safari"), "return_to_pid"]
+    assert f.keys == [CLEAR, ("type", "o"), ("type", "pen Safari"), ("key", "return")]
+    f.keys, f.value = [], None
+    skydive.send_command(" \u201ccaf\u00e9\u201d\n\U0001F680 ")  # normalized to plain ASCII first
+    assert f.keys == [CLEAR, ("type", '"'), ("type", 'cafe"'), ("key", "return")]
 
 
-def test_send_command_errors_submit_nothing(monkeypatch, fast_clock):
+def test_send_command_without_focus_backspaces_and_never_returns(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", focus=False)
+    with pytest.raises(RuntimeError, match="keyboard focus"):
+        skydive.send_command("open Safari")
+    assert f.keys == [CLEAR, ("type", "o"), ("key", "backspace")]
+
+
+def test_send_command_mismatch_never_returns_or_echoes_text(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", mangle=True)
+    with pytest.raises(RuntimeError, match="didn't match") as e:
+        skydive.send_command("secret plan")
+    assert "secret" not in str(e.value) and "plan" not in str(e.value)
+    assert ("key", "return") not in f.keys and f.keys[-1] == ("type", "ecret plan")
+
+
+def test_send_command_errors_type_nothing(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "typing", set_value_err=-25205)
     with pytest.raises(RuntimeError, match="-25205"):
         skydive.send_command("x")
-    assert f.keys == [("set", "Instructions", "x")]
+    assert f.keys == [CLEAR]
+    f.set_value_err, f.keys = 0, []
+    with pytest.raises(RuntimeError, match="empty"):
+        skydive.send_command("\U0001F680\n")
     for panel in ("pill", "hidden"):  # no Instructions field / panel hidden
-        f.panel, f.keys = panel, []
+        f.panel = panel
         with pytest.raises(RuntimeError):
             skydive.send_command("x")
-        assert f.keys == []
+    assert f.keys == []
+
+
+def test_replayd_input_false_when_micwatch_hangs(monkeypatch):
+    def hang(*a, **k):
+        raise skydive.subprocess.TimeoutExpired("micwatch", 5)
+    monkeypatch.setattr(skydive.subprocess, "run", hang)
+    assert skydive._replayd_input() is False
 
 
 @pytest.mark.parametrize("panel", list(PANELS) + ["hidden"])
@@ -507,10 +555,7 @@ def test_probe_g_presses_stop_and_hide_only_when_busy(probe, monkeypatch, fast_c
     f = FakeSkydive(monkeypatch, "typing")
     f.moves[("working", "Stop and hide composer")] = "typing"
 
-    def start_task():
-        f.keys.append("return_to_pid")
-        f.panel = "working"
-    monkeypatch.setattr(skydive, "_return_to_skydive", start_task)
+    f.on_return = lambda: setattr(f, "panel", "working")
     monkeypatch.setattr(probe, "calc_running", lambda: False)
     assert probe.run(["--auto", "--steps", "g"]) == 0
     sm = probe.summary

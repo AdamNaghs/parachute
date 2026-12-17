@@ -32,13 +32,15 @@ from ApplicationServices import (
     AXUIElementSetMessagingTimeout,
 )
 
+from parachute import keyboard
+
 BUNDLE_PREFIX = "com.openai.sky."
 APP_BUNDLE_ID = "com.openai.sky.dive"
 
 _ROOT = Path(__file__).resolve().parent.parent
 _MICWATCH = _ROOT / "helpers/bin/micwatch"
 # Virtual key codes (HID-level, layout independent for these).
-_SPACE, _RETURN = 49, 36
+_SPACE = 49
 _CTRL = Quartz.kCGEventFlagMaskControl
 
 # Exact AX labels (Title/Description/Help, or Value of non-text nodes), lowercased, from probe v2 (2026-12-17).
@@ -106,9 +108,12 @@ def _parse_micwatch(text: str, prefix: str = BUNDLE_PREFIX) -> bool:
 
 def _replayd_input() -> bool:
     """micwatch: is com.apple.replayd (ScreenCaptureKit's daemon) capturing audio?"""
-    if not _MICWATCH.exists():
-        subprocess.run([str(_ROOT / "scripts/build_helpers.sh")], check=True, capture_output=True)
-    out = subprocess.run([str(_MICWATCH)], check=True, capture_output=True, text=True, timeout=5).stdout
+    try:
+        if not _MICWATCH.exists():
+            subprocess.run([str(_ROOT / "scripts/build_helpers.sh")], check=True, capture_output=True)
+        out = subprocess.run([str(_MICWATCH)], check=True, capture_output=True, text=True, timeout=5).stdout
+    except (subprocess.SubprocessError, OSError):  # micwatch sometimes hangs past its timeout
+        return False
     return _parse_micwatch(out, REPLAYD)
 
 
@@ -242,15 +247,6 @@ def _press(key: int, flags: int = 0) -> None:
     time.sleep(0.03)
 
 
-def _return_to_skydive() -> None:
-    """Return delivered only to Skydive's own process (CGEventPostToPid), never system-wide."""
-    pid = _apps()[0].processIdentifier()
-    for down in (True, False):
-        ev = Quartz.CGEventCreateKeyboardEvent(None, _RETURN, down)
-        Quartz.CGEventSetFlags(ev, 0)
-        Quartz.CGEventPostToPid(pid, ev)
-
-
 def open() -> None:
     """Launch Skydive if needed and make its panel visible (Control+Space only if not visible)."""
     _check_accessibility()
@@ -308,17 +304,42 @@ def ensure_voice(timeout_s: float = 1.5) -> bool:
     return _wait(lambda: _ax_listening(_ax_rows()), timeout_s)
 
 
+def _field_text() -> str | None:
+    """The Instructions field's full text, read fresh (a stale AX element can't be trusted); None if absent."""
+    row = _ax_named(_ax_rows(), INSTRUCTIONS)
+    return None if row is None else str(_ax_attr(row[2], "AXValue") or "")
+
+
 def send_command(text: str) -> None:
-    """Put `text` into Skydive's Instructions field (AXValue) and submit it. No system-wide keystrokes."""
+    """Type `text` into Skydive's Instructions field through the virtual HID keyboard, then press Return.
+
+    Skydive ignores synthetic key events, so keys go through the root keyboard helper (parachute.keyboard), which
+    types into whatever has keyboard focus. Each stage is checked in the field via AX; on any mismatch this raises
+    RuntimeError without pressing Return. Error messages never contain the command text.
+    """
+    text = keyboard.normalize(text)
+    if not text:
+        raise RuntimeError("command is empty after converting it to plain ASCII")
     if not is_visible():
         raise RuntimeError("Skydive panel is not visible; call open() first")
     field = _ax_named(_ax_rows(), INSTRUCTIONS)
     if field is None:  # e.g. the voice pill; ensure_typing() expands it
         raise RuntimeError("Skydive's Instructions field not found in its Accessibility tree")
-    err = _ax_set_value(field[2], text)
-    if err:
-        raise RuntimeError(f"setting Skydive's Instructions text failed (AX error {err})")
-    _return_to_skydive()  # probe v2: the field has no AXConfirm and there is no Send button; Return submits
+    err = _ax_set_value(field[2], "")
+    if err or not _wait(lambda: _field_text() == "", 0.5):
+        raise RuntimeError(f"couldn't clear Skydive's Instructions field (AX error {err})")
+    keyboard.type_text(text[0])  # one char first: proves the composer has focus before typing the rest
+    if not _wait(lambda: _field_text() == text[0], 1):
+        keyboard.key("backspace")  # the char went to whichever app had focus: take it back there
+        # shortcut: no focus retry yet; the controller ends the session. Add a retry once a focus fix exists.
+        raise RuntimeError("Skydive's composer didn't have keyboard focus")
+    if len(text) > 1:
+        keyboard.type_text(text[1:])
+    if not _wait(lambda: _field_text() == text, 1.5):
+        # shortcut: only the US keyboard layout is supported (the helper sends US key positions)
+        raise RuntimeError(f"typed command ({len(text)} chars) didn't match Skydive's field; not submitted "
+                           "(non-US keyboard layouts mistype)")
+    keyboard.key("return")
 
 
 def stop_task() -> None:
