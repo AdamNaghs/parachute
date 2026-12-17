@@ -63,7 +63,8 @@ def test_new_keys_accept_good_values(key, value):
     ("skydive.mic_while_busy", "yes"), ("skydive.mic_while_busy", True), ("skydive.mic_while_busy", "ON"),
     ("skydive.reply_linger_s", 7), ("skydive.reply_linger_s", False), ("skydive.reply_linger_s", "10"),
     ("wake.word", ""), ("wake.word", "   "), ("wake.word", "a" * 21), ("wake.word", "hey-computer"),
-    ("wake.word", 5), ("paused", "yes")])
+    ("wake.word", 5), ("paused", "yes"), ("skydive.delivery", "typed"), ("skydive.delivery", "Voice"),
+    ("skydive.delivery", True)])
 def test_save_rejects_bad_keys_and_values(key, value):
     with pytest.raises(ValueError):
         settings.save(key, value)
@@ -120,3 +121,11 @@ def test_bad_values_are_dropped_and_other_config_is_untouched(capsys):
 def test_missing_file_means_no_overrides(capsys):
     assert settings.load() == {}
     assert "settings: no " in capsys.readouterr().out
+
+
+def test_delivery_accepts_voice_and_text_and_drops_anything_else(capsys):
+    for value in ("voice", "text"):
+        settings.save("skydive.delivery", value)
+        assert settings.load() == {"skydive.delivery": value}
+    settings.PATH.write_text(json.dumps({"skydive.delivery": "keyboard"}))
+    assert settings.load() == {} and "ignoring bad or unknown setting 'skydive.delivery'" in capsys.readouterr().out

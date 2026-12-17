@@ -84,8 +84,8 @@ def test_view_stats_and_check_marks(tmp_path):
     checked = {k for k, x in v.items() if x is True}
     assert checked == {"dimmed", "paused", "app_vocab", "skydive.busy_wake=queue", "stt.language=",
                        "capture.end_silence_s=1.2", "capture.followup_wait_s=12", "skydive.done_grace_s=1",
-                       "skydive.reply_linger_s=5"}
-    assert {"mic_busy", "prewarm", "guard", "skydive.busy_wake=listen", "stt.language=en",
+                       "skydive.reply_linger_s=5", "skydive.delivery=voice"}
+    assert {"mic_busy", "prewarm", "guard", "skydive.busy_wake=listen", "stt.language=en", "skydive.delivery=text",
             "capture.end_silence_s=0.8", "skydive.reply_linger_s=10"} <= {k for k, x in v.items() if x is False}
 
 
@@ -476,3 +476,64 @@ def test_the_alert_counter_drops_back_when_the_alert_closes(monkeypatch):
     with pytest.raises(RuntimeError):
         menubar._alert("t", "i")
     assert seen == [1] and menubar._modal == 0
+
+
+# N2b: the Delivery submenu
+
+
+def test_the_delivery_check_mark_follows_the_setting(tmp_path):
+    ctl = FakeController()
+    rep = ledger.report(str(tmp_path / "none.jsonl"), NOW)
+    for value in ("voice", "text"):
+        ctl.cfg.skydive.delivery = value
+        v = menubar.view(ctl.status(), ctl.cfg, rep, NOW)
+        assert (v["skydive.delivery=voice"], v["skydive.delivery=text"]) == (value == "voice", value == "text")
+
+
+def test_typed_needs_a_signed_build():
+    assert menubar.typed_item(SimpleNamespace(team="ABCDE12345")) == (
+        "Typed: Parachute types it (needs the keyboard helper)", True)
+    assert menubar.typed_item(SimpleNamespace(team=None)) == ("Typed: Parachute types it (needs a signed build)", False)
+    assert menubar.DELIVERY["voice"] == "Voice: Skydive hears your command (no install)"
+
+
+def typed_setup(helper, check_helper=True, job=None):
+    calls = []
+    s = SimpleNamespace(helper=helper, check_helper=check_helper, job=job, switch_typed=False, calls=calls,
+                        install_for_typed=lambda: calls.append("install_for_typed"))
+    return s
+
+
+@pytest.mark.parametrize("helper, check_helper", [(True, True), (None, False)])  # answering; a dry run never types
+def test_typed_with_the_helper_switches_at_once(helper, check_helper, monkeypatch):
+    monkeypatch.setattr(menubar, "_alert", lambda *a, **k: pytest.fail("no confirm"))
+    ctl, s = FakeController(), typed_setup(helper, check_helper)
+    menubar.choose_typed(ctl, s)
+    assert ctl.cfg.skydive.delivery == "text" and settings.load()["skydive.delivery"] == "text" and s.calls == []
+
+
+@pytest.mark.parametrize("press", [True, False])
+def test_typed_without_the_helper_confirms_then_installs_and_stays_voice_meanwhile(press, monkeypatch):
+    alerts = []
+    monkeypatch.setattr(menubar, "_alert", lambda title, text, view=None, buttons=(): alerts.append(title) or press)
+    ctl, s = FakeController(), typed_setup(False)
+    menubar.choose_typed(ctl, s)
+    assert alerts == ["Install the keyboard helper?"] and s.calls == (["install_for_typed"] if press else [])
+    assert ctl.cfg.skydive.delivery == "voice"
+
+
+def test_typed_while_a_job_runs_does_nothing(monkeypatch):
+    monkeypatch.setattr(menubar, "_alert", lambda *a, **k: pytest.fail("no confirm"))
+    ctl, s = FakeController(), typed_setup(False, job="uninstall")
+    menubar.choose_typed(ctl, s)
+    assert s.calls == [] and ctl.cfg.skydive.delivery == "voice"
+
+
+def test_a_successful_typed_install_switches_once_on_the_main_thread():
+    ctl, s = FakeController(), typed_setup(True)
+    s.switch_typed = True
+    menubar._switch_when_installed(ctl, s)
+    assert ctl.cfg.skydive.delivery == "text" and not s.switch_typed
+    ctl.cfg.skydive.delivery = "voice"  # the user went back to Voice: no second switch
+    menubar._switch_when_installed(ctl, s)
+    assert ctl.cfg.skydive.delivery == "voice"

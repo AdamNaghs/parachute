@@ -630,8 +630,9 @@ def main(argv: list[str] | None = None) -> None:
     ctl.thread = threading.Thread(target=ctl.warm_then_run, args=(banner,), name="parachute-loop", daemon=True)
     ctl.thread.start()
     # a dry run never touches the helper's socket or the login item
-    setup = Setup(System(), team_id() if bundle else None, NSUserName(), helper=typed and not args.dry_run,
-                  login=bundle and not args.dry_run, relaunch=bundle and not args.dry_run)  # open -n runs it live
+    setup = Setup(System(), team_id() if bundle else None, NSUserName(), helper=not args.dry_run,  # voice: 1 ping
+                  login=bundle and not args.dry_run, relaunch=bundle and not args.dry_run,  # open -n runs it live
+                  typed=lambda: cfg.skydive.delivery == "text")  # read live: the Delivery menu changes it
     print(f"setup: team {setup.team or 'none (install needs a signed build)'}", flush=True)
     setup.start()
     run_menubar(ctl, cfg_path, setup)  # takes the main thread until Quit

@@ -1079,9 +1079,9 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
         lambda: pytest.fail("voice delivery never needs the keyboard helper")))  # a helper serving this source run
 
     class Setup:  # fake: no AX, microphone or helper socket calls
-        def __init__(self, system, team, user, helper, login, relaunch):
+        def __init__(self, system, team, user, helper, login, relaunch, typed):
             self.team = team
-            calls.append(("setup", team, helper, login, relaunch))
+            calls.append(("setup", team, helper, login, relaunch, typed()))
 
         def start(self):
             calls.append("setup.start")
@@ -1099,9 +1099,10 @@ def test_cli_app_runs_the_loop_in_a_thread_and_the_menu_bar_on_main(tmp_path, mo
         assert calls == [("run", threading.main_thread())]
         return
     ctl = calls[4][1]
-    helper = not extra and delivery == "text"  # a dry run or voice never pings the helper; outside the app no team
+    helper = not extra  # a dry run never pings the helper (voice pings once, for the menu); outside the app no team
     live_app = bundle and not extra  # only it may relaunch: open -n starts the app with no arguments, so live
-    assert calls == [("thread", True), "start", ("setup", "ABCDE12345" if bundle else None, helper, live_app, live_app),
+    assert calls == [("thread", True), "start",
+                     ("setup", "ABCDE12345" if bundle else None, helper, live_app, live_app, delivery == "text"),
                      "setup.start", ("menubar", ctl, tmp_path / "c.toml")]
     assert ctl.paused and ctl.status()["wake_word"] == "Jarvis" and ctl.thread.target == ctl.warm_then_run
     assert ctl.status()["state"] == "loading"  # the menu is up before Whisper (warm runs in the thread)

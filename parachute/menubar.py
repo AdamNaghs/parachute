@@ -24,7 +24,11 @@ TIMING_LABELS = {
     "skydive.done_grace_s": "Hide Skydive after a task ends",
     "skydive.reply_linger_s": "Keep answers on screen",
 }
-CHOICES = {"skydive.busy_wake": ("listen", "queue"), "stt.language": ("en", ""), **settings.TIMINGS}
+CHOICES = {"skydive.busy_wake": ("listen", "queue"), "skydive.delivery": ("voice", "text"),
+           "stt.language": ("en", ""), **settings.TIMINGS}
+DELIVERY = {"voice": "Voice: Skydive hears your command (no install)",
+            "text": "Typed: Parachute types it (needs the keyboard helper)",
+            "unsigned": "Typed: Parachute types it (needs a signed build)"}  # disabled, like "Install needs a signed build"
 
 
 def _get(cfg, key: str):
@@ -258,6 +262,27 @@ def _checkbox(title: str):
     return box
 
 
+def typed_item(setup) -> tuple[str, bool]:
+    """The Typed delivery item's label, and whether it's enabled: only a signed build can install the helper."""
+    return (DELIVERY["text"], True) if setup.team else (DELIVERY["unsigned"], False)
+
+
+def choose_typed(ctl, setup) -> None:
+    """Typed delivery: at once if the helper answers (or in a dry run, which never types). Otherwise the install
+    confirm, then the install; delivery becomes "text" only once that succeeds (_switch_when_installed)."""
+    if setup.helper or not setup.check_helper:
+        change(ctl, "skydive.delivery", "text")
+    elif setup.job is None:
+        _confirm("install", setup.install_for_typed)
+
+
+def _switch_when_installed(ctl, setup) -> None:
+    """Typed was chosen and its install just succeeded (setup thread): switch, here on the main thread."""
+    if setup.switch_typed:
+        setup.switch_typed = False
+        change(ctl, "skydive.delivery", "text")
+
+
 def _restart(ctl, setup, quit_) -> None:
     """Restart Parachute: in the app (not a dry run) a new process via open -n, so it also picks up permissions
     granted since launch; otherwise, or if that can't start, the same command again via exec."""
@@ -363,6 +388,11 @@ def run_menubar(controller, config_path: str, setup) -> None:
     menu.addItem_(sep())
     add(menu, "paused", "Pause listening", lambda: change(ctl, "paused", ctl.status()["state"] != "paused"))
 
+    sub = submenu(menu, "Delivery")
+    choice(sub, "skydive.delivery", "voice", DELIVERY["voice"])
+    label, enabled = typed_item(setup)
+    add(sub, "skydive.delivery=text", label, (lambda: choose_typed(ctl, setup)) if enabled else None)
+
     sub = submenu(menu, "Wake word")
     add(sub, "wake", "Wake word…", lambda: _ask_wake_word(ctl))
     add(sub, "stop", "Stop phrases…", lambda: _ask_stop_phrases(ctl))
@@ -421,6 +451,7 @@ def run_menubar(controller, config_path: str, setup) -> None:
             elif value is not None:
                 items[key].setTitle_(value)
         _finished(setup)
+        _switch_when_installed(ctl, setup)
         _guide(setup, ctl.cfg.wake.word, quit_)
 
     target.refresh = refresh

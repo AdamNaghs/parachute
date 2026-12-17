@@ -67,8 +67,9 @@ class FakeSystem:
         return self.spawns
 
 
-def make(team=TEAM, ping=True, login=False, relaunch=False, **system):
-    s = setup.Setup(FakeSystem(**system), team, USER, helper=ping, login=login, relaunch=relaunch)
+def make(team=TEAM, ping=True, login=False, relaunch=False, typed=True, **system):
+    s = setup.Setup(FakeSystem(**system), team, USER, helper=ping, login=login, relaunch=relaunch,
+                    typed=lambda: typed)  # tests switch delivery by replacing s.typed
     s.spawn = lambda fn, *args: fn(*args)  # jobs run inline
     return s
 
@@ -648,3 +649,78 @@ def test_relaunch_passes_the_bundle_as_an_argument_and_detaches(monkeypatch, cap
     for odd in ("/usr/local/bin", "/Applications/Parachute.app/Contents/MacOS", ""):
         assert not setup.relaunch(odd)
     assert len(spawned) == 1 and "not relaunching" in capsys.readouterr().out
+
+
+# N2b: voice delivery (the branch default) needs no keyboard helper
+
+
+def voice(**system):
+    return make(typed=False, **system)
+
+
+def test_voice_needs_and_the_welcome_leave_out_the_keyboard_helper():
+    s = voice(trusted=False, mic=DENIED, helper=False)
+    s.poll(0)
+    assert s.needs() == ["Accessibility", "Microphone"] and s.welcome_items() == ["Accessibility", "Microphone"]
+    text = setup.welcome_text(s.welcome_items())
+    assert "Keyboard helper" not in text and "Karabiner" not in text and "administrator password" not in text
+    s.waiting = True  # even mid-install (exit 2) the approval isn't something voice needs
+    assert s.needs() == ["Accessibility", "Microphone"]
+    s.typed = lambda: True  # Typed: the helper is listed exactly as before
+    assert s.needs() == ["Accessibility", "Microphone", setup.APPROVE_NEEDED]
+
+
+def test_voice_with_only_the_helper_missing_shows_no_welcome():
+    s = voice(helper=False)
+    s.poll(0)
+    assert s.step() is None and s.needs() == []
+
+
+def test_the_voice_guide_skips_the_helper_step_and_is_ready_after_accessibility_and_microphone():
+    s = voice(trusted=False, mic=NOT_DETERMINED, helper=False)
+    s.poll(0)
+    assert tick(s, (True, None)) == "welcome" and tick(s) == "mic"
+    s.sys.mic_status = AUTHORIZED
+    s.poll(3)
+    assert tick(s) == "ax"
+    s.sys.is_trusted = True
+    s.poll(6)
+    assert [tick(s) for _ in range(3)] == ["ready", None, None] and runs(s) == []
+
+
+def test_voice_pings_the_helper_once_for_the_menu_and_typed_keeps_pinging():
+    s = voice(helper=False)
+    for now in (0, 3, 6, 9):
+        s.poll(now)
+    assert len(pings(s)) == 1 and s.view()["install"] == "Install keyboard helper…"  # the item stays
+    s.typed = lambda: True
+    s.poll(12)
+    assert len(pings(s)) == 2
+
+
+@pytest.mark.parametrize("out, switch", [
+    ("Done.\nEXIT:0", True), ("User canceled.\nEXIT:-128", False), ("no network\nEXIT:1", False),
+    ("2/6 driver\nApprove it, then run setup again\nEXIT:2", False)])
+def test_typed_switches_only_when_its_install_succeeds(out, switch):
+    s = voice(helper=False, out=out)
+    s.poll(0)
+    s.sys.helper = out.endswith("EXIT:0")  # what the install brings up
+    s.install_for_typed()
+    assert s.switch_typed is switch and not s.typed_wanted
+
+
+def test_after_exit_2_the_automatic_finish_never_switches_to_typed():
+    s = voice(helper=False, out="EXIT:2")
+    s.poll(0)
+    s.install_for_typed()
+    s.sys.driver, s.sys.out, s.sys.helper = True, "Done.\nEXIT:0", True
+    s.poll(3)  # approved: the automatic finish succeeds
+    assert s.helper is True and len(runs(s)) == 2 and not s.switch_typed  # the user picks Typed again
+
+
+def test_a_menu_install_never_switches_delivery():
+    s = voice(helper=False)
+    s.poll(0)
+    s.sys.helper = True
+    s.install()
+    assert s.helper is True and not s.switch_typed

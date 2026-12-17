@@ -36,6 +36,7 @@ VALID = {
     "wake.aliases": _phrases(0),
     "wake.stop_phrases": _phrases(1),  # at least one, so "<word>, stop" keeps working
     "skydive.busy_wake": lambda v: v in ("listen", "queue"),
+    "skydive.delivery": lambda v: v in ("voice", "text"),
     "skydive.mic_while_busy": lambda v: v in ("off", "on"),
     "skydive.prewarm": _bool,
     "stt.language": lambda v: v in ("en", ""),  # "" = detect automatically

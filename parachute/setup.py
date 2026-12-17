@@ -224,7 +224,7 @@ class Setup:
     """What parachute still needs. helper=False: never ping (dry run). login=False: no Open at login item."""
 
     def __init__(self, system, team: str | None, user: str, helper: bool = True, login: bool = False,
-                 relaunch: bool = False):
+                 relaunch: bool = False, typed=lambda: True):
         self.sys, self.team, self.user, self.check_helper, self.check_login = system, team, user, helper, login
         self.trusted, self.mic = True, AUTHORIZED
         self.helper = None  # None: not checked (yet, or never in a dry run)
@@ -241,6 +241,8 @@ class Setup:
         self.guiding = self.guided = False  # Set Up chosen: steps run now; it ran this launch (for "ready")
         self.did = set()  # guide steps started this launch
         self.ready_shown = False
+        self.typed = typed  # () -> bool, read live: delivery is "text", so the keyboard helper is needed
+        self.typed_wanted = self.switch_typed = False  # Typed chosen: its install runs; it succeeded: switch now
         # relaunch: the signed app, not a dry run (open -n starts it with no arguments, so live)
         self.can_relaunch, self.relaunch_due, self.restart_hint = relaunch, False, False
         self.guide_marker = config.HOME_CONFIG.parent / "guide-running"  # a relaunch mid-guide: continue it
@@ -255,7 +257,8 @@ class Setup:
         self.trusted, self.mic = trusted, self.sys.mic()
         if self.check_login:
             self.login = self.sys.login()
-        if self.check_helper and self.job is None and (self.helper is not True or now - self.pinged >= OK_PING_S):
+        if (self.check_helper and self.job is None and (self.typed() or self.helper is None)  # voice: once, for the menu
+                and (self.helper is not True or now - self.pinged >= OK_PING_S)):
             self.pinged = now
             self.helper = self.sys.ping()
         if self.waiting and self.job is None:
@@ -285,14 +288,14 @@ class Setup:
     def needs(self) -> list[str]:
         return [name for name, missing in (("Accessibility", not self.trusted), ("Microphone", self.mic != AUTHORIZED),
                                            (APPROVE_NEEDED if self.waiting and not self.approved else
-                                            "keyboard helper", self.helper is False)) if missing]
+                                            "keyboard helper", self.helper is False and self.typed())) if missing]
 
     def welcome_items(self) -> list[str]:
         """What the welcome lists: a Microphone that's never been asked isn't (the guide's step, or the first
         listen, asks)."""
         return [name for name, missing in (("Accessibility", not self.trusted),
                                            ("Microphone", self.mic not in (AUTHORIZED, NOT_DETERMINED)),
-                                           ("keyboard helper", self.helper is False)) if missing]
+                                           ("keyboard helper", self.helper is False and self.typed())) if missing]
 
     def login_question(self) -> bool:
         return self.check_login and self.login != LOGIN_ENABLED and not self.marker.exists()
@@ -354,7 +357,7 @@ class Setup:
             return None
         if not self.trusted:
             return None if "ax" in self.did else "ax"  # denied: wait; the menu item still works
-        if self.helper is False and not self.waiting and "helper" not in self.did:
+        if self.helper is False and self.typed() and not self.waiting and "helper" not in self.did:
             return "helper"
         return None
 
@@ -435,6 +438,12 @@ class Setup:
         if self.team:
             self._start("install", [SETUP_SH, "--binary", HELPER, "--team", self.team, "--user", self.user], auto)
 
+    def install_for_typed(self) -> None:
+        """The Typed delivery item's install: delivery becomes "text" only if this run succeeds."""
+        if self.job is None:
+            self.typed_wanted = True
+            self.install()
+
     def uninstall(self) -> None:
         self._start("uninstall", [UNINSTALL_SH, "--user", self.user])
 
@@ -455,6 +464,8 @@ class Setup:
         if job == "install" and code in (0, 2):  # 2: setup stopped before the helper, so it must run again
             self.waiting, self.approved = code == 2, False
             self.armed = code == 2 and not auto  # an automatic run that exits 2 again leaves it to the menu
+        if job == "install":  # Typed waits on this run; exit 2 clears it, so the automatic finish never switches
+            self.switch_typed, self.typed_wanted = self.typed_wanted and code == 0 and self.helper is True, False
         if job == "install" and code not in (0, 2):
             self.guiding = False  # Cancel or a failure stops the guide; the menu items still work
             self.guide_marker.unlink(missing_ok=True)
