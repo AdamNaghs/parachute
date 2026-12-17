@@ -50,7 +50,7 @@ class Skydive:
     reply_linger_s: float = 10.0  # if Skydive drew an answer or question on screen, keep it up this long so you can read it
     mic_while_busy: str = "off"  # "on" = Skydive's mic stays on while it works, so you just talk to add to the task; "off" = say the wake word first (then busy_wake applies)
     busy_wake: str = "listen"  # wake word while Skydive works: "listen" = turn on Skydive's mic so you talk to it; "queue" = send your command when it's done
-    prewarm: bool = False  # off until T6 focus guard + calibration: it opens Skydive before Whisper confirms the wake word
+    prewarm: bool = False  # off until T6 focus guard + calibration: it opens Skydive before the speech model confirms the wake word
 
 
 @dataclass
@@ -62,7 +62,7 @@ class Guard:
 @dataclass
 class Log:
     ledger: str = "~/.parachute/ledger.jsonl"
-    debug: bool = False  # true: the log also records what Whisper heard and why each wake was accepted or rejected
+    debug: bool = False  # true: the log also records what the speech model heard and why each wake was accepted or rejected
 
 
 @dataclass

@@ -2,7 +2,7 @@
 
 [wake]
 word = "computah"                       # change the wake word here, then restart. No training needed.
-aliases = ["computer", "compute", "compute ah", "komputah", "computa"]  # other spellings Whisper may produce
+aliases = ["computer", "compute", "compute ah", "komputah", "computa"]  # other spellings the speech model may produce
 stop_phrases = ["stop", "cancel", "never mind", "that's all", "done"]  # "Computah, stop" ends the session
 boost = 1.0                             # sherpa-onnx boosting score: higher triggers more easily
 threshold = 0.2                         # sherpa-onnx trigger threshold: lower triggers more easily
@@ -10,7 +10,7 @@ threshold = 0.2                         # sherpa-onnx trigger threshold: lower t
 [stt]
 model = "mlx-community/parakeet-tdt-0.6b-v3"  # parakeet: about 3x faster, half the memory, English + European languages. whisper ("mlx-community/whisper-large-v3-turbo"): most accurate, 99 languages, better with strong accents
 language = "en"                         # "" = auto-detect (adds ~0.85 s per command)
-initial_prompt = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."  # names Whisper should spell right
+initial_prompt = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."  # names the speech model should spell right
 app_vocab = false                       # also add your installed app names to that prompt (raised WER in tests)
 
 [capture]
@@ -27,7 +27,7 @@ done_grace_s = 3.0                      # end the session this long after Skydiv
 reply_linger_s = 10.0                   # if Skydive wrote an answer or question on screen, leave it up this long first
 mic_while_busy = "off"                  # "on": Skydive's mic stays on while it works, so you can just talk to add to the task; "off": say "Computah" first
 busy_wake = "listen"                    # "Computah" while Skydive works: "listen" turns on Skydive's mic so you can add to the task out loud; "queue" sends your command once it's done
-prewarm = false                         # open Skydive while Whisper transcribes (~1 s faster); a false trigger then opens it too
+prewarm = false                         # open Skydive while the speech model checks the wake word; a false trigger then opens it too
 
 [guard]
 enabled = true
@@ -35,4 +35,4 @@ silent_listen_s = 15.0                  # Skydive's mic on while you're silent t
 
 [log]
 ledger = "~/.parachute/ledger.jsonl"
-debug = false  # true: the log also records what Whisper heard and why each wake was accepted or rejected (menu: Debug logging)
+debug = false  # true: the log also records what the speech model heard and why each wake was accepted or rejected (menu: Debug logging)

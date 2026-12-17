@@ -79,7 +79,8 @@ def test_values_follow_the_settings_and_grey_out_what_doesnt_apply(tmp_path):
                   supports_language=False)
     assert (v["skydive.mic_while_busy"], v["skydive.delivery"], v["stt.model"], v["paused"]) == (True, 1, 0, True)
     assert v["capture.end_silence_s"] == -1 and v["login"] is False
-    assert v["stt.language"] == 1 and v["language_note"] == "Parakeet picks the language by itself."
+    assert v["stt.language"] == 1
+    assert v["language_note"] == "Parakeet picks the language by itself (English and 24 European languages)"
     assert v["disabled"] == {"login", "stt.language", "skydive.busy_wake", "skydive.delivery=text", "install"}
     assert v["delivery_note"].startswith("Say “Hey mac”") and v["helper"] == "Installed"
 
@@ -129,5 +130,9 @@ def test_mic_while_busy_switch_writes_on_or_off_and_others_write_booleans():
             assert settings.VALID[key](sw.switch_value(key, True)) and settings.VALID[key](sw.switch_value(key, False))
 
 
-def test_model_cards_cover_exactly_the_menus_models():
-    assert list(sw.MODEL_NOTES) == list(menubar.MODELS) == [PARAKEET, WHISPER]
+def test_the_selected_model_card_follows_the_effective_config(tmp_path):
+    assert list(menubar.MODELS) == [PARAKEET, WHISPER]  # cards in this order, Parakeet's with the Default badge
+    for i, model in enumerate(menubar.MODELS):
+        cfg = Config()
+        cfg.stt.model = model
+        assert sw.values(cfg, {"state": "idle"}, fake_setup(), report(tmp_path))["stt.model"] == i
