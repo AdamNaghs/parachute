@@ -328,29 +328,46 @@ def _field_text() -> str | None:
     return None if row is None else str(_ax_attr(row[2], "AXValue") or "")
 
 
-def send_command(text: str) -> None:
-    """Type `text` into Skydive's Instructions field through the virtual HID keyboard, then press Return.
-
-    Skydive ignores synthetic key events, so keys go through the root keyboard helper (parachute.keyboard), which
-    types into whatever has keyboard focus. Each stage is checked in the field via AX; on any mismatch this raises
-    RuntimeError without pressing Return. Error messages never contain the command text.
-    """
-    text = keyboard.normalize(text)
-    if not text:
-        raise RuntimeError("command is empty after converting it to plain ASCII")
-    if not is_visible():
-        raise RuntimeError("Skydive panel is not visible; call open() first")
+def _type_first(c: str) -> bool:
+    """AX-clear the Instructions field and type `c`. True if it landed there; else Backspace (it went to the
+    front app) and False."""
     field = _ax_named(_ax_rows(), INSTRUCTIONS)
     if field is None:  # e.g. the voice pill; ensure_typing() expands it
         raise RuntimeError("Skydive's Instructions field not found in its Accessibility tree")
     err = _ax_set_value(field[2], "")
     if err or not _wait(lambda: _field_text() == "", 0.5):
         raise RuntimeError(f"couldn't clear Skydive's Instructions field (AX error {err})")
-    keyboard.type_text(text[0])  # one char first: proves the composer has focus before typing the rest
-    if not _wait(lambda: _field_text() == text[0], 1):
-        keyboard.key("backspace")  # the char went to whichever app had focus: take it back there
-        # shortcut: no focus retry yet; the controller ends the session. Add a retry once a focus fix exists.
-        raise RuntimeError("Skydive's composer didn't have keyboard focus")
+    keyboard.type_text(c)
+    if _wait(lambda: _field_text() == c, 1):
+        return True
+    keyboard.key("backspace")
+    return False
+
+
+def send_command(text: str) -> None:
+    """Type `text` into Skydive's Instructions field through the virtual HID keyboard, then press Return.
+
+    Skydive ignores synthetic key events, so keys go through the root keyboard helper (parachute.keyboard), which
+    types into whatever has keyboard focus. The first char is typed alone to prove the composer has focus; if it
+    misses (a visible panel left unfocused), one Control+Space focuses the panel (or hides it: then open() brings
+    it back focused) and the first char is retried once. Never presses while Skydive is busy. Each stage is
+    checked in the field via AX; on any mismatch this raises RuntimeError without pressing Return. Error messages
+    never contain the command text.
+    """
+    text = keyboard.normalize(text)
+    if not text:
+        raise RuntimeError("command is empty after converting it to plain ASCII")
+    if not is_visible():
+        raise RuntimeError("Skydive panel is not visible; call open() first")
+    if not _type_first(text[0]):
+        if busy():  # Skydive ignores Control+Space while busy
+            raise RuntimeError("Skydive's composer didn't have keyboard focus")
+        # shortcut: one focus retry per command; add more only if live runs show a 2nd miss that a retry fixes
+        _press(_SPACE, _CTRL)  # checks AX trust; on a visible-but-unfocused panel it focuses it (live run 2)
+        if _wait(lambda: not is_visible(), 0.8):  # it hid the panel instead
+            open()
+        if not _type_first(text[0]):
+            raise RuntimeError("Skydive's composer didn't have keyboard focus")
     if len(text) > 1:
         keyboard.type_text(text[1:])
     if not _wait(lambda: _field_text() == text, 1.5):

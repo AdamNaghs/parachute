@@ -9,6 +9,13 @@ import pytest
 
 from parachute import keyboard
 
+REAL_SOCKET = "/var/run/parachute-keyboard.sock"
+
+
+def test_tests_never_use_the_real_keyboard_socket():
+    """The helper is live on the dev Mac: a connection types real keys into the front app."""
+    assert keyboard.SOCKET != REAL_SOCKET and not os.path.exists(keyboard.SOCKET)
+
 
 @pytest.fixture
 def server(monkeypatch):

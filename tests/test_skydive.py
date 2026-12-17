@@ -100,10 +100,10 @@ class FakeSkydive:
         if self.sticky or self.panel.startswith("working") or {105, 106} & set(self.layers):
             return  # live: Skydive ignores Control+Space while busy
         if self.unfocused and self.panel != "hidden":
-            self.unfocused = False
+            self.unfocused, self.focus = False, True
             return
         if self.panel == "hidden":
-            self.panel, self.replayd = self.last, False
+            self.panel, self.replayd, self.focus = self.last, False, True  # opening takes keyboard focus
         else:
             listening = self.panel in ("listening", "pill", "connecting", "working_listening")
             self.last, self.panel = self.panel, "hidden"
@@ -148,7 +148,7 @@ def fast_clock(monkeypatch):
 
 
 MIN = (skydive._SPACE, skydive._CTRL)
-REAL_IS_VISIBLE = skydive.is_visible
+REAL_IS_VISIBLE, REAL_PRESS, REAL_CHECK = skydive.is_visible, skydive._press, skydive._check_accessibility
 
 
 def test_press_refuses_everything_but_control_space(monkeypatch):
@@ -298,11 +298,47 @@ def test_send_command_types_checks_then_returns(monkeypatch, fast_clock):
     assert f.keys == [CLEAR, ("type", '"'), ("type", 'cafe"'), ("key", "return")]
 
 
-def test_send_command_without_focus_backspaces_and_never_returns(monkeypatch, fast_clock):
+MISS = [CLEAR, ("type", "o"), ("key", "backspace")]  # first char went to the front app: take it back
+REST = [CLEAR, ("type", "o"), ("type", "pen Safari"), ("key", "return")]
+
+
+def test_send_command_focus_retry_focuses_the_panel(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", focus=False, unfocused=True)  # visible, but another app has focus
+    skydive.send_command("open Safari")
+    assert f.keys == MISS + [MIN] + REST and f.panel == "typing"
+
+
+def test_send_command_focus_retry_reopens_a_panel_the_press_hid(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "typing", focus=False)
+    skydive.send_command("open Safari")
+    assert f.keys == MISS + [MIN, MIN] + REST  # the retry press hid it; open() brought it back focused
+
+
+def test_send_command_focus_retry_only_once(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", focus=False, sticky=True)  # Control+Space changes nothing
     with pytest.raises(RuntimeError, match="keyboard focus"):
         skydive.send_command("open Safari")
-    assert f.keys == [CLEAR, ("type", "o"), ("key", "backspace")]
+    assert f.keys == MISS + [MIN] + MISS
+    assert f.keys.count(("key", "backspace")) == 2 and ("key", "return") not in f.keys
+
+
+def test_send_command_never_presses_for_focus_while_busy(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", focus=False, unfocused=True, layers=[105])
+    with pytest.raises(RuntimeError, match="keyboard focus"):
+        skydive.send_command("open Safari")
+    assert f.keys == MISS
+
+
+def test_send_command_focus_retry_needs_accessibility(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", focus=False, unfocused=True)
+    posted = []
+    monkeypatch.setattr(skydive, "_press", REAL_PRESS)  # the real press path, posting into a list
+    monkeypatch.setattr(skydive, "_post", lambda *a: posted.append(a))
+    monkeypatch.setattr(skydive, "_check_accessibility", REAL_CHECK)
+    monkeypatch.setattr(skydive, "AXIsProcessTrusted", lambda: False)
+    with pytest.raises(PermissionError):
+        skydive.send_command("open Safari")
+    assert f.keys == MISS and posted == []
 
 
 def test_send_command_mismatch_never_returns_or_echoes_text(monkeypatch, fast_clock):
