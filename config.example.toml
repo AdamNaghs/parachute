@@ -11,6 +11,7 @@ threshold = 0.2                         # sherpa-onnx trigger threshold: lower t
 model = "mlx-community/whisper-large-v3-turbo"
 language = "en"                         # "" = auto-detect (adds ~0.85 s per command)
 initial_prompt = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."  # names Whisper should spell right
+app_vocab = true                        # also add your installed app names to that prompt
 
 [capture]
 lookback_s = 2.0                        # audio kept from before the trigger (contains the wake word)
@@ -21,6 +22,7 @@ max_command_s = 15.0
 delivery = "text"                       # text: we type your command (no listening billed). voice: see docs/PLAN.md T7
 end_action = "minimize_verified"        # minimize | minimize_verified | quit
 idle_timeout_s = 20.0                   # end the session this long after your last command
+prewarm = true                          # open Skydive (Typing) while Whisper transcribes; set false if an idle open Skydive bills
 
 [guard]
 enabled = true

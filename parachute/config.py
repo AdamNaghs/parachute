@@ -18,6 +18,7 @@ class Stt:
     model: str = "mlx-community/whisper-large-v3-turbo"
     language: str = "en"  # auto-detect costs a second encoder pass (~0.85 s)
     initial_prompt: str = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."
+    app_vocab: bool = True  # append installed app names to initial_prompt
 
 
 @dataclass
@@ -32,6 +33,7 @@ class Skydive:
     delivery: str = "text"
     end_action: str = "minimize_verified"
     idle_timeout_s: float = 20.0
+    prewarm: bool = True  # open Skydive (Typing) while Whisper transcribes, to hide latency
 
 
 @dataclass
