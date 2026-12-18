@@ -17,13 +17,16 @@ ROOT = Path(__file__).resolve().parents[1]
 CLIPS = ROOT / "testdata/clips/stt"
 
 
+REAL_MODEL_TESTS = {"test_transcribes_command", "test_parakeet_no_longer_loops_on_the_wake_word"}
+
+
 @pytest.fixture(autouse=True)
 def verified(monkeypatch, request, tmp_path):
     """No network, no real model check: the loaders get a stand-in for the checked folder (test_models covers it).
     The marker is a tmp file: no test reads the real one, so none deletes from the real cache."""
     import parachute.models as models
     monkeypatch.setattr(models, "MARKER", str(tmp_path / "model-mismatch.json"))
-    if request.node.name != "test_transcribes_command":  # that one checks the real cached Whisper, read-only
+    if request.node.name not in REAL_MODEL_TESTS:  # those check the real cached model, read-only
         import parachute.stt as stt
         monkeypatch.setattr(stt, "model_dir", lambda model: f"/verified/{model}")
 
@@ -141,6 +144,32 @@ def test_boost_words_are_the_prompt_words_plus_the_aliases():
                                                     "gmail", "computer", "compute ah"]
 
 
+def test_once_words_pays_each_word_once_per_hypothesis():
+    """L1: boost.words pays a word every time it completes, which rewarded "brave brave brave…"; once_words pays
+    it once. Same bonus as boost.words for the first time."""
+    from parakeet_mlx import boost
+
+    import parachute.stt as stt
+
+    def total(machine, text):
+        state, score = machine.start, machine.potential(machine.start)
+        for char in text:
+            state, delta = boost.advance(machine, state, char)
+            score += delta
+        return round(score + boost.settle(machine, state), 6)
+    weights = {"brave": 4.0, "safari": 4.0}
+    once, every = stt.once_words(weights), boost.words(weights)
+    assert total(once, "open brave") == total(every, "open brave") == 4.0
+    assert total(every, "brave brave brave brave") == 16.0  # the runaway
+    assert total(once, "brave brave brave brave") == 4.0
+    assert total(once, "brave and safari, brave.") == 8.0
+    assert total(once, "braver") == total(every, "braver") == 0.0  # whole words only, as before
+    wake = stt.once_words({"computah": 2.0, "computer": 2.0, "compute ah": 2.0, "brave": 4.0},
+                          {"computah", "computer", "compute ah"})
+    assert total(wake, "computah computer, compute ah") == 2.0  # the wake word and aliases share one bonus
+    assert total(wake, "compute ah brave") == 6.0
+
+
 def test_the_model_is_read_once_a_new_one_needs_a_restart(monkeypatch):
     import parachute.stt as stt
     calls = []
@@ -170,21 +199,22 @@ def test_parakeet_transcribes_in_memory_with_boosted_words(monkeypatch, capsys, 
     model, loads, boosted = FakeParakeet(), [], []
     monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda repo: loads.append(repo) or model)
     monkeypatch.setattr(parakeet_mlx.audio, "get_logmel", lambda x, cfg: ("mel", x.shape, str(x.dtype)))
-    words = parakeet_mlx.boost.words
-    monkeypatch.setattr(parakeet_mlx.boost, "words", lambda w, **kw: boosted.append(w) or words(w, **kw))
+    words = stt.once_words
+    monkeypatch.setattr(stt, "once_words", lambda w, shared: boosted.append((w, shared)) or words(w, shared))
     monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda *a, **kw: pytest.fail("Whisper ran for Parakeet"))
     cfg = Stt(model=PARAKEET, language="en", app_vocab=False)
     t = stt.Transcriber(cfg, "computah", ["computer"])
     assert t.transcribe(np.zeros(32000, np.float32)) == "Computah, open Safari."
     t.transcribe(np.zeros(16000, np.float32))
-    assert loads == [f"/verified/{PARAKEET}"] and len(boosted) == 1  # the checked folder, not the repo id  # loaded once; the booster is built once too
-    assert boosted[0] == dict.fromkeys(["computah", "skydive", "safari", "brave", "finder", "slack", "gmail",
-                                        "computer"], stt.BOOST)
+    assert loads == [f"/verified/{PARAKEET}"] and len(boosted) == 1  # the checked folder, loaded once; one booster
+    assert boosted[0] == ({"computah": stt.WAKE_BOOST, **dict.fromkeys(["skydive", "safari", "brave", "finder", "slack",
+                                                                     "gmail"], stt.BOOST), "computer": stt.WAKE_BOOST},
+                          {"computah", "computer"})
     assert model.mels[0][0] == ("mel", (32000,), "mlx.core.float32")
     assert type(model.mels[0][1].decoding).__name__ == "Beam"
     cfg.initial_prompt = "Computah. Xcode."  # the menu: the booster follows
     t.transcribe(np.zeros(16000, np.float32))
-    assert list(boosted[-1]) == ["computah", "xcode", "computer"]
+    assert list(boosted[-1][0]) == ["computah", "xcode", "computer"]
     assert capsys.readouterr().out.startswith("debug: stt[parakeet]: 'Computah, open Safari.' (language n/a, ")
 
 
@@ -270,3 +300,39 @@ def test_without_numba_and_scipy_mlx_whisper_imports_with_a_no_op_jit(monkeypatc
     jit = sys.modules["numba"].jit
     assert jit(f) is f and jit(nopython=True, parallel=True)(f) is f  # both @jit and @jit(...)
     assert type(sys.modules["mlx_whisper.timing"].dtw_cpu) is types.FunctionType and callable(transcribe.transcribe)
+
+
+def _parakeet_cached() -> bool:
+    from parachute.models import PINS
+    pin = PINS[PARAKEET]
+    return all(isinstance(try_to_load_from_cache(PARAKEET, n, revision=pin["revision"]), str) for n in pin["files"])
+
+
+@pytest.mark.skipif(not _parakeet_cached(), reason="Parakeet model not downloaded")
+def test_parakeet_no_longer_loops_on_the_wake_word(tmp_path):
+    """L1, offline on the real model: "Computah" then 4 s of noise. The old booster (boost.words: every completed
+    word paid again) decoded a run of wake words; the app's (once_words) pays each word once: no run, and the
+    transcript is a bare wake: nothing to type."""
+    import re
+
+    from parakeet_mlx import Beam, DecodingConfig, boost
+
+    import parachute.stt as stt
+    from parachute.config import Wake
+    from parachute.wake import loop_counts, parse_command
+    subprocess.run([ROOT / "scripts/make_clips.sh", tmp_path, "Samantha (English (US))", "Computah", "wake"],
+                   check=True, stdout=subprocess.DEVNULL)
+    with wave.open(str(tmp_path / "wake.wav")) as f:
+        wake = np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
+    noise = (np.random.default_rng(0).standard_normal(4 * 16000) * 0.02).astype(np.float32)
+    audio = np.concatenate([wake, noise])
+    t = stt.Transcriber(Stt(), Wake().word, Wake().aliases)
+    t.warm()
+    wake_words = re.compile(r"\b(computah|computer|compute ah|compute|komputah|computa)\b", re.I)
+    t._prompt()
+    t._decoding = DecodingConfig(decoding=Beam(booster=boost.lift(boost.prebind(str.lower, boost.words(
+        dict.fromkeys(stt.boost_words(t.prompt, t.aliases), stt.BOOST))), t._parakeet.vocabulary)))
+    assert len(wake_words.findall(t.transcribe(audio))) >= 4  # the loop, reproduced
+    t._decoding = None  # the app's own
+    text = t.transcribe(audio)
+    assert loop_counts(text, Wake())[1] < 3 and parse_command(text, Wake()) in (("wake", ""), ("wake", "short_command"))

@@ -1,5 +1,6 @@
 """Open-vocabulary wake-word spotting + transcript matching. OWNER: task T1."""
 import difflib
+import itertools
 import re
 from pathlib import Path
 
@@ -76,14 +77,56 @@ def _norm(s: str) -> str:
     return re.sub(r"[^\w' ]", "", s.lower()).strip()
 
 
+LOOP_RUN = 4  # this many identical words in a row is a decoder loop (L1): "no no no" stays
+
+
+def _wake_names(cfg: Wake) -> set[str]:
+    return {_norm(n).replace(" ", "") for n in [cfg.word, *cfg.aliases]}
+
+
+def _wake_at(toks: list[str], i: int, names: set[str]) -> int:
+    """How many words at toks[i] spell a wake word or alias exactly (2 for "compute ah"), else 0."""
+    for n in (2, 1):
+        if len(toks) >= i + n and "".join(_norm(t) for t in toks[i:i + n]).replace(" ", "") in names:
+            return n
+    return 0
+
+
+def loop_counts(text: str, cfg: Wake) -> tuple[int, int]:
+    """(words, longest run of identical words) of a transcript, any wake word or alias counting as the same word:
+    counts only, for the stt_loop ledger event."""
+    toks = [t for t in re.findall(r"\S+", text) if _norm(t)]
+    keys, i, names = [], 0, _wake_names(cfg)
+    while i < len(toks):
+        n = _wake_at(toks, i, names)
+        keys.append("\0wake" if n else _norm(toks[i]))
+        i += n or 1
+    run = max((len(list(g)) for _, g in itertools.groupby(keys)), default=0)
+    return len(toks), run
+
+
+def _squash(rest: str, cfg: Wake) -> str:
+    """Undo a decoder loop in the text after the wake word: drop every further leading wake word or alias
+    ("computah computah open safari"), then cut each run of LOOP_RUN+ identical words (case and punctuation aside)
+    to its first word, as written. Unchanged if neither applies."""
+    toks, i, names = [t for t in re.findall(r"\S+", rest) if _norm(t)], 0, _wake_names(cfg)
+    while n := _wake_at(toks, i, names):
+        i += n
+    runs = [list(g) for _, g in itertools.groupby(toks[i:], key=_norm)]
+    if not i and all(len(r) < LOOP_RUN for r in runs):
+        return rest
+    return " ".join(t for r in runs for t in (r[:1] if len(r) >= LOOP_RUN else r))
+
+
 def parse_command(text: str, cfg: Wake) -> tuple[str, str] | None:
     """Check a Whisper transcript of "<wake word>, <command>".
 
     Returns None if it doesn't start with cfg.word or an alias (fuzzy, case/punctuation-insensitive),
     ("stop", "") if the remainder is one of cfg.stop_phrases,
     ("wake", "") if nothing follows the wake word,
-    ("wake", "short_command") if only fillers or one token of at most 2 letters follow ("Compute a"),
-    ("command", "<remainder with original casing>") otherwise.
+    ("wake", "short_command") if only fillers or one token of at most 2 letters follow ("Compute a"), or only more
+    wake words (a decoder loop),
+    ("command", "<remainder with original casing>") otherwise. The remainder is _squash()ed first.
     """
     words = [m for m in re.finditer(r"\S+", text) if _norm(m.group())]
     names = [_norm(n).replace(" ", "") for n in [cfg.word, *cfg.aliases]]
@@ -112,6 +155,11 @@ def parse_command(text: str, cfg: Wake) -> tuple[str, str] | None:
     if best[0] < 0.8:
         return None
     rest = text[words[best[1] - 1].end():].lstrip(" \t\n,.!?;:-")
+    squashed = _squash(rest, cfg)
+    if squashed != rest and not _norm(squashed):
+        debug("wake check: only more wake words after the wake word: bare wake (short_command)")
+        return ("wake", "short_command")
+    rest = squashed
     norm_rest = " ".join(_norm(rest).split())
     if not norm_rest:
         debug("wake check: nothing after the wake word: bare wake")

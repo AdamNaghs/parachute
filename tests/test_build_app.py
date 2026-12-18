@@ -371,3 +371,18 @@ def test_any_exit_removes_briefcase_s_package_and_a_half_checked_dmg_only(tmp_pa
 def test_the_exit_trap_is_set_for_real_builds_only():
     text = SCRIPT.read_text()
     assert '[ -n "$PLAN" ] || {\n  trap on_exit EXIT\n  trap \'exit 1\' INT TERM HUP\n}' in text
+
+
+# B2c: only a full (notarized) build writes the release name; ad hoc and quick builds have their own
+
+IDENTITY = ("--identity", "Developer ID Application: Test (ABCDE12345)")
+
+
+@pytest.mark.parametrize("args, suffix", [((), "-adhoc"), (IDENTITY, ""), ((*IDENTITY, "--quick"), "-quick")])
+def test_each_mode_names_only_its_own_dmg(args, suffix):
+    names = set(re.findall(r"dist/Parachute-[^ ]*?\.dmg", "\n".join(plan(*args))))
+    assert names == {f"dist/Parachute-{version()}{suffix}.dmg"}
+
+
+def test_an_ad_hoc_build_ends_by_saying_it_is_not_for_release():
+    assert plan()[-1] == "adhoc build: NOT signed for distribution, not for release; it won't launch"

@@ -18,7 +18,7 @@ from parachute import config, keyboard, settings, skydive
 from parachute.audio import SAMPLE_RATE, Mic, Vad, record_utterance, wait_for_speech
 from parachute.config import debug
 from parachute.ledger import Ledger, report
-from parachute.wake import WakeSpotter, parse_command
+from parachute.wake import LOOP_RUN, WakeSpotter, loop_counts, parse_command
 
 POLL_S = 1.0
 AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessibility, "
@@ -166,8 +166,18 @@ class Controller:
                 return None
         audio = record_utterance(self.mic, self.vad, c.end_silence_s, c.max_command_s)
         self.last_speech = self.heard_at = self.clock()
-        text = self.stt.transcribe(audio)
+        text = self._transcribe(audio)
         self.stt_s = self.clock() - self.heard_at
+        return text
+
+    def _transcribe(self, audio) -> str:
+        """stt, plus the L1 loop check: a transcript with LOOP_RUN+ identical words in a row (any wake word counting
+        as one) logs stt_loop, counts only; parse_command cuts the loop from the command."""
+        text = self.stt.transcribe(audio)
+        words, run = loop_counts(text, self.wake)
+        if run >= LOOP_RUN:
+            self.ledger.log("stt_loop", words=words, run=run)
+            debug(lambda: f"stt_loop: {words} words, longest run {run}")
         return text
 
     def _on_wake(self) -> None:
@@ -314,7 +324,7 @@ class Controller:
             self.ledger.log("voice_no_speech", voice_listen_s=listen_s, voice_overlap_s=overlap_s, voice_speech_before_speak_s=before_s)
             return self._end("no_speech")
         self.last_speech = self.heard_at = self.clock()
-        text = self.stt.transcribe(audio)
+        text = self._transcribe(audio)
         self.stt_s = self.clock() - self.heard_at
         parsed = parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
         if parsed and parsed[0] == "stop":

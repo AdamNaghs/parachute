@@ -192,3 +192,31 @@ def test_short_command_debug_line_shows_the_text_only_under_debug(capsys, debug_
     debug_on.log.debug = False
     parse_command("Compute a", Wake())
     assert capsys.readouterr().out == ""
+
+
+# --- L1: a decoder loop is cut from the command; counts for the ledger ---
+
+@pytest.mark.parametrize("text,expected", [
+    ("computah " * 32, ("wake", "short_command")),  # the 22:34 transcript's shape: nothing gets typed
+    ("Computah, Computah, Computah, Computah.", ("wake", "short_command")),
+    ("Computah computer komputah compute ah computa", ("wake", "short_command")),  # any alias, "compute ah" too
+    ("computah computah open safari", ("command", "open safari")),
+    ("compute ah open safari", ("command", "open safari")),
+    ("Computah, compute ah open safari", ("command", "open safari")),
+    ("Computah, open safari safari safari safari", ("command", "open safari")),
+    ("Computah, open Safari. Safari, SAFARI safari!", ("command", "open Safari.")),  # the first one, as written
+    ("Computah, no no no", ("command", "no no no")),  # a run of 3 stays
+    ("Computah, open the computer settings", ("command", "open the computer settings")),  # not leading: kept
+    ("Computah, computers are slow", ("command", "computers are slow")),  # exact names only
+])
+def test_a_decoder_loop_is_cut_from_the_command(text, expected):
+    assert parse_command(text, Wake()) == expected
+
+
+def test_loop_counts_count_any_wake_word_as_one_word():
+    from parachute.wake import loop_counts
+    assert loop_counts("computah " * 32, Wake()) == (32, 32)
+    assert loop_counts("Computah computer, compute ah komputah", Wake()) == (5, 4)
+    assert loop_counts("Computah, open safari safari safari safari", Wake()) == (6, 4)
+    assert loop_counts("Computah, no no no", Wake()) == (4, 3)
+    assert loop_counts("", Wake()) == (0, 0)
