@@ -155,6 +155,10 @@ create_why() { # $1 = create_inputs' output now. Nothing if the last create can 
     echo "changed: $(printf '%s\n' "$1" | grep -vxF -f "$STAMP" | sed 's/^[0-9a-f]\{64\}  //' | paste -s -d ' ' -)"
   fi
 }
+on_exit() { # every exit: Briefcase's package never stays in dist/; nor our dmg if the build died after replacing it
+  rm -rf "dist/$NAME.app" "dist/$NAME-$VERSION.app.zip"
+  [ "$OURS" != writing ] || rm -f "$DMG"
+}
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n 1)
 NAME=$(sed -n 's/^formal_name = "\(.*\)"$/\1/p' pyproject.toml | head -n 1) # Briefcase's bundle name: Parachute.app
 [ -n "$NAME" ] && [ -n "$VERSION" ] || die "no formal_name or version in pyproject.toml"
@@ -177,6 +181,11 @@ DMG=$RELEASE_DMG
 [ -z "$QUICK" ] || DMG=dist/$NAME-$VERSION-quick.dmg
 [ -z "$QUICK" ] || [ "$DMG" != "$RELEASE_DMG" ] || die "a quick build must never write $RELEASE_DMG"
 SIGN=${IDENTITY:--}
+OURS='' # "writing" once $DMG is being replaced, "checked" when every check passed (on_exit keeps it only then)
+[ -n "$PLAN" ] || {
+  trap on_exit EXIT
+  trap 'exit 1' INT TERM HUP
+}
 # setup_keyboard.sh's and the helper's requirements, minus "and notarized" (that holds only after notarizing)
 requirement() {
   printf 'anchor apple generic and identifier "%s" and certificate leaf[subject.OU] = "%s" and certificate 1[field.1.2.840.113635.100.6.2.6]' "$1" "$TEAM"
@@ -220,11 +229,14 @@ if [ -n "$WHY" ] || [ -n "$PLAN" ]; then
   [ -n "$PLAN" ] || printf '%s\n' "$INPUTS" >"$STAMP"
 fi
 step uvx --python 3.12 briefcase build macOS --no-input
-if [ -n "$IDENTITY" ]; then # Briefcase signs every Mach-O and the app; its dmg is replaced below
-  step uvx --python 3.12 briefcase package macOS --no-input --identity "$IDENTITY" --no-notarize
+# Briefcase signs every Mach-O and the app (why package runs at all); the dmg is ours, below. Its zip format writes
+# dist/Parachute.app and dist/Parachute-<version>.app.zip, never a dmg's name; neither is kept (on_exit, too).
+if [ -n "$IDENTITY" ]; then
+  step uvx --python 3.12 briefcase package macOS --no-input --packaging-format zip --identity "$IDENTITY" --no-notarize
 else
-  step uvx --python 3.12 briefcase package macOS --no-input --adhoc-sign
+  step uvx --python 3.12 briefcase package macOS --no-input --packaging-format zip --adhoc-sign
 fi
+step rm -rf "dist/$NAME.app" "dist/$NAME-$VERSION.app.zip"
 
 # The helpers on their own, then the app over them (not --deep: Briefcase's nested signatures stay).
 sign "$HELPER" --options runtime --identifier "$HELPER_ID"
@@ -273,6 +285,7 @@ else
 fi
 
 # Our own dmg, from the re-signed (and with --identity, stapled) app; Briefcase's has the app as it signed it.
+OURS=writing
 step rm -rf build/dmg build/parachute-rw.dmg "$DMG"
 step mkdir -p build/dmg dist
 step ditto "$APP" "build/dmg/$NAME.app"
@@ -286,6 +299,7 @@ step rm -rf build/dmg build/parachute-rw.dmg
 if [ -n "$QUICK" ]; then
   echo "Quick, skipped: notarizing, stapling and Gatekeeper-checking the dmg"
   check "the dmg's signature verifies" codesign --verify --strict -- "$DMG"
+  OURS=checked
   echo "quick build: NOT notarized, not for release; the keyboard helper refuses it"
   exit 0
 fi
@@ -303,3 +317,4 @@ step hdiutil detach "$MNT"
 step rmdir "$MNT"
 [ "$rc" -eq 0 ] || die "Gatekeeper doesn't accept the app in $DMG as notarized"
 adhoc_done
+OURS=checked

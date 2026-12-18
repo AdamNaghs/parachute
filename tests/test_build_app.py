@@ -333,3 +333,41 @@ def test_quick_needs_an_identity():
     assert r.returncode == 1 and r.stdout == ""
     assert r.stderr == "build_app: --quick needs --identity: it's a signed test build (an ad hoc build is never " \
                        "notarized anyway)\n"
+
+
+# B2b: Briefcase's own package never stays in dist/, and never under a dmg's name
+
+
+@pytest.mark.parametrize("args", [(), ("--identity", "Developer ID Application: Test (ABCDE12345)"),
+                                  ("--identity", "Developer ID Application: Test (ABCDE12345)", "--quick")])
+def test_briefcase_packages_a_zip_that_is_removed_right_after_in_every_mode(args):
+    lines, v = plan(*args), version()
+    at = next(i for i, line in enumerate(lines) if "briefcase package macOS" in line)
+    assert "--packaging-format zip" in lines[at]
+    assert lines[at + 1] == f"+ rm -rf dist/Parachute.app dist/Parachute-{v}.app.zip"
+    ours = next(i for i, line in enumerate(lines) if line.startswith("+ rm -rf build/dmg build/parachute-rw.dmg dist/"))
+    assert not [line for line in lines[:ours] if f"dist/Parachute-{v}" in line and ".app.zip" not in line]
+
+
+@pytest.mark.parametrize("dmg", ["Parachute-0.2.0.dmg", "Parachute-0.2.0-quick.dmg"])
+@pytest.mark.parametrize("ours, exit_, kept", [
+    ("", "die 'briefcase package failed'", True),  # before our dmg: an earlier one is left alone
+    ("writing", "die 'notarizing the dmg failed'", False),  # ours, half-checked: removed
+    ("checked", "exit 0", True),  # every check passed
+])
+def test_any_exit_removes_briefcase_s_package_and_a_half_checked_dmg_only(tmp_path, dmg, ours, exit_, kept):
+    dist = tmp_path / "dist"
+    (dist / "Parachute.app" / "Contents").mkdir(parents=True)
+    (dist / "Parachute-0.2.0.app.zip").write_text("briefcase")
+    (dist / "Parachute-0.2.0.dmg").write_text("an earlier release")  # a quick build never touches it
+    (dist / dmg).write_text("this build's")
+    r = run(tmp_path, f"cd {tmp_path}\nNAME=Parachute VERSION=0.2.0 DMG=dist/{dmg} OURS='{ours}'\n"
+                      f"trap on_exit EXIT\n{exit_}", "", 0, "on_exit")
+    assert "CONTINUED" not in r.stdout and r.returncode == (0 if exit_ == "exit 0" else 1)
+    left = sorted(p.name for p in dist.iterdir())
+    assert left == sorted({"Parachute-0.2.0.dmg", dmg} - (set() if kept else {dmg}))  # never Briefcase's
+
+
+def test_the_exit_trap_is_set_for_real_builds_only():
+    text = SCRIPT.read_text()
+    assert '[ -n "$PLAN" ] || {\n  trap on_exit EXIT\n  trap \'exit 1\' INT TERM HUP\n}' in text
