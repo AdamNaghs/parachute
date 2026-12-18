@@ -39,6 +39,7 @@ You need an Apple Developer ID Application certificate and a notarytool keychain
 
 ```sh
 scripts/build_app.sh --team TEAMID --identity "Developer ID Application: Your Name (TEAMID)"
+scripts/build_app.sh --team TEAMID --identity "…" --quick   # signed but not notarized: a test build in about half the time
 scripts/build_app.sh --team TEAMID --print-plan   # show the steps without running them
 ```
 
@@ -49,6 +50,10 @@ It builds the keyboard helper for your Team ID and `micwatch`, fetches the model
 - the signature still verifies after both checks.
 
 Finally it notarizes and staples the app, then builds, notarizes and staples `dist/Parachute-<version>.dmg`. The version comes from `pyproject.toml`. Without `--identity` you get an ad-hoc build for local checks; the launch-guard check is skipped there, because an ad-hoc app can't start.
+
+**`--quick`** signs and checks everything as above, but skips Apple's notarization, which takes about 3 of a full build's 5 minutes. It writes `dist/Parachute-<version>-quick.dmg` and never the release name, because a quick build must not ship. It runs on your Mac, but the keyboard helper refuses an app without a notarization ticket, so Typed mode and instant one-breath commands don't work in it. Use quick builds for setup, Settings, menu and Voice-mode checks.
+
+**Reusing dependencies:** a build reinstalls the app's dependencies (`briefcase create`) only when `pyproject.toml`, `uv.lock`, the app icon or the Briefcase or Python version changed since the last one, or when that build was notarized (re-signing would invalidate its stapled ticket). Otherwise it only replaces Parachute's own code (`briefcase update`). The build prints `create: reuse` or `create: clean (<reason>)`. **`--clean`** forces a full reinstall.
 
 The keyboard helper only trusts the Team ID it was built for, so your build gets its own helper that only types for your build.
 
