@@ -87,8 +87,7 @@ def test_answer_probe_stops_before_touching_skydive(monkeypatch, tmp_path, why):
             raise PermissionError("grant Accessibility")
     monkeypatch.setattr(skydive, "_check_accessibility", check)
     monkeypatch.setattr(mod.probe, "app_running", lambda: True)
-    monkeypatch.setattr(mod, "cleanup", lambda: pytest.fail("cleaned up a Skydive it never touched"))
-    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("asked before the checks passed"))
+    monkeypatch.setattr(mod.probe, "cleanup", lambda: pytest.fail("cleaned up a Skydive it never touched"))
     for name in ("open", "ensure_typing", "send_command", "frame"):
         monkeypatch.setattr(skydive, name, lambda *a, name=name: pytest.fail(f"answer probe called {name}"))
     assert mod.run() == 2
@@ -96,25 +95,23 @@ def test_answer_probe_stops_before_touching_skydive(monkeypatch, tmp_path, why):
     assert lines[-1] == "ANSWER PROBE DONE exit=2"
 
 
-@pytest.fixture
-def no_keys(monkeypatch):
-    """Any keystroke, mouse event, keyboard-helper call or Control+Space path fails the test."""
+def test_answer_probe_opens_skydive_then_waits_for_your_question_then_records_twice_3_s_apart(
+        monkeypatch, tmp_path, answer_ax):
+    """Step 1 opens Skydive (faked) and records; step 2 is yours: it prints the ask, waits for Enter (input()),
+    records, and again 3 s later on a fake clock (no real sleep). Never send_command or the keyboard helper; the
+    cleanup is skydive_probe's."""
     from parachute import keyboard
-    for name in ("send_command", "open", "_hide", "_press", "focus_composer"):
-        monkeypatch.setattr(skydive, name, lambda *a, name=name: pytest.fail(f"answer probe called skydive.{name}"))
-    for name in ("type_text", "key", "ping"):
-        monkeypatch.setattr(keyboard, name, lambda *a, name=name: pytest.fail(f"answer probe used keyboard.{name}"))
-    monkeypatch.setattr(skydive.Quartz, "CGEventPost", lambda *a: pytest.fail("answer probe posted an event"))
-
-
-def test_answer_probe_is_manual_and_records_before_then_twice_3_s_apart(monkeypatch, tmp_path, answer_ax, no_keys):
-    """Step 1 (you open Skydive) and step 2 (you ask, then press Enter once the answer shows) wait for input();
-    the probe then records twice, 3 s apart on a fake clock (no real sleep). It never types, posts or presses."""
     mod = _answer_probe(monkeypatch, tmp_path)
     launcher, overlay, card, menu = _answer_tree()
-    clock, prompts, records = [100.0], [], []
+    clock, calls, prompts, records = [100.0], [], [], []
     monkeypatch.setattr(skydive, "_check_accessibility", lambda: None)
     monkeypatch.setattr(mod.probe, "app_running", lambda: False)
+    monkeypatch.setattr(mod.probe, "cleanup", lambda: calls.append("probe.cleanup"))
+    for name in ("open", "ensure_typing"):
+        monkeypatch.setattr(skydive, name, lambda name=name: calls.append(name))
+    monkeypatch.setattr(skydive, "send_command", lambda *a: pytest.fail("the probe typed the question"))
+    for name in ("type_text", "key", "ping"):
+        monkeypatch.setattr(keyboard, name, lambda *a, name=name: pytest.fail(f"the probe used keyboard.{name}"))
     monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or "")
     monkeypatch.setattr(mod.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
     monkeypatch.setattr(mod, "apps", lambda: [{"AXWindows": [launcher], "AXChildren": [launcher, overlay, menu]}])
@@ -124,27 +121,12 @@ def test_answer_probe_is_manual_and_records_before_then_twice_3_s_apart(monkeypa
         monkeypatch.setattr(skydive, name, lambda value=value: value)
     real = mod.record
     monkeypatch.setattr(mod, "record", lambda label: records.append((label, clock[0])) or real(label))
-    cleaned = []
-    monkeypatch.setattr(mod, "cleanup", lambda: cleaned.append(True))
     assert mod.run() == 0
-    assert len(prompts) == 2 and records == [("r_before", 100.0), ("r_answer", 100.0), ("r_answer_3s", 103.0)]
-    assert cleaned == [True] and set(answer_ax) <= FRAME_READS
+    assert calls == ["open", "ensure_typing", "probe.cleanup"] and len(prompts) == 1
+    assert records == [("r_before", 104.0), ("r_answer", 104.0), ("r_answer_3s", 107.0)]
+    assert set(answer_ax) <= FRAME_READS and not hasattr(mod, "cleanup")
     log = next(tmp_path.glob("answer-probe-*.txt")).read_text()
-    assert mod.OPEN in log and mod.ASK in log and log.splitlines()[-1] == "ANSWER PROBE DONE exit=0"
+    assert ("In Skydive, type a question it answers on screen (e.g. What is 2 plus 2?) and press Return. When the "
+            "answer is showing, come back here and press Enter.") in log
     assert "2+2=4" not in log and "secret" not in log and "what the user typed" not in log  # frames, never text
-
-
-@pytest.mark.parametrize("visible, listening, steps", [
-    (True, False, ["ensure_typing", "_hide_app"]),  # Mute by AX, hide the app: no key event
-    (False, False, []),  # hidden and not listening: nothing to do (never Control+Space to open it)
-    (False, True, ["quit"])])  # hidden but its mic still on: quit, as skydive_probe's cleanup does last
-def test_answer_probe_cleanup_never_sends_a_key(monkeypatch, tmp_path, no_keys, visible, listening, steps):
-    mod = _answer_probe(monkeypatch, tmp_path)
-    mod.probe.log_file, done = (tmp_path / "log.txt").open("w"), []
-    for name, value in (("is_running", True), ("is_visible", visible), ("mic_active", listening)):
-        monkeypatch.setattr(skydive, name, lambda value=value: value)
-    monkeypatch.setattr(skydive, "_wait", lambda pred, timeout_s, step_s=0.1: pred())
-    for name in ("ensure_typing", "_hide_app", "quit"):
-        monkeypatch.setattr(skydive, name, lambda name=name: done.append(name))
-    mod.cleanup()
-    assert done == steps
+    assert log.splitlines()[-1] == "ANSWER PROBE DONE exit=0"

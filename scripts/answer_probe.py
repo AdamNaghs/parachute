@@ -1,20 +1,19 @@
-"""B6 probe, answer frames (#6). THE USER RUNS THIS, by hand (Parachute.app quit; a few s of Skydive time):
+"""B6 probe, answer frames (#6). THE USER RUNS THIS (~10 s of Skydive time; Parachute.app quit):
 
     uv run python scripts/answer_probe.py
 
-Interactive only: you open Skydive and type the question yourself, so there is no --auto mode. The probe sends no
-keystroke or mouse event and doesn't use the keyboard helper (the release helper only accepts a notarized
-/Applications/Parachute.app as its peer, so it refuses a Terminal run).
+Step 2 is by hand (you type the question in Skydive), so there is no --auto mode. The probe never uses the keyboard
+helper (the release helper only accepts a notarized /Applications/Parachute.app as its peer, so it refuses a
+Terminal run).
 
 Where does Skydive draw its answer, as Accessibility sees it? The live box goes below Skydive's launcher and
 composer, yet an answer on screen covers it, and Parachute finds the answer only as the full-screen layer-102
 window (skydive.reply_on_screen), whose bounds can't place the box. Frames only, never text:
 
-1. You open Skydive's panel (Control+Space) in typing mode, no answer on screen, and press Enter here: a record.
-2. You type a question it answers on screen and press Return in Skydive; once the answer shows, press Enter here:
-   a record, and another 3 s later (the card may grow).
-3. Cleanup with AX and NSRunningApplication only: Mute if Skydive's panel is up and it's listening, hide the app (no
-   key event), and quit it as a last resort if its mic is still on.
+1. Opens Skydive (typing mode) and records the frames below with no answer up.
+2. You type a question it answers on screen and press Return in Skydive; once the answer shows, you press Enter
+   here: it records them again, and again 3 s later (the card may grow).
+3. Stops listening and minimizes (skydive_probe's cleanup).
 
 Each record: reply_on_screen(), Parachute's anchor (skydive.frame(), which finds its two windows by title as
 Parachute does), Skydive's on-screen CGWindows (layer and bounds), every AX element under Skydive's windows and the
@@ -35,8 +34,6 @@ from ApplicationServices import AXUIElementCopyElementAtPosition, AXUIElementCre
 from parachute import skydive  # noqa: E402
 
 HIT_STEPS = range(10, 410, 25)  # points this far below the launcher's bottom edge, on its centre line
-OPEN = ("Open Skydive yourself (Control+Space) so its panel shows in typing mode, with no answer on screen. Then "
-        "come back here and press Enter.")
 ASK = ("In Skydive, type a question it answers on screen (e.g. What is 2 plus 2?) and press Return. When the answer "
        "is showing, come back here and press Enter.")
 
@@ -122,34 +119,6 @@ def new_lines(before: list[str], after: list[str]) -> list[str]:
     return [s.strip() for s in after if s.strip() not in seen]
 
 
-def wait_for_user(prompt: str) -> None:
-    probe.log(prompt)
-    input("  Enter when ready: ")
-
-
-def cleanup() -> None:
-    """skydive_probe's cleanup without key events: Mute by AX (only while the panel is up: ensure_typing would open
-    a hidden one with Control+Space), hide the app (NSRunningApplication.hide), quit if its mic is still on. Each
-    step runs even if an earlier one raised."""
-    def attempt(label, fn):
-        try:
-            return fn()
-        except Exception as e:  # cleanup must keep going
-            probe.log(f"  cleanup {label} failed: {e!r}")
-            return None
-
-    if attempt("is_running", skydive.is_running) is False:
-        return
-    if attempt("visible", skydive.is_visible):
-        attempt("stop listening", skydive.ensure_typing)
-        attempt("hide app", skydive._hide_app)
-    if attempt("verify", lambda: skydive._wait(lambda: not skydive.mic_active(), 1.5)):
-        probe.summary["cleanup"] = "not listening"
-        return
-    attempt("quit", skydive.quit)
-    probe.summary["cleanup"] = "quit"
-
-
 def main() -> int:
     try:
         skydive._check_accessibility()
@@ -160,9 +129,14 @@ def main() -> int:
         probe.log("Parachute.app is running: quit it from its menu (it would fight the probe over Skydive)")
         return 2
     probe.ready = True
-    wait_for_user(OPEN)
+    probe.log("Hands off mouse and keyboard until it asks you to type")
+    time.sleep(3)
+    skydive.open()
+    skydive.ensure_typing()
+    time.sleep(1)
     before = record("r_before")
-    wait_for_user(ASK)
+    probe.log(ASK)
+    input("  Enter when the answer shows: ")
     after = record("r_answer")
     time.sleep(3)
     later = record("r_answer_3s")
@@ -187,7 +161,7 @@ def run() -> int:
         try:
             if probe.ready:
                 probe.log("\nCleaning up")
-                cleanup()
+                probe.cleanup()
                 probe.log("\n=== SUMMARY B6 (paste this back) ===")
                 for k, v in probe.summary.items():
                     probe.log(f"{k}: {v}")
