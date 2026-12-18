@@ -52,6 +52,7 @@ Say **"Computah"**, wait for the chime, then say your command: "open Safari and 
 - **Stop:** "Computah, stop" (or cancel, never mind, that's all, done) stops the task and hides Skydive.
 - **While Skydive works:** say "Computah" to turn its microphone back on and add to the task. In Settings you can make it queue your command until the task ends instead, or keep the microphone on for the whole task.
 - **In one breath:** "Computah, open Safari" without waiting for the chime works if the keyboard helper is installed (Parachute types it). Otherwise Parachute chimes and asks you to say the command again.
+- **See what you say:** whenever Parachute types a command for you, a small box just below Skydive shows your words as you speak (with Whisper, once you've finished). Turn it off with **Settings → General → Show what you say**.
 
 ### Voice or Typed
 
@@ -88,7 +89,7 @@ The menu shows what Parachute is doing, and how many commands you sent, minutes 
 
 **Settings** has five tabs:
 
-- **General:** open at login, pause, delivery, and this week's usage.
+- **General:** open at login, pause, delivery, the box that shows what you say, and this week's usage.
 - **Wake Word:** the wake word, other spellings to accept, stop phrases, how long to wait for a command after the chime, and the pause that ends a command.
 - **Speech:** the speech model, language, words it should spell right (names like Xcode or Nimbalyst), and whether to learn your installed apps' names.
 - **Skydive:** the microphone while Skydive works, how soon Skydive hides after a task, how long answers stay on screen, opening Skydive early, and the guard.
@@ -124,6 +125,7 @@ The helper only types for the signed, notarized copy of Parachute in `/Applicati
 - It connects to the internet only to download the speech model from Hugging Face (and check it for updates), and to download Karabiner's driver from GitHub if you install the keyboard helper.
 - Its files are in `~/.parachute`: `settings.json` (your Settings), `config.toml` (only if you open **Edit config.toml…**), `parachute.log`, and `ledger.jsonl`, the usage history behind the menu's numbers. The ledger stores the text of each command Parachute transcribed and of rejected wake words, on your Mac only.
 - **Debug logging** (Settings → Advanced) also writes what the speech model heard to the log. It's off by default; turn it off again when you're done.
+- **The box that shows what you say** is a normal window, so it appears in screenshots, recordings and screen sharing (macOS no longer lets an app hide a window from capture). Turn it off in Settings → General before you share your screen if that matters.
 
 ## Troubleshooting
 

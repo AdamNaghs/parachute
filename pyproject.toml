@@ -1,6 +1,6 @@
 [project]
 name = "parachute"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local wake-word gate for OpenAI Skydive that keeps it from burning usage while you're silent"
 readme = "README.md"
 license = "Apache-2.0"

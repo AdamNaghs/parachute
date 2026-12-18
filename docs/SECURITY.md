@@ -48,5 +48,6 @@ Parachute protects you from other programs *using its permissions*. It can't ful
 - **Model files.** The downloaded speech models live in `~/.cache/huggingface`, which any program running as you can write to. Parachute verifies every file before it loads it, but about a second passes between the check and the load. A program that swapped a file in exactly that window could make Parachute "hear" something you didn't say. Winning that race is much harder than the other options such a program has (below).
 - **Audio.** Such a program could play audio, or install a virtual microphone, to say the wake word and a command. That is about the same reach it would have by playing audio to Skydive directly.
 - **Your files.** `~/.parachute` (settings, config, log, usage history) is yours and readable by programs running as you. The usage history contains the text of transcribed commands; debug logging, when on, writes what the speech model heard.
+- **Screen capture.** The box below Skydive that shows what you say appears in screenshots, recordings and screen sharing; macOS no longer lets an app keep a window out of them. Turn it off with Settings → General → Show what you say.
 
 Whatever Parachute is made to hear, it only ever delivers it to Skydive: as one line of plain text, and only if Skydive's text box then holds exactly that text.
