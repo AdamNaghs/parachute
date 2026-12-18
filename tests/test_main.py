@@ -2330,8 +2330,9 @@ def early(voice, monkeypatch):
     lookback, then n 0.1 s blocks of speech; the stream hears `heard` ({blocks fed: partial}); the pool's jobs run
     from block `ready` (the open takes time); ensure_voice reports listening `late` s after the newest block.
     early.words: what a decode hears (seconds into the capture); early.cuts: how much audio each decode got (S1c: the
-    prefix's, then the whole utterance's for gap_words). S1c: early.mutes / early.unmutes: whether those presses
-    work. Skydive's capture starts early.lag s after ensure_voice (None: never; early.micwatch False: no signal);
+    prefix's, then the whole utterance's for gap_words). S1c: early.mutes: whether Mute works; early.unmutes: the
+    button the unmute presses ("unmute", "speak"; "none": neither shows). Skydive's capture starts early.lag s after
+    ensure_voice (None: never; early.micwatch False: no signal);
     early.reads counts the reads (the ready wait's; S1b's poll). early.e: the wake's _Early. early.stop_at: s after
     the mic when the utterance ends while a wait runs (e.stop, as _listen sets it). early.chimes: when each chime
     played, in s after the mic came on."""
@@ -2342,7 +2343,7 @@ def early(voice, monkeypatch):
     voice.ctl.pool = LazyPool()
     voice.words, voice.cuts, voice.late, voice.listens = list(S1_WORDS), [], 0.05, True
     voice.lag, voice.micwatch, voice.reads, voice.mic_on_t = 0.0, True, 0, None
-    voice.stop_at, voice.chimes, voice.mutes, voice.unmutes = None, [], True, True
+    voice.stop_at, voice.chimes, voice.mutes, voice.unmutes = None, [], True, "unmute"
 
     def chime():
         voice.sky.calls.append(("chime",))
@@ -2383,10 +2384,10 @@ def early(voice, monkeypatch):
         voice.sky.mic = voice.sky.mic and not voice.mutes
         return voice.mutes
 
-    def unmute():
+    def unmute():  # early.unmutes: the button it presses, "unmute", "speak" or "none" (then not listening)
         voice.sky.calls.append(("unmute",))
-        voice.sky.mic = voice.sky.mic or voice.unmutes
-        return voice.unmutes
+        voice.sky.mic = voice.sky.mic or voice.unmutes != "none"
+        return voice.unmutes, voice.unmutes != "none"
     voice.sky.mute, voice.sky.unmute = mute, unmute
 
     def go(*texts, heard=None, ready=12, n=30, after=()):
@@ -2436,7 +2437,8 @@ def test_s1c_mutes_at_once_types_the_start_with_return_then_unmutes_and_chimes(e
     assert [e["event"] for e in ev] == ["wake", "early_voice", "command"]
     assert ev[1] == {"ts": ev[1]["ts"], "event": "early_voice", "mic_on_s": 0.85, "ready_wait_s": 0.0,
                      "captured_while_muted": True, "prefix_words": 2, "typed_all": False, "unmuted": True,
-                     "gap_words": 0, "return_ok": True, "mute_failed": False}  # counts and booleans: never the words
+                     "unmute_via": "unmute", "gap_words": 0, "return_ok": True,
+                     "mute_failed": False}  # counts and booleans: never the words
     assert (ev[2]["text"], ev[2]["delivery"], ev[2]["voice_listen_s"]) == (ONE_BREATH[10:], "early_voice", 2.1)
     assert early.pings == [m.HELPER_PING_S] and fake_live.calls == []  # the gate's ping; no live box in this mode
     ctl = early.ctl
@@ -2614,7 +2616,7 @@ def test_s1_every_failure_mutes_and_ends(early, fail, step):
         early.sky.send_prefix = helper_fails if fail == "not_typed" else lambda text: False
     if fail == "unexpected":
         early.stt.timed_words = lambda audio: 1 / 0
-    early.unmutes = fail != "no_unmute"
+    early.unmutes = "none" if fail == "no_unmute" else "unmute"
     early.go(ONE_BREATH)
     assert names(early.sky)[-3:] == ["ensure_typing", "end_session", "failsafe"] and not early.sky.mic
     errors = [e for e in early.events() if e["event"] == "skydive_error"]
@@ -2644,6 +2646,22 @@ def test_s1_is_ignored_unless_every_gate_passes(early, monkeypatch, gate):
     if gate == "busy":  # today's busy path: Skydive (hidden) couldn't listen, the spoken command is dropped
         assert events == ["wake", "busy_listen", "busy_dropped"] and early.pings == []
     assert "early_voice" not in events and not {"send_prefix", "mute", "unmute"} & set(names(early.sky))
+
+
+@pytest.mark.parametrize("via, unmuted", [("unmute", True),
+                                          ("speak", True),  # after Return the panel shows Speak, not Unmute
+                                          ("none", False)])  # neither within the waits: the error end
+def test_s1c_the_unmute_presses_unmute_else_speak_and_logs_which(early, via, unmuted):
+    early.unmutes = via
+    early.go(ONE_BREATH)
+    assert early_fields(early, "unmute_via", "unmuted") == {"unmute_via": via, "unmuted": unmuted}
+    assert names(early.sky)[5:7] == ["send_prefix", "unmute"]
+    assert early.chimes == ([0.0] if unmuted else [])  # the chime only once Skydive hears
+    if unmuted:
+        assert early.events()[-1]["event"] == "command" and early.ctl.mute_at is not None
+    else:
+        assert [e["step"] for e in early.events() if e["event"] == "skydive_error"] == ["unmute"]
+        assert ended(early)[-1]["end_reason"] == "error" and not early.sky.mic
 
 
 @pytest.mark.parametrize("comes", ["wake", "session_end"])

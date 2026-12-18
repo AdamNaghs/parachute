@@ -52,6 +52,7 @@ class _Early:
         self.step, self.prefix_words, self.prefix_typed, self.return_ok = "open", 0, False, False
         self.mute_failed = self.captured_while_muted = self.typed_all = self.unmuted = False
         self.ready_wait_s = None  # S1c: from ensure_voice to the end of the ready wait
+        self.unmute_via = "none"  # S1c: the button the unmute pressed: "unmute", "speak" or "none"
 
     def sample_at(self, t: float) -> float:
         """The capture's sample at clock t. Word times are seconds of the captured audio; the capture had fed n
@@ -476,9 +477,11 @@ class Controller:
         e.ready_wait_s = round(self.clock() - e.t_mic_on, 2)
 
     def _early_unmute(self, e: "_Early") -> None:
-        """S1c: AXPress Unmute, then the chime ("Skydive hears you now"). t_unmute is after AX shows it listening."""
+        """S1c: AXPress Unmute, else Speak (while Skydive works on the typed start), then the chime ("Skydive hears
+        you now") only once AX shows it listening. t_unmute is after that."""
         e.step = "unmute"
-        if not self.sky.unmute():
+        e.unmute_via, listening = self.sky.unmute()
+        if not listening:
             raise RuntimeError("Skydive didn't unmute")
         e.t_unmute, e.unmuted = self.clock(), True
         e.unmute_at = e.sample_at(e.t_unmute)
@@ -604,8 +607,8 @@ class Controller:
         if e.t_mic_on is not None:
             self.ledger.log("early_voice", mic_on_s=round(e.t_mic_on - e.t_confirm, 2), ready_wait_s=e.ready_wait_s,
                             captured_while_muted=e.captured_while_muted, prefix_words=e.prefix_words,
-                            typed_all=e.typed_all, unmuted=e.unmuted, gap_words=gap, return_ok=e.return_ok,
-                            mute_failed=e.mute_failed)
+                            typed_all=e.typed_all, unmuted=e.unmuted, unmute_via=e.unmute_via, gap_words=gap,
+                            return_ok=e.return_ok, mute_failed=e.mute_failed)
         if bare:
             return self._voice_listen(w, e.t_unmute or e.t_mic_on, 0.0, 0.0, delivery="early_voice")
         listen_s = 0.0
@@ -1065,7 +1068,8 @@ class DryRun:
     READS = {"is_running", "is_visible", "mic_active", "capturing", "busy", "state", "reply_on_screen", "last_send",
              "usage", "launcher_on_screen", "last_hide"}
     RESULTS = {"ensure_typing": True, "ensure_voice": True, "ensure_composer": True, "end_session": "dry-run",
-               "clear_draft": 0, "send_prefix": True, "mute": True, "unmute": True}
+               "clear_draft": 0, "send_prefix": True, "mute": True,
+               "unmute": ("unmute", True)}
 
     def __getattr__(self, name):
         if name in self.READS:

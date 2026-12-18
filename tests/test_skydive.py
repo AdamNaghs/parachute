@@ -322,12 +322,16 @@ def test_mute_is_false_when_mute_never_shows(monkeypatch, fast_clock):
     assert skydive.mute() is False and f.keys == [] and f.panel == "connecting"
 
 
-@pytest.mark.parametrize("panel, ok, pressed", [("muted", True, ["Unmute microphone"]),
-                                                ("working", False, [])])  # only "Speak to Skydive": never pressed
-def test_unmute_presses_only_unmute(monkeypatch, fast_clock, panel, ok, pressed):
+@pytest.mark.parametrize("panel, via, ok, after", [
+    ("muted", "unmute", True, "listening"),
+    ("working", "speak", True, "working_listening"),  # after the typed Return: Speak shows, not Unmute
+    ("connecting", "none", False, "connecting")])  # neither within the waits: nothing pressed (never Cancel)
+def test_unmute_presses_unmute_else_speak(monkeypatch, fast_clock, panel, via, ok, after):
     f = FakeSkydive(monkeypatch, panel)
-    assert skydive.unmute() is ok and f.keys == pressed
-    assert f.panel == ("listening" if ok else panel)
+    f.moves[("working", "Speak to Skydive")] = "working_listening"  # voice on while Skydive works (busy_listen)
+    assert skydive.unmute() == (via, ok)
+    assert f.keys == {"unmute": ["Unmute microphone"], "speak": ["Speak to Skydive"], "none": []}[via]
+    assert f.panel == after
 
 
 @pytest.mark.parametrize("panel, expected", [

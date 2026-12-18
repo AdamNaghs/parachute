@@ -578,6 +578,12 @@ def ensure_typing(timeout_s: float = 4.0) -> bool:
     return not _ax_listening(_ax_rows())
 
 
+def _press_voice(rows) -> str | None:
+    """AXPress "Unmute microphone" (muted), else "Speak to Skydive" (typing, or working: busy_listen presses it
+    there): the label pressed, else None."""
+    return next((name for name in (UNMUTE, SPEAK) if _press_named(rows, name)), None)
+
+
 def ensure_voice(timeout_s: float = 1.5) -> bool:
     """If Skydive isn't listening, AXPress "Unmute microphone" (muted) or "Speak to Skydive" (typing)
     and wait for AX to show it listening. True if listening."""
@@ -585,8 +591,7 @@ def ensure_voice(timeout_s: float = 1.5) -> bool:
         return True
     if not is_visible():
         open()
-    rows = _ax_rows()
-    if not (_press_named(rows, UNMUTE) or _press_named(rows, SPEAK)):
+    if not _press_voice(_ax_rows()):
         return False
     return _wait(lambda: _ax_listening(_ax_rows()), timeout_s)
 
@@ -599,11 +604,19 @@ def mute(timeout_s: float = 3.0) -> bool:
             and _wait(lambda: _ax_named(_ax_rows(), UNMUTE) is not None, 1.0))
 
 
-def unmute(timeout_s: float = 1.0) -> bool:
-    """S1c: AXPress "Unmute microphone" (exact label; never "Speak to Skydive", which starts a new voice session) the
-    moment it's there, then wait for AX to show it listening. True if listening."""
-    return (_wait(lambda: _press_named(_ax_rows(), UNMUTE), timeout_s, 0.05)
-            and _wait(lambda: _ax_listening(_ax_rows()), timeout_s))
+def unmute(timeout_s: float = 1.0) -> tuple[str, bool]:
+    """S1c, after the typed start's Return: ensure_voice's press (_press_voice) the moment a button shows, for up to
+    timeout_s: "Unmute microphone", else "Speak to Skydive" (probe v2's working panel shows Speak, not Unmute; a new
+    voice session). Then up to timeout_s for AX to show it listening. No keys, no Control+Space. Returns (the button
+    pressed: "unmute", "speak" or "none"; listening)."""
+    pressed = None
+
+    def press():
+        nonlocal pressed
+        pressed = _press_voice(_ax_rows())
+        return pressed
+    listening = _wait(press, timeout_s, 0.05) and _wait(lambda: _ax_listening(_ax_rows()), timeout_s)
+    return {UNMUTE: "unmute", SPEAK: "speak"}.get(pressed, "none"), listening
 
 
 class NoComposer(RuntimeError):
