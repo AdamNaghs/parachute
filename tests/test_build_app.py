@@ -136,3 +136,53 @@ def test_micwatch_is_built_into_the_package_then_re_signed_before_the_app_and_ch
     assert at == sorted(at)
     resign = next(line for line in lines if "parachute.micwatch --" in line)
     assert "--entitlements" not in resign and ("--timestamp" in resign) is bool(identity)
+
+
+@pytest.mark.parametrize("identity", [(), ("--identity", "Developer ID Application: Test (ABCDE12345)")])
+def test_the_smoke_check_runs_on_the_signed_app_then_its_signature_is_verified_again_before_notarizing(identity):
+    lines = plan(*identity)
+    order = ["+ check: the app verifies (deep, strict)", "+ cc -arch arm64 ", "-o build/smoke_runner "
+             "scripts/smoke_runner.c", "+ smoke: build/smoke_runner /", "+ check: the app still verifies after the "
+             "smoke check (deep, strict)", "+ ditto -c -k --keepParent"]
+    at = [next(i for i, line in enumerate(lines) if step in line) for step in order]
+    assert at == sorted(at)
+    smoke = next(line for line in lines if line.startswith("+ smoke: "))
+    assert smoke.endswith("/build/parachute/macos/app/Parachute.app parachute.stt mlx_whisper.transcribe "
+                          "parakeet_mlx parakeet_mlx.audio sherpa_onnx AppKit huggingface_hub parachute.__main__ "
+                          "parachute.audio parachute.clipboard parachute.config parachute.keyboard parachute.ledger "
+                          "parachute.menubar parachute.settings parachute.settings_window parachute.setup "
+                          "parachute.skydive parachute.wake")
+
+
+def smoke(tmp_path, runner: str) -> subprocess.CompletedProcess:
+    """smoke() on a fake app with a stub runner (its body below), never the real one or a real bundle."""
+    app = tmp_path / "Parachute.app"
+    (app / "Contents" / "Resources").mkdir(parents=True)
+    (app / "Contents" / "Resources" / "x.py").write_text("x = 1\n")
+    (tmp_path / "runner").write_text(f"#!/bin/sh\n{runner}\n")
+    (tmp_path / "runner").chmod(0o755)
+    return run(tmp_path, f"RUNNER={tmp_path}/runner SMOKE_MODULES='parachute.stt AppKit'\nsmoke {app}", "", 0,
+               "listing", "smoke")
+
+
+def test_smoke_passes_with_an_empty_temp_home_that_is_removed_after(tmp_path):
+    r = smoke(tmp_path, 'echo "smoke: 2/2 imports ok with the app\'s own Python $*"\n'
+                        'echo "home=$HOME entries=$(ls -A "$HOME" | wc -l | tr -d " ") path=$PATH"')
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "CONTINUED", r.stderr
+    assert f"smoke: 2/2 imports ok with the app's own Python {tmp_path}/Parachute.app parachute.stt AppKit" in r.stdout
+    home = re.search(r"^home=(\S+) entries=0 path=/usr/bin:/bin$", r.stdout, re.M).group(1)
+    assert home.startswith("/tmp/parachute-smoke.") and not Path(home).exists()
+
+
+@pytest.mark.parametrize("runner, why", [
+    ('echo "smoke: FAILED: import parachute.stt: ModuleNotFoundError: No module named \'numba\'"\n'
+     'echo "smoke: FAILED: import AppKit: ImportError: x"\necho "smoke: 0/2 imports ok"\nexit 1',
+     "smoke check: exit 1; failed to import: parachute.stt AppKit (the app's own Python; see above)"),
+    ('echo "smoke: FAILED: libpython is /usr/lib/x, not the app\'s"\nexit 2', "smoke check: exit 2 (the app's own"),
+    ('mkdir "$1/Contents/Resources/__pycache__"', "smoke check: the bundle changed while its Python ran"),
+    ('echo z >>"$1/Contents/Resources/x.py"', "smoke check: the bundle changed while its Python ran"),
+])
+def test_smoke_stops_the_build_when_an_import_fails_or_the_bundle_changes(tmp_path, runner, why):
+    r = smoke(tmp_path, runner)
+    assert r.returncode == 1 and "CONTINUED" not in r.stdout
+    assert f"build_app: FAILED: {why}" in r.stderr
