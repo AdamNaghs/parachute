@@ -65,7 +65,7 @@ class Controller:
         self.busy_seen = False  # Skydive looked busy since the last command
         self.linger_until = None  # reply linger deadline
         self.held = None  # busy_wake "queue": the command to send when Skydive is done (memory only, never logged)
-        self.live_shown = False  # T1b: the live box is up
+        self.live_shown = None  # T1b: what the live box shows, (final, draft); None: it isn't up
         self.live_anchor = None  # Skydive's frame for this command; None: not up (yet), the box uses the run's last
         self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
@@ -206,15 +206,15 @@ class Controller:
         if self.live_anchor is None:  # T1b-3: a passive AX read per preview only until Skydive's frame is known
             self.live_anchor = self.sky.frame()
         overlay.show(*shown, self.live_anchor)
-        self.live_shown = True
+        self.live_shown = shown
 
     def _live_off(self) -> None:
         if self.live_shown:  # shown but not typed: a bare wake, stop, short command, false trigger or error
             overlay.hide()
-            self.live_shown = False
+            self.live_shown = None
 
     def _on_wake(self) -> None:
-        self.live_shown, self.live_anchor = False, None
+        self.live_shown, self.live_anchor = None, None
         try:
             self._wake_flow()
         finally:
@@ -268,7 +268,7 @@ class Controller:
                     break
                 self.ledger.log("rechime")  # L1b: "Computah" said again after the chime; chime and wait again
                 overlay.hide()  # T1b: never a live box across a re-chime
-                self.live_shown = False
+                self.live_shown = None
                 if busy != "listen":
                     self.chime()
             parsed = None if text is None else again or parse_command(f"{w.word}, {text}", w)
@@ -496,6 +496,9 @@ class Controller:
             if warm or self._timed(times, "ensure_typing_s", self.sky.ensure_typing):  # prewarm ran ensure_typing
                 self.we_muted = True
             step = "send_command"
+            if self.live_shown and (anchor := self.sky.frame()) not in (None, self.live_anchor):
+                self.live_anchor = anchor  # T1b-3: Skydive is open now, over the box: move it below before typing
+                overlay.show(*self.live_shown, anchor)
             self._timed(times, "type_s", self.sky.send_command, cmd)  # first char + paste + exact match + Return
         except (RuntimeError, PermissionError) as e:
             self._error(step, e, **({"clipboard_restore_failed": True} if step == "send_command" and
@@ -506,11 +509,12 @@ class Controller:
                         stt_s=round(self.stt_s, 2), **times, **self.sky.last_send,
                         **({"delivery": delivery} if delivery else {}))
         if self.cfg.stt.live_transcript:  # T1b: the typed text stays ~2 s, then fades
-            if self.live_shown and (anchor := self.sky.frame()) not in (None, self.live_anchor):
-                self.live_anchor = anchor  # T1b-3: Skydive opened over the box: move it below (a move, not a flash)
+            anchor = self.sky.frame()  # T1b-3: Skydive may still have been animating; None: the run's last spot
+            if anchor is not None and (not self.live_shown or anchor != self.live_anchor):
+                self.live_anchor = anchor  # below Skydive: moves a box that is up; places Whisper's (no previews)
                 overlay.show(cmd, "", anchor)
             overlay.finish(cmd, 2.0)
-            self.live_shown = False
+            self.live_shown = None
         self._read_usage()  # Return pressed: a notice may show now
 
     def _prewarm(self) -> None:

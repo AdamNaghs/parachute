@@ -96,6 +96,9 @@ class Sky:
     def reply_on_screen(self):
         return self.reply
 
+    def frame(self):  # T1b-3: Skydive's frame for the live box; a read, like busy(): not in calls. None: not up
+        return None
+
     def usage(self):  # a read, like busy(): not in calls
         self.usage_reads += 1
         return self.usage_shown
@@ -2075,29 +2078,64 @@ def test_live_box_shows_the_command_without_the_wake_word_then_the_typed_text(en
 LAUNCHER_ONLY, BOTH = (601.0, 6.0, 509.0, 116.0), (601.0, 6.0, 509.0, 164.0)  # T1b-3, measured: + the backdrop
 
 
-def test_live_box_rereads_skydives_frame_until_known_then_moves_below_it_at_finish(env, monkeypatch, fake_live):
+def box_top_left(anchor):
+    """Where overlay.place puts the 131x39 box for this anchor, top-left, on the measured 1710x1107 screen."""
+    from parachute import overlay
+    screen = ((0.0, 0.0, 1710.0, 1107.0), (0.0, 0.0, 1710.0, 1073.0))
+    x, y = overlay.place((131, 39), anchor, [screen], screen, 1107)
+    return x, 1107 - y - 39
+
+
+def test_live_box_rereads_skydives_frame_until_known_then_moves_below_it_after_the_open(env, monkeypatch, fake_live):
     """T1b-3: Skydive isn't up at the first preview (the box goes under the menu bar, or the run's last spot); the
-    frame is read again per preview only while unknown; once Parachute has opened Skydive and typed, one more read,
-    and the box moves below the launcher and composer before finish."""
-    frames = iter([None, LAUNCHER_ONLY, BOTH])
+    frame is read again per preview only while unknown; once Parachute has opened Skydive, one read before typing
+    moves the box below the launcher and composer; one more at finish (Skydive may still be animating)."""
+    frames = iter([None, LAUNCHER_ONLY, BOTH, BOTH])
     reads = []
     env.sky.frame = lambda: reads.append(1) or next(frames)
+    env.sky.send_command = lambda cmd: fake_live.calls.append(("typed", cmd))
     live_env(env, monkeypatch, ("Computah, open", ""), ("Computah, open Saf", ""), ("Computah, open Safari", ""))
     env.say("Computah, open Safari")
-    assert len(reads) == 3  # preview 1: None; preview 2: the launcher; preview 3: none; at finish: one
+    assert len(reads) == 4  # preview 1: None; preview 2: the launcher; preview 3: none; before typing; at finish
     assert fake_live.calls == [("show", "open", "", None), ("show", "open Saf", "", LAUNCHER_ONLY),
                                ("show", "open Safari", "", LAUNCHER_ONLY), ("show", "open Safari", "", BOTH),
+                               ("typed", "open Safari"), ("finish", "open Safari", 2.0)]
+    assert box_top_left(BOTH) == (790.0, 178.0)
+
+
+def test_live_box_moves_at_finish_if_skydive_was_still_animating(env, monkeypatch, fake_live):
+    frames = iter([LAUNCHER_ONLY, LAUNCHER_ONLY, BOTH])
+    env.sky.frame = lambda: next(frames)
+    live_env(env, monkeypatch, ("Computah, open Safari", ""))
+    env.say("Computah, open Safari")
+    assert fake_live.calls == [("show", "open Safari", "", LAUNCHER_ONLY), ("show", "open Safari", "", BOTH),
                                ("finish", "open Safari", 2.0)]
 
 
-def test_live_box_stays_put_at_finish_when_skydives_frame_is_unchanged_or_gone(env, monkeypatch, fake_live):
-    for at_finish in (LAUNCHER_ONLY, None):  # None: AX lost Skydive; the box keeps its spot
-        fake_live.calls.clear()
-        frames = iter([LAUNCHER_ONLY, at_finish])
-        env.sky.frame = lambda: next(frames)
-        live_env(env, monkeypatch, ("Computah, open Safari", ""))
-        env.say("Computah, open Safari")
-        assert fake_live.calls == [("show", "open Safari", "", LAUNCHER_ONLY), ("finish", "open Safari", 2.0)]
+@pytest.mark.parametrize("later", [LAUNCHER_ONLY, None])  # None: AX lost Skydive; the box keeps its spot
+def test_live_box_stays_put_when_skydives_frame_is_unchanged_or_gone(env, monkeypatch, fake_live, later):
+    frames = iter([LAUNCHER_ONLY, later, later])
+    env.sky.frame = lambda: next(frames)
+    live_env(env, monkeypatch, ("Computah, open Safari", ""))
+    env.say("Computah, open Safari")
+    assert fake_live.calls == [("show", "open Safari", "", LAUNCHER_ONLY), ("finish", "open Safari", 2.0)]
+
+
+def test_whisper_box_lands_below_skydive_then_keeps_the_runs_last_spot(env, monkeypatch, fake_live):
+    """T1b-3: Whisper has no previews, so the box isn't up before finish: one read there places the typed text
+    below the launcher and composer (show, then finish at once: the same as finish alone, positioned). A later
+    finish whose read finds no frame is finish alone: the overlay keeps the run's last anchor
+    (test_overlay.py::test_the_last_anchor_is_kept_for_this_run)."""
+    frames = iter([BOTH, None])
+    env.sky.frame = lambda: next(frames)
+    live_env(env, monkeypatch)
+    env.stt.backend = "whisper"
+    env.say("Computah, open Safari")
+    assert FakeLive.made == [] and fake_live.calls == [("show", "open Safari", "", BOTH),
+                                                       ("finish", "open Safari", 2.0)]
+    assert box_top_left(BOTH) == (790.0, 178.0)
+    env.say("Computah, open Notes")
+    assert fake_live.calls[2:] == [("finish", "open Notes", 2.0)]
 
 
 @pytest.mark.parametrize("live", [
