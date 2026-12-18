@@ -1,5 +1,6 @@
 """scripts/build_app.sh: notarization verdicts, the Gatekeeper check and the plan. The script's own functions run
 against stub `xcrun` and `spctl` first on PATH: never the real notarytool, stapler, spctl or the keychain."""
+import hashlib
 import os
 import re
 import subprocess
@@ -231,3 +232,157 @@ def test_guard_stops_the_signed_build_unless_the_launcher_refused(tmp_path, laun
     r, _ = guard(tmp_path, launcher, "Developer ID Application: T")
     assert r.returncode == 1 and "CONTINUED" not in r.stdout
     assert f"build_app: FAILED: {why}" in r.stderr
+
+
+# B2: --quick (signed, never notarized) and reusing Briefcase's create while what decides it is unchanged
+
+HASH = {name: c * 64 for name, c in (("pyproject.toml", "a"), ("uv.lock", "b"), ("parachute/assets/parachute.icns", "c"))}
+INPUTS = "".join(f"{h}  {name}\n" for name, h in HASH.items()) + "briefcase 0.4.8 python 3.12.12\n"
+
+
+def create_why(tmp_path, stamp=INPUTS, inputs=INPUTS, bundle=True, stapled=False, clean="") -> str:
+    """create_why on a fake bundle and stamp: what the build prints after "create: clean (", or "" to reuse."""
+    app = tmp_path / "Parachute.app"
+    if bundle:
+        (app / "Contents").mkdir(parents=True)
+    if stapled:
+        (app / "Contents" / "CodeResources").write_bytes(b"s8ch")  # where stapler puts an app's ticket
+    if stamp is not None:
+        (tmp_path / "create-stamp").write_text(stamp)
+    (tmp_path / "inputs").write_text(inputs)
+    r = run(tmp_path, f'CLEAN="{clean}" APP={app} STAMP={tmp_path}/create-stamp\n'
+                      f'echo "why=[$(create_why "$(cat {tmp_path}/inputs)")]"', "", 0, "create_why")
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "CONTINUED", r.stderr
+    return re.search(r"^why=\[(.*)\]$", r.stdout, re.M).group(1)
+
+
+@pytest.mark.parametrize("change, why", [
+    ({}, ""),  # the stamp matches: reuse
+    ({"clean": "1"}, "--clean"),
+    ({"bundle": False}, "no bundle"),
+    ({"stapled": True}, "the last build was stapled"),
+    ({"stamp": None}, "no stamp"),
+    ({"inputs": INPUTS.replace("a" * 64, "d" * 64)}, "changed: pyproject.toml"),
+    ({"inputs": INPUTS.replace("b" * 64, "e" * 64).replace("c" * 64, "f" * 64)},
+     "changed: uv.lock parachute/assets/parachute.icns"),
+    ({"inputs": INPUTS.replace("0.4.8", "0.4.9")}, "changed: briefcase 0.4.9 python 3.12.12"),
+    ({"inputs": INPUTS.replace("3.12.12", "3.12.13")}, "changed: briefcase 0.4.8 python 3.12.13"),
+    ({"stamp": ""}, f"changed: {' '.join(HASH)} briefcase 0.4.8 python 3.12.12"),
+])
+def test_create_is_reused_only_while_its_stamp_matches_and_the_bundle_is_unstapled(tmp_path, change, why):
+    assert create_why(tmp_path, **change) == why
+
+
+def test_create_inputs_hash_the_config_lock_and_icon_and_ask_briefcase_its_versions(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "parachute" / "assets").mkdir(parents=True)
+    for name in HASH:
+        (repo / name).write_text(name)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "uvx").write_text('#!/bin/sh\nprintf "%s|" "$@" >"$(dirname "$0")/uvx-args"\n'
+                                         'echo "briefcase 0.4.8 python 3.12.12"\n')
+    (tmp_path / "bin" / "uvx").chmod(0o755)
+    r = run(tmp_path, f"cd {repo}\nICON=parachute/assets/parachute.icns\ncreate_inputs", "", 0, "create_inputs")
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()[:-1]
+    want = [f"{hashlib.sha256(name.encode()).hexdigest()}  {name}" for name in HASH]
+    assert lines == [*want, "briefcase 0.4.8 python 3.12.12"]
+    assert (tmp_path / "bin" / "uvx-args").read_text().startswith("--python|3.12|--from|briefcase|python|-c|")
+
+
+def test_the_plan_shows_reuse_and_clean_then_the_same_build_smoke_and_verifies():
+    lines = plan()
+    order = ["create: reuse if build/create-stamp matches, else clean (decided when it runs). Reuse:",
+             "+ uvx --python 3.12 briefcase update macOS --no-input", "Clean:",
+             "+ rm -rf build/create-stamp build/parachute", "+ uvx --python 3.12 briefcase create macOS --no-input",
+             "+ uvx --python 3.12 briefcase build macOS", "+ check: the app verifies (deep, strict)", "+ smoke: ",
+             "+ guard: ", "+ check: the app still verifies after the smoke and guard checks (deep, strict)"]
+    at = [next(i for i, line in enumerate(lines) if line.startswith(step)) for step in order]
+    assert at == sorted(at)
+
+
+def test_clean_always_creates_from_scratch():
+    lines = plan("--clean")
+    assert "create: clean (--clean)" in lines and not any("briefcase update" in line for line in lines)
+    assert "+ uvx --python 3.12 briefcase create macOS --no-input" in lines
+
+
+def version() -> str:
+    return re.search(r'^version = "(.*)"$', (SCRIPT.parent.parent / "pyproject.toml").read_text(), re.M).group(1)
+
+
+def test_a_quick_build_is_signed_and_checked_but_never_notarized_and_never_the_release_dmg():
+    lines = plan("--identity", "Developer ID Application: Test (ABCDE12345)", "--quick")
+    quick, release = f"dist/Parachute-{version()}-quick.dmg", f"dist/Parachute-{version()}.dmg"
+    assert not [line for line in lines if re.search(r"notarytool|stapler|spctl", line)]
+    assert not [line for line in lines if release in line]  # never written, removed or signed
+    assert f"+ hdiutil convert build/parachute-rw.dmg -format ULMO -o {quick}" in lines
+    assert lines[-1] == "quick build: NOT notarized, not for release; the keyboard helper refuses it"
+    order = ["+ check: the app meets the helper's peer requirement", "+ smoke: ", "+ guard: ",
+             "+ check: the app still verifies after the smoke and guard checks (deep, strict)",
+             "Quick, skipped: notarizing and stapling the app",
+             f"+ codesign --force --timestamp --sign Developer ID Application: Test (ABCDE12345) -- {quick}",
+             "+ check: the dmg's signature verifies"]
+    at = [next(i for i, line in enumerate(lines) if line.startswith(step)) for step in order]
+    assert at == sorted(at)
+
+
+def test_quick_needs_an_identity():
+    r = subprocess.run([str(SCRIPT), "--team", "ABCDE12345", "--quick", "--print-plan"], capture_output=True,
+                       text=True, timeout=20)
+    assert r.returncode == 1 and r.stdout == ""
+    assert r.stderr == "build_app: --quick needs --identity: it's a signed test build (an ad hoc build is never " \
+                       "notarized anyway)\n"
+
+
+# B2b: Briefcase's own package never stays in dist/, and never under a dmg's name
+
+
+@pytest.mark.parametrize("args", [(), ("--identity", "Developer ID Application: Test (ABCDE12345)"),
+                                  ("--identity", "Developer ID Application: Test (ABCDE12345)", "--quick")])
+def test_briefcase_packages_a_zip_that_is_removed_right_after_in_every_mode(args):
+    lines, v = plan(*args), version()
+    at = next(i for i, line in enumerate(lines) if "briefcase package macOS" in line)
+    assert "--packaging-format zip" in lines[at]
+    assert lines[at + 1] == f"+ rm -rf dist/Parachute.app dist/Parachute-{v}.app.zip"
+    ours = next(i for i, line in enumerate(lines) if line.startswith("+ rm -rf build/dmg build/parachute-rw.dmg dist/"))
+    assert not [line for line in lines[:ours] if f"dist/Parachute-{v}" in line and ".app.zip" not in line]
+
+
+@pytest.mark.parametrize("dmg", ["Parachute-0.2.0.dmg", "Parachute-0.2.0-quick.dmg"])
+@pytest.mark.parametrize("ours, exit_, kept", [
+    ("", "die 'briefcase package failed'", True),  # before our dmg: an earlier one is left alone
+    ("writing", "die 'notarizing the dmg failed'", False),  # ours, half-checked: removed
+    ("checked", "exit 0", True),  # every check passed
+])
+def test_any_exit_removes_briefcase_s_package_and_a_half_checked_dmg_only(tmp_path, dmg, ours, exit_, kept):
+    dist = tmp_path / "dist"
+    (dist / "Parachute.app" / "Contents").mkdir(parents=True)
+    (dist / "Parachute-0.2.0.app.zip").write_text("briefcase")
+    (dist / "Parachute-0.2.0.dmg").write_text("an earlier release")  # a quick build never touches it
+    (dist / dmg).write_text("this build's")
+    r = run(tmp_path, f"cd {tmp_path}\nNAME=Parachute VERSION=0.2.0 DMG=dist/{dmg} OURS='{ours}'\n"
+                      f"trap on_exit EXIT\n{exit_}", "", 0, "on_exit")
+    assert "CONTINUED" not in r.stdout and r.returncode == (0 if exit_ == "exit 0" else 1)
+    left = sorted(p.name for p in dist.iterdir())
+    assert left == sorted({"Parachute-0.2.0.dmg", dmg} - (set() if kept else {dmg}))  # never Briefcase's
+
+
+def test_the_exit_trap_is_set_for_real_builds_only():
+    text = SCRIPT.read_text()
+    assert '[ -n "$PLAN" ] || {\n  trap on_exit EXIT\n  trap \'exit 1\' INT TERM HUP\n}' in text
+
+
+# B2c: only a full (notarized) build writes the release name; ad hoc and quick builds have their own
+
+IDENTITY = ("--identity", "Developer ID Application: Test (ABCDE12345)")
+
+
+@pytest.mark.parametrize("args, suffix", [((), "-adhoc"), (IDENTITY, ""), ((*IDENTITY, "--quick"), "-quick")])
+def test_each_mode_names_only_its_own_dmg(args, suffix):
+    names = set(re.findall(r"dist/Parachute-[^ ]*?\.dmg", "\n".join(plan(*args))))
+    assert names == {f"dist/Parachute-{version()}{suffix}.dmg"}
+
+
+def test_an_ad_hoc_build_ends_by_saying_it_is_not_for_release():
+    assert plan()[-1] == "adhoc build: NOT signed for distribution, not for release; it won't launch"
