@@ -5,7 +5,7 @@ No text is ever logged here, debug or not: only event names.
 place() and newest() are pure and tested; the panel is built on first use, never in tests."""
 from AppKit import (NSAnimationContext, NSAttributedString, NSBackingStoreBuffered, NSColor, NSFont,
                     NSFontAttributeName, NSForegroundColorAttributeName, NSMakeRect, NSMutableAttributedString,
-                    NSPanel, NSScreen, NSStatusWindowLevel, NSTextField, NSVisualEffectBlendingModeBehindWindow,
+                    NSPanel, NSScreen, NSTextField, NSVisualEffectBlendingModeBehindWindow,
                     NSVisualEffectMaterialHUDWindow, NSVisualEffectStateActive, NSVisualEffectView,
                     NSWindowCollectionBehaviorCanJoinAllSpaces, NSWindowCollectionBehaviorFullScreenAuxiliary,
                     NSWindowCollectionBehaviorIgnoresCycle, NSWindowCollectionBehaviorStationary,
@@ -15,6 +15,7 @@ from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSThread, NSTi
 GAP = 8.0  # points between Skydive's window (or the menu bar) and the box
 WIDTH, PAD_X, PAD_Y, LINES, FONT = 460.0, 16.0, 10.0, 3, 15.0  # the widest box, its padding, at most 3 lines
 FADE_S = 0.3
+LEVEL = 107  # just above Skydive's highest observed window layer (106, its answer), so the box stays on top of it
 FLAGS = {  # every panel setting that keeps it out of the way; tested one by one
     "styleMask": NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
     "ignoresMouseEvents": True,
@@ -22,8 +23,7 @@ FLAGS = {  # every panel setting that keeps it out of the way; tested one by one
     "becomesKeyOnlyIfNeeded": True,
     "collectionBehavior": (NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary
                            | NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle),
-    # above normal and floating windows (other apps' palettes can't cover it), below menus and alerts
-    "level": NSStatusWindowLevel,
+    "level": LEVEL,
 }
 
 

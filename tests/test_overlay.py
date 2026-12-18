@@ -181,8 +181,13 @@ def test_the_panel_never_takes_focus_or_the_mouse():
     assert panel.collectionBehavior() == (
         AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
         | AppKit.NSWindowCollectionBehaviorStationary | AppKit.NSWindowCollectionBehaviorIgnoresCycle)
-    assert panel.level() == AppKit.NSStatusWindowLevel > AppKit.NSFloatingWindowLevel
+    assert panel.level() == f["level"] == overlay.LEVEL
     assert not panel.isVisible()
+
+
+def test_the_box_sits_just_above_skydives_answer_layer():
+    assert overlay.FLAGS["level"] == overlay.LEVEL == 107 and overlay.LEVEL > 106  # Skydive's highest layer: 106
+    assert AppKit.NSPopUpMenuWindowLevel < overlay.LEVEL < AppKit.NSScreenSaverWindowLevel
 
 
 def test_nothing_activates_parachute(box, monkeypatch):
