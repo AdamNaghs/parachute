@@ -23,8 +23,9 @@ ICON = Path(__file__).parent / "assets" / "parachute.svg"
 DEBUG_LABEL = "Debug logging (records what you say)"
 DEBUG_LOG = {True: "parachute: debug logging on (the log now records what you say)",
              False: "parachute: debug logging off"}  # constants: never any user text
-DELIVERY = {"voice": ("Voice", "Skydive hears your command. No install."),
-            "text": ("Typed", "Parachute types it. Needs the keyboard helper."),
+DELIVERY = {"voice": ("Voice", "Skydive hears you after the chime. No install needed. Can be instant with the keyboard "
+                      "helper."),
+            "text": ("Typed", "Parachute transcribes and types every command. Needs the keyboard helper."),
             "unsigned": ("Typed", "Parachute types it. Needs a signed build.")}  # disabled: no helper to install
 MODELS = {  # every speech-model text, menu and Settings, in the order shown; the menu label before " (" is the short name
     "mlx-community/parakeet-tdt-0.6b-v3": {

@@ -67,7 +67,7 @@ def test_values_for_the_defaults(tmp_path):
         "skydive.done_grace_s": 1, "skydive.reply_linger_s": 2, "wake.word": "computah"}
     assert v["wake.aliases"] == Config().wake.aliases and v["wake.stop_phrases"] == Config().wake.stop_phrases
     assert v["stt.initial_prompt"] == ["Skydive", "Safari", "Brave", "Finder", "Slack", "Gmail"]
-    assert v["delivery_note"].startswith("Say “Computah”, wait for the chime, then speak.")
+    assert v["delivery_note"].startswith("Say “Computah”, wait for the chime, then speak:")
     assert (v["language_note"], v["helper"]) == ("", "Not installed")
 
 
@@ -76,13 +76,35 @@ def test_no_settings_text_names_a_wake_word_but_the_running_one(tmp_path):
     cfg.wake.word = "jarvis"
     v = sw.values(cfg, {"state": "idle"}, fake_setup(), report(tmp_path), supports_language=False)
     assert v["delivery_note"].startswith("Say “Jarvis”, wait for the chime")
-    texts = [sw.DELIVERY_NOTE, *sw.RESET, *sw.RESET_RESTART, *(label for o in sw.OPTIONS.values() for _, label in o),
+    texts = [*sw.DELIVERY_NOTE.values(), *sw.RESET, *sw.RESET_RESTART, *(label for o in sw.OPTIONS.values() for _, label in o),
              *(t for tab, _, groups in sw.TABS for title, rows in groups for t in (tab, title) if t),
              *(t for _, key, label, note in sw.rows() for t in (label, note) if t),
              *(t for _, key, _, _ in sw.rows() if not isinstance(key, str) for _, t in key),
              *(str(t) for model in menubar.MODELS.values() for t in model.values() if t),
              *(t for x in v.values() for t in (x if isinstance(x, list) else [x]) if isinstance(t, str))]
     assert not [t for t in texts if "computah" in t.casefold()]
+
+
+VOICE = ("Say “Jarvis”, wait for the chime, then speak: Skydive hears you, and Parachute mutes it the moment you "
+         "stop. Say it in one breath (“Jarvis, open Safari”) and Parachute types it instead, if the keyboard helper "
+         "is installed.")
+TYPED = ("Parachute hears your command, transcribes it on your Mac and types it into Skydive, so Skydive never listens "
+         "and bills a few seconds less. Commands are sent as one line of plain text. Needs the keyboard helper.")
+BUSY_ON = " While Skydive works, its microphone stays on, so just talk to add to the task."
+LISTEN = " If you want Skydive to hear you during the task, repeat the wake word and Parachute will unmute Skydive."
+QUEUE = " If you say the wake word during a task, Parachute sends your command when the task is done."
+
+
+@pytest.mark.parametrize("delivery, mic, busy_wake, note", [
+    ("voice", "on", "listen", VOICE + BUSY_ON), ("voice", "off", "listen", VOICE + LISTEN),
+    ("voice", "off", "queue", VOICE + QUEUE), ("text", "on", "queue", TYPED + BUSY_ON),
+    ("text", "off", "listen", TYPED + LISTEN), ("text", "off", "queue", TYPED + QUEUE)])
+def test_the_delivery_note_follows_the_mode_and_what_happens_while_skydive_works(tmp_path, delivery, mic, busy_wake,
+                                                                                note):
+    cfg = Config()
+    cfg.wake.word, cfg.skydive.delivery, cfg.skydive.mic_while_busy, cfg.skydive.busy_wake = (
+        "jarvis", delivery, mic, busy_wake)
+    assert sw.values(cfg, {"state": "idle"}, fake_setup(), report(tmp_path))["delivery_note"] == note
 
 
 def test_values_follow_the_settings_and_grey_out_what_doesnt_apply(tmp_path):
@@ -96,7 +118,7 @@ def test_values_follow_the_settings_and_grey_out_what_doesnt_apply(tmp_path):
     assert v["stt.language"] == 1
     assert v["language_note"] == "Parakeet picks the language by itself (English and 24 European languages)"
     assert v["disabled"] == {"login", "stt.language", "skydive.busy_wake", "skydive.delivery=text"}
-    assert v["delivery_note"].startswith("Say “Hey mac”") and v["helper"] == "Installed"
+    assert v["delivery_note"] == TYPED + BUSY_ON and v["helper"] == "Installed"  # Typed, mic on while busy
 
 
 @pytest.mark.parametrize("state, text", [

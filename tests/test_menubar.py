@@ -488,10 +488,11 @@ def test_the_delivery_check_mark_follows_the_setting(tmp_path):
 
 def test_typed_needs_a_signed_build():
     assert menubar.typed_item(SimpleNamespace(team="ABCDE12345")) == (
-        ("Typed", "Parachute types it. Needs the keyboard helper."), True)
+        ("Typed", "Parachute transcribes and types every command. Needs the keyboard helper."), True)
     assert menubar.typed_item(SimpleNamespace(team=None)) == (("Typed", "Parachute types it. Needs a signed build."),
                                                              False)
-    assert menubar.DELIVERY["voice"] == ("Voice", "Skydive hears your command. No install.")
+    assert menubar.DELIVERY["voice"] == (
+        "Voice", "Skydive hears you after the chime. No install needed. Can be instant with the keyboard helper.")
 
 
 def typed_setup(helper, check_helper=True, job=None):

@@ -28,8 +28,18 @@ OPTIONS = {  # popup and segment choices: (setting value, label)
     "skydive.busy_wake": (("listen", "Turn on its mic (listen)"), ("queue", "Queue my command")),
     **{key: tuple((v, f"{v:g} s") for v in values) for key, values in settings.TIMINGS.items()},
 }
-DELIVERY_NOTE = ("Say “{word}”, wait for the chime, then speak. Skydive hears you directly and Parachute mutes it the "
-                 "moment you stop. Typed needs the keyboard helper and bills a few seconds less.")
+DELIVERY_NOTE = {  # General's Delivery note: the selected mode's text, then one sentence for while Skydive works
+    "voice": "Say “{word}”, wait for the chime, then speak: Skydive hears you, and Parachute mutes it the moment you "
+             "stop. Say it in one breath (“{word}, open Safari”) and Parachute types it instead, if the keyboard "
+             "helper is installed.",
+    "text": "Parachute hears your command, transcribes it on your Mac and types it into Skydive, so Skydive never "
+            "listens and bills a few seconds less. Commands are sent as one line of plain text. Needs the keyboard "
+            "helper.",
+    "on": "While Skydive works, its microphone stays on, so just talk to add to the task.",  # skydive.mic_while_busy
+    "listen": "If you want Skydive to hear you during the task, repeat the wake word and Parachute will unmute "
+              "Skydive.",  # skydive.busy_wake (mic_while_busy off)
+    "queue": "If you say the wake word during a task, Parachute sends your command when the task is done.",
+}
 RESET = ("Reset all settings?", "Parachute forgets every change made in Settings and its menu and goes back to "
          "config.toml, which stays as it is.", "Reset")
 RESET_RESTART = ("Restart Parachute?", "The wake word and speech model from config.toml take effect after a restart.")
@@ -122,6 +132,13 @@ def helper_status(setup) -> str:
     return "Not installed" if setup.team else "Not installed (needs a signed build)"
 
 
+def delivery_note(cfg) -> str:
+    """General's Delivery note for the selected mode, the running wake word and what happens while Skydive works."""
+    word, sky = cfg.wake.word.strip(), cfg.skydive
+    busy = "on" if sky.mic_while_busy == "on" else "listen" if sky.busy_wake == "listen" else "queue"
+    return f"{DELIVERY_NOTE[sky.delivery].format(word=word[:1].upper() + word[1:])} {DELIVERY_NOTE[busy]}"
+
+
 def helper_button(shown: dict) -> str | None:
     """Advanced's Keyboard helper row: the one button setup.view() offers, none while it installs or uninstalls."""
     if shown.get("installing") or shown.get("uninstalling"):
@@ -160,13 +177,12 @@ def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True, 
             out[key] = (value in (True, "on") if kind == "switch" else
                         options.index(value) if value in options else -1 if options else value)
     shown = setup.view()
-    word = cfg.wake.word.strip()
     return {**out,
             "login": setup.login == LOGIN_ENABLED,
             "paused": status["state"] == "paused",
             "stt.initial_prompt": prompt_words(cfg.stt.initial_prompt),
             **({} if supports_language else {"stt.language": 1}),  # Parakeet: always "Automatic"
-            "delivery_note": DELIVERY_NOTE.format(word=word[:1].upper() + word[1:]),
+            "delivery_note": delivery_note(cfg),
             "language_note": "" if supports_language else (menubar.MODELS.get(cfg.stt.model, {}).get("language") or ""),
             "week": week_bars(rep),
             "usage": allowance(status.get("usage"), now),
@@ -566,7 +582,7 @@ class _Window:
                 c.invalidateIntrinsicContentSize()
             if kind in ("switch", "popup"):
                 c.setEnabled_(key not in off)
-        if texts and self.window:  # new tokens: the tab may be taller or shorter now
+        if self.window:  # new tokens, another Delivery note: the tab may be taller or shorter now
             _fit(self.window.contentViewController(), False)
 
 
