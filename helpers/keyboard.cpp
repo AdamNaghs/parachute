@@ -1,5 +1,5 @@
 // parachute-keyboard: root daemon that types through Karabiner's DriverKit virtual HID keyboard.
-// Skydive's composer only reads hardware-level keys (docs/PLAN.md section 2), so parachute asks this helper to type.
+// Skydive's composer only reads hardware-level keys (docs/DEVELOPMENT.md, Skydive facts), so parachute asks this helper to type.
 //
 //   parachute-keyboard --uid N [--socket PATH] [--key-delay-ms N]   daemon (root); serves only uid N on PATH (0600)
 //   parachute-keyboard --map TEXT [--key-delay-ms N]   print the reports TEXT would send; no root

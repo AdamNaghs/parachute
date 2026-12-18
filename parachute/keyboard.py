@@ -1,6 +1,6 @@
 """Client for parachute's virtual-keyboard helper (root, Karabiner DriverKit virtual HID; see helpers/keyboard.cpp).
 
-Skydive's composer ignores synthetic CGEvents; only hardware-level key reports reach it (PLAN section 2).
+Skydive's composer ignores synthetic CGEvents; only hardware-level key reports reach it (docs/DEVELOPMENT.md, Skydive facts).
 Protocol: one request line per Unix-socket connection, one reply line back:
     PING -> OK ready | ERR <reason>
     TYPE <printable ASCII, max 500> -> OK | ERR unsupported_char <hex>

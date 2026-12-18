@@ -1,168 +1,137 @@
-# Parachute
+<p align="center"><img src="docs/assets/icon.png" width="128" alt="Parachute icon"></p>
 
-A local wake-word gate for OpenAI Skydive, the voice computer-control mode in the ChatGPT macOS app.
+<h1 align="center">Parachute</h1>
+
+<p align="center">A wake word for OpenAI Skydive. Skydive stays off until you call it, so it only uses your allowance while it's working for you.</p>
 
 Parachute is an independent project. It is not affiliated with or endorsed by OpenAI; Skydive and ChatGPT are OpenAI products.
 
-## What it saves, and why
+## Why
 
-Skydive bills your ChatGPT/Codex allowance by the second whenever it is **listening or acting**, and listening counts even while you say nothing. Typing a request also starts usage, but only for the time it takes Skydive to act on it. So most of the waste is Skydive listening while you're silent.
+Skydive bills your ChatGPT/Codex allowance by the second whenever it is **listening or acting**, and listening counts even while you say nothing. Leave it open between tasks and the allowance drains while you're silent.
 
-Parachute keeps Skydive off and listens on your Mac for the wake word **"Computah"**. Nothing billable happens until it hears the wake word. Then it:
+Parachute sits in the menu bar and listens on your Mac for **"Computah"**. Listening for the wake word happens entirely on your Mac and costs nothing. When it hears the wake word, it:
 
-1. records your command and transcribes it on-device with Whisper,
-2. opens Skydive, switches it to **Typing** (so Skydive never listens) and types the command,
-3. ends the session (minimizes or quits Skydive) when you say "Computah, stop" or after 20 s without a new command.
+1. opens Skydive and turns on its microphone, then plays a chime;
+2. lets Skydive hear your command, and mutes it the moment you stop talking;
+3. hides Skydive a few seconds after the task ends (longer if Skydive left an answer on screen for you to read).
 
-A **guard** also watches Skydive's microphone through CoreAudio. If Skydive is listening and you've been silent for 15 s, even in a session you opened by hand, Parachute switches it to Typing. If you tell Skydive "stop listening" yourself, Parachute logs it as `self_mute` and leaves it alone.
-
-The wake word, transcription and guard all run on-device: sherpa-onnx for the wake word, Whisper large-v3-turbo (mlx-whisper) for speech-to-text. No API keys, and none of your ChatGPT usage.
+A **guard** also mutes Skydive whenever it's listening while idle and you've been silent for 15 seconds, even in a session you opened by hand.
 
 ## Requirements
 
-- macOS 26+ on Apple Silicon, with Skydive (ChatGPT for macOS)
-- Your administrator password once, to install the keyboard helper
+- A Mac with Apple silicon, with Skydive installed. Parachute itself needs macOS 14.2 or later.
+- About 3 GB of free disk space for the speech model, which downloads on first launch.
+- Your administrator password, only if you install the optional [keyboard helper](#keyboard-helper-optional).
 
 ## Install
 
-1. Download `Parachute-<version>.dmg` from [Releases](https://github.com/AdamNaghs/parachute/releases), open it and drag **Parachute** to **Applications**. It must run from `/Applications`: the keyboard helper only types for that copy.
-2. Open Parachute. A parachute icon appears in the menu bar, and **Set up Parachute** lists what's still missing. Click **Set Up** and Parachute asks for each in turn:
-   - **Microphone**: allow it when macOS asks, so Parachute can hear the wake word.
-   - **Accessibility**: macOS's prompt opens System Settings; turn on Parachute. It lets Parachute open Skydive and press its buttons.
-   - **Keyboard helper**: enter your administrator password (see [Keyboard helper](#keyboard-helper)). If macOS then needs you to allow the driver, Parachute opens System Settings at Login Items & Extensions: under **Driver Extensions**, turn on **Karabiner-DriverKit-VirtualHIDDevice**. Parachute finishes the install by itself and asks for your password once more.
-   - **Open Parachute when you log in**: leave it ticked to start Parachute with your Mac.
-3. **Parachute is ready** appears. Say "Computah, open Safari".
-
-Choose **Later** to skip setup for now; it comes back on the next launch. While something is missing, the menu has the same items: **Allow Accessibility…**, **Allow Microphone…** and **Install keyboard helper…**. **Open at login** is always there.
-
-The Whisper model (about 1.5 GB) downloads the first time Parachute transcribes a command.
+1. Download `Parachute-<version>.dmg` from [Releases](https://github.com/AdamNaghs/parachute/releases), open it and drag **Parachute** to **Applications**.
+2. Open Parachute. A parachute appears in the menu bar, and the **Welcome to Parachute** window lists what it needs. Each row ticks itself off as you allow it:
+   - **Microphone**, to hear the wake word. Audio never leaves your Mac.
+   - **Accessibility**, to open Skydive and press its buttons. Click **Allow…**, turn on Parachute in System Settings, and Parachute restarts itself.
+   - **Keyboard helper** (optional), see [below](#keyboard-helper-optional).
+   - **Open at login**, on by default.
+3. Click **Done**. **Later** closes the window; **Finish Setup…** in the menu brings it back.
+4. Wait for the menu to change from "Downloading speech model…" to **Listening for "computah"**. The default model is about 2.5 GB.
 
 ## Use it
 
-Say "Computah, open Safari and go to apple.com". To end the session, say "Computah, stop" (or "cancel", "never mind", "that's all", "done"). Saying "Computah" alone plays a chime, and your next sentence is the command.
+Say **"Computah"**, wait for the chime, then say your command: "open Safari and go to apple.com". Skydive hears you directly and starts working.
 
-## Menu bar
+- **Stop:** "Computah, stop" (or cancel, never mind, that's all, done) stops the task and hides Skydive.
+- **While Skydive works:** say "Computah" to turn its microphone back on and add to the task. In Settings you can make it queue your command until the task ends instead, or keep the microphone on for the whole task.
+- **In one breath:** "Computah, open Safari" without waiting for the chime works if the keyboard helper is installed (Parachute types it). Otherwise Parachute chimes and asks you to say the command again.
 
-The icon dims while Parachute is paused or stopped. The menu shows:
+### Voice or Typed
 
-- what Parachute is doing: listening for the wake word, Skydive session open, Skydive working, paused, setup needed, or the last error. If its listener stops (for example after a microphone error), the menu says "Stopped" until you choose **Restart Parachute**;
-- for today and the last 7 days: commands sent, minutes of Skydive usage Parachute saved, and minutes Skydive was billed (including listening outside Parachute, for example when you open Skydive by hand).
+**Settings → General → Delivery** chooses how your command reaches Skydive:
 
-What you can change there:
+| | Voice (default) | Typed |
+|---|---|---|
+| How | Skydive hears you after the chime | Parachute transcribes your command and types it into Skydive |
+| Needs | nothing extra | the keyboard helper |
+| Billing | a few seconds of listening per command | a few seconds less |
 
-- **Pause listening**: Parachute ignores the wake word, including "Computah, stop", until you resume. A session that's already open still closes when Skydive is done, and the guard still mutes a forgotten Skydive mic. The pause is remembered across restarts.
-- **Wake word**: the wake word and its aliases (other spellings that also wake Parachute), and the stop phrases. If you change the word but leave the aliases as they were, the old aliases are cleared. Parachute checks that it can listen for every word before it saves. A new wake word or aliases restart Parachute; stop phrases apply at once.
-- **While Skydive works**: `mic_while_busy` and `busy_wake` (see below).
-- **Timing**: the pause that ends a command, how long to wait for a command after the wake word alone, how soon Skydive hides after a task, and how long answers stay on screen.
-- **Speech recognition**: English or automatic language detection, words Whisper should spell right (Parachute adds the wake word to these by itself), and `app_vocab`.
-- Prewarm, the listening guard, **Open at login**, **Edit config.toml…** for everything else, **Show log**, **Uninstall keyboard helper…**, **Restart Parachute** and **Quit Parachute**. Quit and Restart first end an open session the usual way (mute, then hide, unless Skydive is busy).
+### Speech model
 
-Parachute keeps its files in `~/.parachute`: `config.toml` (created by **Edit config.toml…**), `settings.json`, `ledger.jsonl` and `parachute.log`. Menu changes are saved to `settings.json` and applied over `config.toml`, which Parachute never rewrites. A setting in settings.json wins over the same setting in config.toml; delete its key (or the whole file) to go back to config.toml. Everything except the wake word and aliases applies at once. A bad value is ignored with a log line; a wake word that Parachute can't listen for falls back to the one in config.toml.
+Parachute uses a speech model on your Mac to confirm the wake word (and, in Typed mode, to transcribe your command). Choose it under **Speech Model** in the menu or **Settings → Speech**; switching restarts Parachute and downloads the new model the first time.
+
+| | Parakeet v3 (default) | Whisper large-v3-turbo |
+|---|---|---|
+| Speed | about 3× faster | |
+| Accuracy | good; weaker with strong accents | most accurate |
+| Languages | English and 24 European languages | 99 languages |
+| Download / memory | 2.5 GB / 1 GB | 1.6 GB / 1.8 GB |
+
+## Menu and Settings
+
+The menu shows what Parachute is doing, and how many commands you sent, minutes of Skydive usage it saved and minutes Skydive was billed, today and over the last 7 days. From there: **Pause Listening**, **Delivery**, **Speech Model**, **Settings…** (⌘,), **Show Log**, **Restart Parachute** and **Quit Parachute**.
+
+**Settings** has five tabs:
+
+- **General:** open at login, pause, delivery, and this week's usage.
+- **Wake Word:** the wake word, other spellings to accept, stop phrases, how long to wait for a command after the chime, and the pause that ends a command.
+- **Speech:** the speech model, language, words it should spell right (names like Xcode or Nimbalyst), and whether to learn your installed apps' names.
+- **Skydive:** the microphone while Skydive works, how soon Skydive hides after a task, how long answers stay on screen, opening Skydive early, and the guard.
+- **Advanced:** the keyboard helper, debug logging, the log and config file, and reset.
+
+Settings apply at once, except the wake word and speech model, which restart Parachute.
+
+### Changing the wake word
+
+**Settings → Wake Word**: type a new word, add other spellings the speech model might hear for it under **Also accept**, then **Save and Restart**. No training needed. A made-up word with no common-English look-alike triggers less reliably, so give it a few spellings; most of "computah"'s reliability comes from its spellings "computer" and "compute".
 
 ## Recommended Skydive settings
 
-In Skydive's settings:
+In Skydive's own settings:
 
-- **Model speed: Default.** Fastest costs about 10x as much per minute (about 500 credits a minute, against 50 at Default).
-- **Action speed: try Fast.** Shorter tasks mean fewer billed seconds. Switch back if it starts making mistakes.
-- **Custom instructions** (Skydive settings → Custom instructions → Edit), paste exactly:
+- **Model speed: Default.** Fastest costs about 10× as much per minute.
+- **Action speed: try Fast.** Shorter tasks bill fewer seconds; switch back if it makes mistakes.
+- **Custom instructions:** "When you've finished a task, stop listening. I'll wake you when I need you again."
 
-  > When you've finished a task, stop listening. I'll wake you when I need you again.
+## Keyboard helper (optional)
 
-Four Parachute options in `config.toml` (all four are also in the menu bar):
+Skydive only accepts keystrokes from a real keyboard, so to type a command Parachute uses a virtual keyboard: Karabiner's DriverKit virtual HID device, driven by a small helper that runs as root. You need it for **Typed** delivery and for one-breath commands; Voice works without it.
 
-- `mic_while_busy` (`[skydive]`): whether Skydive's microphone is on while it works on a task.
-  - `"off"` (default): Skydive can't hear you while it works. Say "Computah" to add to the task; `busy_wake` decides what happens next.
-  - `"on"`: Parachute turns Skydive's microphone on once the task starts, so you can just talk to add to it, and turns it off when the task ends. Skydive hears everything said near the Mac during the task, and listening may use extra Skydive usage.
-- `busy_wake` (`[skydive]`): what "Computah" does while Skydive is still working on a task.
-  - `"listen"` (default) turns on Skydive's microphone, so you can add to the task out loud. "Computah, stop" still stops it.
-  - `"queue"` holds your command and sends it as soon as the task finishes.
-- `prewarm` (`[skydive]`): opens Skydive in Typing mode while Whisper transcribes, so the command is sent sooner. It is off by default because a false wake-word trigger would also open Skydive; Parachute closes it again and logs `prewarm_wasted`, which the usage report counts. It is safe to enable after the calibration step below.
-- `app_vocab` (`[stt]`, off by default): adds the names of the apps in `/Applications` and `~/Applications` to Whisper's prompt, so it can spell unusual app names. On the built-in accent test it raised the word error rate from 1.5% to 4.1% (Whisper copies the list's Title Case and runs words together, e.g. "OpenSafari"), so turn it on only if Whisper keeps mishearing one of your apps.
+Install it from the setup window or **Settings → Advanced**. It asks for your administrator password, and macOS may ask you to allow the driver under **System Settings → General → Login Items & Extensions → Driver Extensions**. Two items appear under **Allow in the Background**, "Fumihiko Takayama" (Karabiner's developer) and "parachute-keyboard"; both must stay on.
 
-## Changing the wake word
+The helper only types for the signed, notarized copy of Parachute in `/Applications`; no other program can make it type. It types only plain characters, Return, Backspace and paste, and never logs what it types. Parachute pastes most of the command through the clipboard and then puts your clipboard back, and presses Return only if Skydive's text box holds exactly your command. Details in [SECURITY.md](docs/SECURITY.md).
 
-In the menu bar (**Wake word ▸**), or in `config.toml`: set `word` under `[wake]` and restart. No training is needed:
+**Uninstall…** in Settings → Advanced removes the helper and, if Parachute installed them, the driver and its keyboard-type entry. It never touches Karabiner-Elements.
 
-```toml
-[wake]
-word = "jarvis"
-aliases = []
-```
+## Privacy
 
-Most of the recall for "computah" comes from its common-English aliases "computer" and "compute". The spotter matches the word's own spelling only about 7% of the time, and Whisper usually writes it as "Computer". A custom word with no common-English look-alike may trigger less reliably, so give it `aliases` (other ways to spell it). `boost` and `threshold` tune how easily the spotter fires.
+- Wake-word listening, speech recognition and the guard all run on your Mac. Parachute sends no audio, text or usage data anywhere.
+- It connects to the internet only to download the speech model from Hugging Face (and check it for updates), and to download Karabiner's driver from GitHub if you install the keyboard helper.
+- Its files are in `~/.parachute`: `settings.json` (your Settings), `config.toml` (only if you open **Edit config.toml…**), `parachute.log`, and `ledger.jsonl`, the usage history behind the menu's numbers. The ledger stores the text of each command Parachute transcribed and of rejected wake words, on your Mac only.
+- **Debug logging** (Settings → Advanced) also writes what the speech model heard to the log. It's off by default; turn it off again when you're done.
 
-## Calibration: does an idle Skydive bill?
+## Troubleshooting
 
-It isn't known yet whether Skydive bills while it is open or minimized in Typing mode with no task. Check once:
+- **Nothing happens after allowing Accessibility:** Parachute restarts itself once you allow it. If the menu still says setup is needed, choose **Restart Parachute**.
+- **The wake word isn't heard, or fires by mistake:** add spellings under **Also accept**, or try the other speech model. **Debug logging** shows what the model heard and why each wake was accepted or rejected.
+- **The old icon still shows after an update:** macOS caches app icons; it updates after you log out and back in.
 
-1. Open Skydive, switch it to Typing (Command+D) and give it no task.
-2. Leave it idle for 10 minutes while you watch the ChatGPT usage meter.
-3. If the meter doesn't move, set `end_action = "minimize"` under `[skydive]` (fastest to reopen). If it moves, use `minimize_verified` (the default: minimizes, then checks the mic is off and escalates if not) or `quit`.
+## Uninstall
 
-## Keyboard helper
+1. If you installed the keyboard helper: **Settings → Advanced → Uninstall…**.
+2. Turn off **Open at login** (Settings → General), then quit Parachute and drag it from Applications to the Trash.
+3. Optionally delete `~/.parachute`, and the speech models in `~/.cache/huggingface/hub` (`models--mlx-community--parakeet-tdt-0.6b-v3`, `models--mlx-community--whisper-large-v3-turbo`).
+4. Remove Parachute from **System Settings → Privacy & Security → Accessibility** and **Microphone**.
 
-Skydive only accepts keystrokes that come from a keyboard, so Parachute types your command through a virtual keyboard: Karabiner's DriverKit virtual HID device, driven by a small root helper (`helpers/keyboard.cpp`). Installing it (from setup, or **Install keyboard helper…**):
+## More
 
-1. installs Karabiner-DriverKit-VirtualHIDDevice 9.0.0, downloaded from GitHub and checked against a fixed checksum. It skips this if the driver or Karabiner-Elements is already there.
-2. activates the driver. macOS may ask you to allow it under **System Settings > General > Login Items & Extensions > Driver Extensions**.
-3. copies the helper from Parachute.app to `/Library/Application Support/parachute/`, owned by root.
-4. registers the virtual keyboard as a US (ANSI) keyboard, so macOS doesn't open Keyboard Setup Assistant every time it appears.
-5. starts the helper, plus Karabiner's background service if Karabiner-Elements isn't installed, as LaunchDaemons (`io.github.adamnaghs.parachute.*`).
-6. checks that the helper answers.
+- [SECURITY.md](docs/SECURITY.md): permissions, the keyboard helper's trust model, and known limits.
+- [DEVELOPMENT.md](docs/DEVELOPMENT.md): running from source, tests, building the app, and how Parachute drives Skydive.
 
-macOS lists two new items under System Settings > General > Login Items & Extensions > Allow in the Background:
+## Credits
 
-- **Fumihiko Takayama**: Karabiner's developer, who signed its background service.
-- **parachute-keyboard**: the helper.
-
-Both must stay on for typing to work. **Uninstall keyboard helper…** in the menu removes the helper, its background items, and the driver and keyboard-type entry if Parachute added them (macOS asks you to approve removing the driver). It never touches Karabiner-Elements.
-
-How Parachute uses it:
-
-- Commands are converted to plain ASCII on one line first: accents stripped, smart quotes straightened, emoji dropped.
-- Parachute types the first character and checks that it landed in Skydive's text box before typing the rest. It presses Enter only if the box then holds exactly your command.
-- If anything lands elsewhere, Parachute deletes the stray character and doesn't submit.
-- Keep the **ABC / U.S.** input source. On other layouts the typed text won't match, so nothing is submitted.
-
-**Who can use it.** The helper only takes commands from Parachute: the copy at `/Applications/Parachute.app`, signed by its developer and notarized by Apple. It checks the caller's code signature on every connection, so no other program, even one running as you, can make it type. It types only printable characters, Return, Backspace and Command-V (paste), and never logs what it types; its log is `/Library/Logs/parachute-keyboard.log`.
-
-That doesn't close every gap: a program running as you could still try to steer what Parachute hears, for example through a fake microphone or by swapping the Whisper model in your user folder. Parachute still only ever submits to Skydive, flattens the text to one line, and presses Enter only if Skydive's text box holds exactly that text. That's about the same reach such a program would have by playing audio to Skydive directly.
-
-## Usage report
-
-Every event goes to `~/.parachute/ledger.jsonl`, and the menu shows the totals. From a source checkout, `uv run parachute report` prints, for today and the last 7 days: sessions, minutes Skydive was open, minutes Skydive was listening (inside and outside Parachute's sessions), guard interventions, false triggers, and prewarms that were wasted (Skydive opened for a false trigger).
-
-## Running from source
-
-Source runs can't type into Skydive: the keyboard helper only answers the signed app. They're for development, with `--dry-run`, which prints Skydive actions instead of doing them. You need [uv](https://docs.astral.sh/uv/), the Xcode command line tools, and Microphone permission for the terminal app you run it from.
-
-```sh
-git clone https://github.com/AdamNaghs/parachute && cd parachute
-# On a network share (SMB), keep the virtualenv on local disk first:
-#   mkdir -p ~/.venvs/parachute && ln -s ~/.venvs/parachute .venv
-uv sync
-scripts/fetch_models.sh        # wake-word and VAD models into parachute/models/
-scripts/build_helpers.sh       # builds helpers/bin/micwatch (reads which apps use the mic)
-cp parachute/config.example.toml config.toml
-
-uv run parachute --dry-run                 # listen on the mic, print Skydive actions
-uv run parachute --dry-run --wav clip.wav  # same, from a 16 kHz WAV file
-uv run parachute app --dry-run             # same, with the menu bar item
-uv run parachute report                    # the usage report
-```
-
-To build your own signed app, you need an Apple Developer ID Application certificate and a notarytool keychain profile named `briefcase-macOS-<TEAMID>`:
-
-```sh
-scripts/build_app.sh --team TEAMID --identity "Developer ID Application: Your Name (TEAMID)"
-```
-
-The keyboard helper is compiled for your Team ID, so it only types for your build.
-
-## How it works
-
-See [docs/PLAN.md](docs/PLAN.md) for the verified Skydive facts, the architecture and the task specs.
+- Parachute icon: [Phosphor Icons](https://phosphoricons.com) (MIT).
+- Parakeet TDT 0.6B v3 (the default speech model, downloaded on first launch) is © NVIDIA, licensed [CC BY 4.0](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3); MLX conversion by mlx-community; [parakeet-mlx](https://github.com/senstella/parakeet-mlx) is Apache-2.0.
+- [Whisper](https://github.com/openai/whisper) (MIT), run with [mlx-whisper](https://github.com/ml-explore/mlx-examples) on [MLX](https://github.com/ml-explore/mlx) (MIT).
+- Wake word and voice activity: [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0) and [Silero VAD](https://github.com/snakers4/silero-vad) (MIT).
+- Virtual keyboard: [Karabiner-DriverKit-VirtualHIDDevice](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice) by pqrs.org.
 
 ## License
 

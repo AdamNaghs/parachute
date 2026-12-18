@@ -9,7 +9,7 @@ threshold = 0.2                         # sherpa-onnx trigger threshold: lower t
 
 [stt]
 model = "mlx-community/parakeet-tdt-0.6b-v3"  # parakeet: about 3x faster, half the memory, English + European languages. whisper ("mlx-community/whisper-large-v3-turbo"): most accurate, 99 languages, better with strong accents
-language = "en"                         # "" = auto-detect (adds ~0.85 s per command)
+language = "en"                         # Whisper only ("" = auto-detect, ~0.85 s slower); Parakeet always detects the language
 initial_prompt = "Skydive, Safari, Brave, Finder, Slack, Gmail."  # names the speech model should spell right (the wake word is added for you)
 app_vocab = false                       # also add your installed app names to that prompt (raised WER in tests)
 
@@ -31,8 +31,8 @@ prewarm = false                         # open Skydive while the speech model ch
 
 [guard]
 enabled = true
-silent_listen_s = 15.0                  # Skydive's mic on while you're silent this long -> switch it to Typing
+silent_listen_s = 15.0                  # Skydive listening while idle and you're silent this long -> mute it
 
 [log]
 ledger = "~/.parachute/ledger.jsonl"
-debug = false  # true: the log also records what the speech model heard and why each wake was accepted or rejected (menu: Debug logging)
+debug = false  # true: the log also records what the speech model heard and why each wake was accepted or rejected (Settings > Advanced > Debug logging)

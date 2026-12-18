@@ -1,4 +1,4 @@
-"""Mic capture and voice-activity detection. OWNER: task T1. See docs/PLAN.md for the contract."""
+"""Mic capture and voice-activity detection. OWNER: task T1."""
 import queue
 import wave
 from collections import deque
