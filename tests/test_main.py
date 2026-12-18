@@ -2241,3 +2241,236 @@ def test_the_live_text_is_never_logged(env, monkeypatch, fake_live, capsys, debu
     assert "secret" not in capsys.readouterr().out
     assert "secret" not in env.path.read_text()
     assert [e["event"] for e in env.events()] == ["wake", "command"]  # the ledger is unchanged
+
+
+# --- S1: start while talking (skydive.start_while_talking): Skydive's mic goes on once the wake word is confirmed
+
+S1_WORDS = [("Computah,", 0.1, 0.6), ("open", 0.7, 0.9), ("Safari", 0.95, 1.3), ("and", 1.4, 1.6),
+            ("go", 1.65, 1.8), ("to", 1.85, 1.95), ("apple.com", 2.0, 2.6)]  # seconds into the capture
+ONE_BREATH = "Computah, open Safari and go to apple.com"
+
+
+class LazyJob:
+    """A pool job: it runs when the fake capture says Skydive is ready (opening takes time), or when waited on."""
+
+    def __init__(self, fn, args):
+        self.fn, self.args, self.ran, self.value, self.error = fn, args, False, None, None
+
+    def run(self):
+        if not self.ran:
+            self.ran = True
+            try:
+                self.value = self.fn(*self.args)
+            except Exception as e:
+                self.error = e
+
+    def result(self):
+        self.run()
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+
+class LazyPool:
+    def __init__(self):
+        self.jobs = []
+
+    def submit(self, fn, *args):
+        self.jobs.append(LazyJob(fn, args))
+        return self.jobs[-1]
+
+    def run(self):
+        for job in list(self.jobs):
+            job.run()
+
+
+class EarlyLive:
+    """S1's live stream: reports heard[n] once n blocks (the lookback first) are fed, until on_text says stop."""
+    heard, made = {}, []
+
+    def __init__(self, stt, on_text):
+        self.on_text, self.blocks, self.stopped = on_text, [], False
+        EarlyLive.made.append(self)
+
+    def feed(self, block, speech):
+        self.blocks.append(block)
+        text = EarlyLive.heard.get(len(self.blocks))
+        if text is not None and not self.stopped:
+            self.stopped = bool(self.on_text(text, ""))
+
+    def audio(self):
+        return np.concatenate(self.blocks)
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def early(voice, monkeypatch):
+    """start_while_talking on, Parakeet, the helper answering. early.go(texts) says texts[0] in one breath: a 0.1 s
+    lookback, then n 0.1 s blocks of speech; the stream hears `heard` ({blocks fed: partial}); the pool's jobs run
+    from block `ready` (the open takes time); ensure_voice reports listening `late` s after the newest block.
+    early.words: what the prefix decode hears (seconds into the capture); early.cuts: how much audio it got."""
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    monkeypatch.setattr(m, "Live", EarlyLive)
+    voice.cfg.skydive.start_while_talking, voice.helper = True, "OK ready"
+    voice.ctl.pool = LazyPool()
+    voice.words, voice.cuts, voice.late, voice.listens = list(S1_WORDS), [], 0.05, True
+    EarlyLive.heard, EarlyLive.made = {}, []
+
+    def timed_words(audio):
+        voice.cuts.append(len(audio))
+        return [w for w in voice.words if w[1] < len(audio) / 16000]
+    voice.stt.timed_words = timed_words
+    ensure_voice = voice.sky.ensure_voice
+
+    def slow_voice():
+        voice.clock.t += voice.late
+        return voice.listens and ensure_voice()
+    voice.sky.ensure_voice = slow_voice
+
+    def go(*texts, heard=None, ready=12, n=30, after=()):
+        EarlyLive.heard = heard or {5: "Computah,"}
+
+        def capture(mic, vad, end_silence_s, max_s, on_block=None):
+            out = []
+            for i in range(n + 1):  # the lookback first
+                voice.clock.t += 0.1 if i else 0.0
+                out.append(np.ones(1600, np.float32))
+                on_block(out[-1], True)
+                if i >= ready:
+                    voice.ctl.pool.run()
+            return np.concatenate(out)
+        monkeypatch.setattr(m, "record_utterance", capture)
+        return voice.run(list(texts), list(after))
+    voice.go = go
+    return voice
+
+
+def prefixes(env):
+    return [c[1] for c in env.sky.calls if c[0] == "send_prefix"]
+
+
+def test_s1_opens_on_the_confirmed_wake_types_what_skydive_missed_and_delivers_nothing_more(early, fake_live):
+    early.go(ONE_BREATH, heard={2: "Comp", 3: "Hello", 5: "Computah,"})  # the 5th block confirms the wake word
+    assert early.sky.calls == [("open",), ("ensure_composer",), ("clear_draft",), ("ensure_voice",), ("chime",),
+                               ("send_prefix", "open Safari"), ("ensure_typing", 0)]  # never muted before the end
+    assert early.cuts == [28000]  # the prefix decode: up to t_mic_on (1.35 s) + EARLY_MARGIN_S
+    ev = early.events()
+    assert [e["event"] for e in ev] == ["wake", "early_voice", "command"]
+    assert ev[1] == {"ts": ev[1]["ts"], "event": "early_voice", "mic_on_s": 0.85, "prefix_words": 2,
+                     "prefix_typed": True, "return_ok": True}  # counts, booleans and seconds: never the words
+    assert (ev[2]["text"], ev[2]["delivery"], ev[2]["voice_listen_s"]) == (ONE_BREATH[10:], "early_voice", 1.8)
+    assert early.pings == [m.HELPER_PING_S] and fake_live.calls == []  # the gate's ping; no live box in this mode
+    assert early.ctl.active and not early.sky.mic and not early.ctl.voice_window  # a voice session from here
+
+
+def test_s1_never_opens_on_the_kws_alone(early):
+    early.go("Hello there", heard={3: "Hello", 6: "Hello there"})
+    assert early.sky.calls == [] and early.ctl.pool.jobs == []
+    assert [e["event"] for e in early.events()] == ["wake", "false_trigger"]
+
+
+@pytest.mark.parametrize("safari, typed", [((0.95, 1.7), "open Safari"),  # midpoint 1.325 s: before 1.35 s, typed
+                                           ((1.0, 1.75), "open")])  # midpoint 1.375 s: Skydive heard it
+def test_s1_prefix_is_the_words_whose_midpoint_came_before_the_mic(early, safari, typed):
+    early.words = [("Computah,", 0.1, 0.6), ("open", 0.7, 0.9), ("Safari", *safari), ("and", 1.75, 1.9)]
+    early.go(ONE_BREATH)
+    assert prefixes(early) == [typed]
+
+
+@pytest.mark.parametrize("late, cut, typed", [(0.0, 27200, "open"), (0.05, 28000, "open Safari")])
+def test_s1_maps_t_mic_on_through_the_captures_sample_counter(early, late, cut, typed):
+    """The mic came on `late` s after the capture's newest block (block 12: 1.3 s of audio, the lookback first):
+    the audio at t_mic_on ends that much later. Safari's midpoint is 1.325 s."""
+    early.late, early.words = late, [("Computah,", 0.1, 0.6), ("open", 0.7, 0.9), ("Safari", 0.95, 1.7)]
+    early.go(ONE_BREATH)
+    assert early.cuts == [cut] and prefixes(early) == [typed]
+
+
+def test_s1_a_pause_after_the_wake_word_types_nothing(early):
+    early.words = [("Computah,", 0.1, 0.6), ("open", 1.5, 1.7), ("Safari", 1.75, 2.2)]  # after 1.35 s: heard
+    early.go("Computah, open Safari")
+    assert prefixes(early) == [] and names(early.sky)[-1] == "ensure_typing"
+    ev = early.events()
+    assert {k: ev[1][k] for k in ("event", "prefix_words", "prefix_typed", "return_ok")} == {
+        "event": "early_voice", "prefix_words": 0, "prefix_typed": False, "return_ok": False}
+    assert ev[2]["event"] == "command" and ev[2]["delivery"] == "early_voice"
+
+
+def test_s1_skydive_still_opening_when_the_capture_ends_gets_it_all_typed(early):
+    early.go("Computah, open Safari", ready=99, n=10)  # 1.1 s of speech, over before the mic came on
+    assert prefixes(early) == ["open Safari"] and early.cuts == [11 * 1600]  # all of the audio
+    assert "send_command" not in names(early.sky) and early.events()[-1]["delivery"] == "early_voice"
+
+
+def test_s1_a_stop_phrase_before_the_mic_is_never_typed_and_stops(early):
+    early.words = [("Computah,", 0.1, 0.6), ("stop", 0.7, 1.0)]
+    early.go("Computah, stop")
+    assert prefixes(early) == [] and names(early.sky)[-3:] == ["ensure_typing", "stop_task", "end_session"]
+    assert ended(early)[-1]["end_reason"] == "stop" and not early.sky.mic
+
+
+def test_s1_a_final_false_trigger_mutes_and_ends_with_nothing_more_typed(early):
+    early.go("Hello there")  # the batch transcription disagrees with the stream's confirmation
+    assert prefixes(early) == ["open Safari"] and names(early.sky)[-2:] == ["ensure_typing", "end_session"]
+    assert [e["event"] for e in early.events()][-2:] == ["false_trigger", "session_end"]
+    assert ended(early)[-1]["end_reason"] == "false_trigger" and not early.sky.mic
+
+
+@pytest.mark.parametrize("speech, last", [([0] * 3 + [1] * 10 + [0] * 10, "command"), ([0] * 60, "session_end")])
+def test_s1_a_bare_wake_listens_on_until_the_end_of_speech(early, speech, last):
+    """A pause after the wake word longer than the capture waits: Skydive heard the chime and listens for the
+    command, as after voice mode's chime; muted at the end of speech, or ended if none comes."""
+    early.words = [("Computah,", 0.1, 0.6)]
+    early.go("Computah", "open Safari", after=speech)
+    assert prefixes(early) == [] and "ensure_typing" in names(early.sky) and not early.sky.mic
+    ev = early.events()
+    assert ev[-1]["event"] == last and (last != "command" or ev[-1]["delivery"] == "early_voice")
+
+
+def helper_fails(*a):
+    raise RuntimeError("keyboard helper: ERR unsupported_char 0x7f")
+
+
+@pytest.mark.parametrize("fail, step", [("no_composer", "ensure_composer"), ("not_listening", "ensure_voice"),
+                                        ("not_typed", "send_prefix"), ("no_return", "return"),
+                                        ("unexpected", "prefix")])
+def test_s1_every_failure_mutes_and_ends(early, fail, step):
+    if fail == "no_composer":
+        early.sky.ensure_composer = lambda: False
+    early.listens = fail != "not_listening"
+    if fail in ("not_typed", "no_return"):
+        early.sky.send_prefix = helper_fails if fail == "not_typed" else lambda text: False
+    if fail == "unexpected":
+        early.stt.timed_words = lambda audio: 1 / 0
+    early.go(ONE_BREATH)
+    assert names(early.sky)[-3:] == ["ensure_typing", "end_session", "failsafe"] and not early.sky.mic
+    errors = [e for e in early.events() if e["event"] == "skydive_error"]
+    assert [e["step"] for e in errors] == [step] and ended(early)[-1]["end_reason"] == "error"
+    assert "send_command" not in names(early.sky) and early.stt.texts == []  # no second delivery
+    if fail == "no_return":
+        assert {k: early.events()[1][k] for k in ("prefix_typed", "return_ok")} == {
+            "prefix_typed": True, "return_ok": False}
+
+
+@pytest.mark.parametrize("gate", ["off", "whisper", "no_helper", "busy"])
+def test_s1_is_ignored_unless_every_gate_passes(early, monkeypatch, gate):
+    """Any gate failing: today's path, untouched (no S1 state is even made)."""
+    monkeypatch.setattr(m, "_Early", lambda: pytest.fail("S1 ran"))
+    monkeypatch.setattr(m, "record_utterance", lambda *a: BLOCK)
+    monkeypatch.setattr(m, "Live", FakeLive)
+    early.cfg.skydive.start_while_talking = gate != "off"
+    early.stt.backend = "whisper" if gate == "whisper" else "parakeet"
+    early.helper = None if gate == "no_helper" else "OK ready"
+    early.sky.working = gate == "busy"
+    early.run(["Computah, open Safari", "open Safari"], VOICE_SPEECH)
+    events = [e["event"] for e in early.events()]
+    if gate in ("off", "whisper"):  # today's one breath with the helper: typed
+        assert names(early.sky) == ["open", "ensure_typing", "send_command"] and early.pings == [m.HELPER_PING_S]
+    if gate == "no_helper":  # today's one breath without it: say it again after the chime (pinged twice: the gate)
+        assert names(early.sky)[:5] == LISTENED and early.pings == [m.HELPER_PING_S] * 2
+    if gate == "busy":  # today's busy path: Skydive (hidden) couldn't listen, the spoken command is dropped
+        assert events == ["wake", "busy_listen", "busy_dropped"] and early.pings == []
+    assert "early_voice" not in events and "send_prefix" not in names(early.sky)

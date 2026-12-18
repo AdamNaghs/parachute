@@ -1223,3 +1223,40 @@ def test_frame_spans_the_launcher_and_the_composer_backdrop_below_it(monkeypatch
     assert skydive.frame() == (601.0, 6.0, 509.0, 116.0) and box_top_left(skydive.frame()) == (790.0, 130.0)
     monkeypatch.setattr(skydive, "_ax_roots", lambda: ["Skydive composer backdrop"])  # no launcher: not up
     assert skydive.frame() is None
+
+
+# --- S1: start while talking: the words Skydive missed, typed while it listens
+
+
+def test_send_prefix_types_then_presses_return_while_skydive_listens(monkeypatch, fast_clock):
+    """TYPE (the first char alone, to prove focus), TYPE the rest, KEY return. The mic stays on: no Mute, no
+    Control+Space, no clipboard."""
+    f = FakeSkydive(monkeypatch, "listening")
+    f.value = "stale draft"
+    assert skydive.send_prefix(" open Safari’s and ") is True
+    assert f.keys == REGRAB + [CLEAR, ("type", "o"), ("type", "pen Safari's and"), ("key", "return")]
+    assert f.panel == "listening" and f.value == "open Safari's and"
+
+
+def test_send_prefix_clears_what_it_couldnt_send(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "listening", focus=False, regrab_works=False)  # keystrokes go to another app
+    with pytest.raises(RuntimeError, match="focus"):
+        skydive.send_prefix("open Safari")
+    assert ("key", "return") not in f.keys and MIN not in f.keys and f.panel == "listening" and f.keys[-1] == CLEAR
+    f = FakeSkydive(monkeypatch, "listening")
+    key = f.key
+
+    def no_return(name):
+        if name == "return":
+            raise RuntimeError("keyboard helper didn't reply within 2.0 s")
+        key(name)
+    monkeypatch.setattr(skydive.keyboard, "key", no_return)
+    assert skydive.send_prefix("open Safari") is False  # typed, not sent: cleared so it's never sent later
+    assert f.keys[-1] == CLEAR and f.value == "" and f.panel == "listening"
+
+
+def test_send_prefix_never_expands_the_pill(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "pill")
+    with pytest.raises(skydive.NoComposer):
+        skydive.send_prefix("open Safari")
+    assert f.keys == [] and f.panel == "pill"  # Expand would mute it

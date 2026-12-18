@@ -598,6 +598,45 @@ def send_command(text: str) -> None:
     keyboard.key("return")
 
 
+def send_prefix(text: str) -> bool:
+    """S1 (start_while_talking): type `text` into the Instructions field while Skydive listens, then press Return,
+    through the keyboard helper (TYPE, then KEY return). Never a mode switch (ensure_typing / Command+D would turn the
+    mic off), never Control+Space, never the clipboard. The first char is typed alone to prove the field has focus,
+    and the field must then match exactly. RuntimeError (no text in it) if it couldn't be typed; False if Return
+    failed. Either way the field is cleared, so a half-sent prefix is never sent later with something else."""
+    text = keyboard.normalize(text)
+    if not text:
+        raise RuntimeError("prefix is empty after converting it to plain ASCII")
+    if busy():
+        raise RuntimeError("Skydive is busy; not typing")
+    if _ax_named(_ax_rows(), INSTRUCTIONS) is None:  # ensure_composer would mute a listening pill: never here
+        raise NoComposer()
+    focus_composer()  # AX only
+    try:
+        if not _type_first(text[0]):  # clears the field first
+            raise RuntimeError("Skydive's composer didn't have keyboard focus")
+        if len(text) > 1:
+            keyboard.type_text(text[1:])
+        if not _wait(lambda: _field_text() == text, 1.5):
+            raise RuntimeError(f"prefix ({len(text)} chars) didn't match Skydive's field; not submitted")
+    except RuntimeError:
+        _clear_after_failure()
+        raise
+    try:
+        keyboard.key("return")
+    except RuntimeError:
+        _clear_after_failure()
+        return False
+    return True
+
+
+def _clear_after_failure() -> None:
+    try:
+        clear_draft()
+    except RuntimeError:
+        pass  # the field's gone or won't clear: the next session clears drafts before Skydive listens
+
+
 def stop_task() -> None:
     """If Skydive is working, AXPress "Stop Skydive" (exact label); otherwise do nothing (it did nothing idle)."""
     # shortcut: unverified during a task (probe g blocked by submit); re-check after the next probe

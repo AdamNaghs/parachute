@@ -174,7 +174,8 @@ class Live:
     draft) through Parakeet's stt.stream(), STREAM_CHUNK_S at a time. Parakeet only (T1b-2): Whisper can't stream,
     and re-transcribing for previews delayed its final by up to seconds. No chunk starts once the VAD hears trailing
     silence, so close() waits for at most the one in flight; the stream holds stt.lock, as the batch transcription
-    does. The text goes to on_text only: never logged, never stored."""
+    does. on_text returning True ends the stream (S1: the wake word is confirmed; the model is free again). The text
+    goes to on_text only: never logged, never stored."""
 
     def __init__(self, stt, on_text):
         self.stt, self.on_text = stt, on_text
@@ -195,8 +196,10 @@ class Live:
         self._new.set()
         self._thread.join()
 
-    def _audio(self) -> np.ndarray:
-        return np.concatenate(self._blocks) if self._blocks else np.zeros(0, np.float32)
+    def audio(self) -> np.ndarray:
+        """Everything fed so far (S1 reads it from another thread: a snapshot)."""
+        blocks = list(self._blocks)
+        return np.concatenate(blocks) if blocks else np.zeros(0, np.float32)
 
     def _run(self) -> None:
         try:
@@ -210,7 +213,8 @@ class Live:
             while not self._done.is_set():
                 self._new.wait()
                 self._new.clear()
-                audio = self._audio()
+                audio = self.audio()
                 while len(audio) - sent >= chunk and not self._quiet and not self._done.is_set():
-                    self.on_text(*s.add(audio[sent:sent + chunk]))
+                    if self.on_text(*s.add(audio[sent:sent + chunk])):
+                        return
                     sent += chunk

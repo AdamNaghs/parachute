@@ -19,7 +19,8 @@ CLIPS = ROOT / "testdata/clips/stt"
 
 REAL_MODEL_TESTS = {"test_transcribes_command", "test_parakeet_no_longer_loops_on_the_wake_word",
                     "test_parakeet_live_stream_on_a_clip",
-                    "test_parakeet_invents_no_app_names_from_babble_before_the_wake_word"}
+                    "test_parakeet_invents_no_app_names_from_babble_before_the_wake_word",
+                    "test_parakeet_timed_words_on_a_clip"}
 
 
 @pytest.fixture(autouse=True)
@@ -501,3 +502,58 @@ def test_parakeet_invents_no_app_names_from_babble_before_the_wake_word(tmp_path
     texts = [t.transcribe(c) for c in clips]
     assert not any(invented(x) for x in texts)
     assert sum(parse_command(x, Wake()) in (("wake", ""), ("wake", "short_command")) for x in texts) >= 4
+
+
+# --- S1: start while talking
+
+
+def test_live_stream_ends_when_on_text_says_so(monkeypatch):
+    """The wake word confirmed: the stream ends and frees the model while the capture goes on."""
+    import parakeet_mlx
+
+    import parachute.stt as stt
+    from parachute.audio import Live
+    events = []
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda repo: StreamingFake(events))
+    t = stt.Transcriber(Stt(model=PARAKEET, app_vocab=False), "computah")
+    live = Live(t, lambda final, draft: True)
+    for _ in range(15):
+        live.feed(np.zeros(1600, np.float32), True)
+    assert wait_until(lambda: "exit" in events) and events.count(("add", 8000)) == 1
+    assert t.lock.acquire(timeout=1)  # freed for the prefix decode
+    t.lock.release()
+    live.close()
+    assert len(live.audio()) == 15 * 1600  # the capture's audio is all there
+
+
+def test_timed_words_joins_tokens_into_words_with_their_times(monkeypatch):
+    """A leading space starts a word; word pieces and punctuation continue it; <unk> breaks it, as in the text."""
+    import parachute.stt as stt
+
+    def tok(text, start, end):
+        return types.SimpleNamespace(text=text, start=start, end=end)
+    tokens = [tok(" Com", 0.16, 0.24), tok("p", 0.24, 0.4), tok("uter", 0.4, 0.56), tok(",", 0.56, 0.72),
+              tok(" op", 0.72, 0.88), tok("en", 0.88, 1.0), tok("<unk>", 1.0, 1.04), tok(" S", 1.04, 1.28),
+              tok("afari", 1.28, 1.76)]
+    t = stt.Transcriber(Stt(model=PARAKEET, app_vocab=False), "computah")
+    monkeypatch.setattr(t, "_parakeet_result", lambda audio: types.SimpleNamespace(
+        sentences=[types.SimpleNamespace(tokens=tokens[:5]), types.SimpleNamespace(tokens=tokens[5:])]))
+    assert t.timed_words(np.zeros(16000, np.float32)) == [("Computer,", 0.16, 0.72), ("open", 0.72, 1.0),
+                                                          ("Safari", 1.04, 1.76)]
+
+
+@pytest.mark.skipif(not _parakeet_cached(), reason="Parakeet model not downloaded")
+def test_parakeet_timed_words_on_a_clip():
+    """Offline, the real model: word times are seconds into the clip, in order, and the words read like it."""
+    import parachute.stt as stt
+    from parachute.config import Wake
+    path = CLIPS / "daniel_safari.wav"  # made if missing, as test_transcribes_command does: testdata/ isn't tracked
+    if not path.exists():
+        subprocess.run([ROOT / "scripts/make_clips.sh", CLIPS, "Daniel (English (UK))",
+                        "Computah, open Safari and go to apple.com", "daniel_safari"], check=True)
+    with wave.open(str(path)) as f:
+        audio = np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
+    words = stt.Transcriber(Stt(), Wake().word, Wake().aliases).timed_words(audio)
+    assert [w.lower().strip(",.") for w, _, _ in words][1:4] == ["open", "safari", "and"]
+    assert all(start < end <= nxt + 1e-6 for (_, start, end), (_, nxt, _) in zip(words, words[1:]))
+    assert words[-1][2] <= len(audio) / 16000

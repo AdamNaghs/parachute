@@ -241,7 +241,7 @@ class Transcriber:
                 boost.prebind(str.lower, once_words(weights, wake)), self._load_parakeet().vocabulary)))
         return self._decoding
 
-    def _parakeet_text(self, audio: np.ndarray) -> str:
+    def _parakeet_result(self, audio: np.ndarray):
         """In memory: parakeet-mlx's own transcribe() reads files through ffmpeg, which the app doesn't bundle."""
         import mlx.core as mx
         from parakeet_mlx.audio import get_logmel
@@ -249,5 +249,24 @@ class Transcriber:
         decoding = self._parakeet_decoding()
         # float32, as its own load_audio returns (a bfloat16 input breaks its STFT view)
         mel = get_logmel(mx.array(audio.astype(np.float32, copy=False)), self._parakeet.preprocessor_config)
-        text = self._parakeet.generate(mel, decoding_config=decoding)[0].text
+        return self._parakeet.generate(mel, decoding_config=decoding)[0]
+
+    def _parakeet_text(self, audio: np.ndarray) -> str:
+        text = self._parakeet_result(audio).text
         return " ".join(text.replace("<unk>", " ").split())  # <unk>: a token it couldn't spell (seen on Aman)
+
+    def timed_words(self, audio: np.ndarray) -> list[tuple[str, float, float]]:
+        """S1, Parakeet: the words of audio with their start and end, in seconds from its first sample, from the
+        batch decode (its token times; the live stream pauses in silence and decodes 0.5 s chunks only, so it may
+        never reach a given point). Takes self.lock. Never logged."""
+        with self.lock:
+            tokens = [t for s in self._parakeet_result(audio).sentences for t in s.tokens]
+        words: list[list] = []
+        for t in tokens:
+            piece = t.text.replace("<unk>", " ")  # a token it couldn't spell: a word break, as in _parakeet_text
+            if piece[:1].isspace() or not words:  # a leading space starts a word; "p", "uter", "," continue it
+                words.append([piece.strip(), t.start, t.end])
+            else:
+                words[-1][0] += piece.strip()
+                words[-1][2] = t.end
+        return [(w, start, end) for w, start, end in words if w]
