@@ -439,7 +439,11 @@ def test_parakeet_live_stream_on_a_clip():
     import parachute.stt as stt
     from parachute.audio import Live
     from parachute.config import Wake
-    with wave.open(str(ROOT / "testdata/clips/accent/Daniel_02.wav")) as f:
+    path = CLIPS / "daniel_safari.wav"  # made if missing, as test_transcribes_command does: testdata/ isn't tracked
+    if not path.exists():
+        subprocess.run([ROOT / "scripts/make_clips.sh", CLIPS, "Daniel (English (UK))",
+                        "Computah, open Safari and go to apple.com", "daniel_safari"], check=True)
+    with wave.open(str(path)) as f:
         audio = np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
     t = stt.Transcriber(Stt(), Wake().word, Wake().aliases)
     before = t.transcribe(audio)
