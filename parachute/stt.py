@@ -214,16 +214,14 @@ class Transcriber:
         """T1b, Parakeet: its streaming decoder, for the live transcript; yields add(audio) -> (final, draft) text.
         The caller holds self.lock until it closes. keep_original_attention: parakeet-mlx's default switches the
         shared model's encoder to local attention until the stream closes; kept, the batch transcription (which
-        types the command) always runs on the model as loaded. Greedy, not the L1 booster: Beam + booster took
-        ~560 ms per 0.5 s chunk (it decodes twice per chunk and clears the booster's cache after each), greedy
-        ~120 ms; the box may differ slightly from the typed text, which comes from the batch transcription."""
+        types the command) always runs on the model as loaded. Decoded with the batch's own config (the L1 booster),
+        passed by reference and never changed; the typed text still comes from the batch transcription."""
         import mlx.core as mx
-        from parakeet_mlx import DecodingConfig, Greedy
 
         def text(tokens) -> str:
             return "".join(t.text for t in tokens).replace("<unk>", "")
         with self._load_parakeet().transcribe_stream(keep_original_attention=True,
-                                                     decoding_config=DecodingConfig(decoding=Greedy())) as s:
+                                                     decoding_config=self._parakeet_decoding()) as s:
             def add(audio: np.ndarray) -> tuple[str, str]:
                 s.add_audio(mx.array(audio.astype(np.float32, copy=False)))
                 return text(s.finalized_tokens), text(s.draft_tokens)
@@ -238,20 +236,25 @@ class Transcriber:
             self._parakeet = model
         return self._parakeet
 
-    def _parakeet_text(self, audio: np.ndarray) -> str:
-        """In memory: parakeet-mlx's own transcribe() reads files through ffmpeg, which the app doesn't bundle."""
-        import mlx.core as mx
+    def _parakeet_decoding(self):
+        """The one decoding config (Beam + the L1 booster) for batch and stream; rebuilt when the prompt changes."""
         from parakeet_mlx import Beam, DecodingConfig, boost
-        from parakeet_mlx.audio import get_logmel
 
-        self._load_parakeet()
         self._prompt()  # a menu change to initial_prompt or app_vocab clears _decoding
         if self._decoding is None:
             wake = {w.strip().lower() for w in [self.wake_word, *self.aliases]}
             weights = {w: WAKE_BOOST if w in wake else BOOST for w in boost_words(self.prompt, self.aliases)}
             self._decoding = DecodingConfig(decoding=Beam(booster=boost.lift(
-                boost.prebind(str.lower, once_words(weights, wake)), self._parakeet.vocabulary)))
+                boost.prebind(str.lower, once_words(weights, wake)), self._load_parakeet().vocabulary)))
+        return self._decoding
+
+    def _parakeet_text(self, audio: np.ndarray) -> str:
+        """In memory: parakeet-mlx's own transcribe() reads files through ffmpeg, which the app doesn't bundle."""
+        import mlx.core as mx
+        from parakeet_mlx.audio import get_logmel
+
+        decoding = self._parakeet_decoding()
         # float32, as its own load_audio returns (a bfloat16 input breaks its STFT view)
         mel = get_logmel(mx.array(audio.astype(np.float32, copy=False)), self._parakeet.preprocessor_config)
-        text = self._parakeet.generate(mel, decoding_config=self._decoding)[0].text
+        text = self._parakeet.generate(mel, decoding_config=decoding)[0].text
         return " ".join(text.replace("<unk>", " ").split())  # <unk>: a token it couldn't spell (seen on Aman)

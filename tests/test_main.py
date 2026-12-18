@@ -2092,6 +2092,29 @@ def test_live_box_never_flashes_for_what_wont_be_typed(env, monkeypatch, fake_li
     assert [c for c in fake_live.calls if c[0] == "show"] == []
 
 
+@pytest.mark.parametrize("heard", [("Computah", ""), ("Computer.", ""), ("Computah,", " computah")])
+def test_live_box_never_flashes_across_a_rechime(env, monkeypatch, fake_live, heard):
+    """L1b's re-chime (a follow-up that is only the wake word): no box, and overlay.hide() before each re-chime."""
+    live_env(env, monkeypatch, heard)
+    env.ctl.chime = lambda: fake_live.calls.append(("chime",))
+    transcribe = env.stt.transcribe
+    env.stt.transcribe = lambda audio: (setattr(FakeLive, "script", [heard]), transcribe(audio))[1]  # every capture
+    env.say("Computah", "Computah", "Computah", "Computah")
+    assert fake_live.calls == [("chime",), ("hide",), ("chime",), ("hide",), ("chime",)]
+    assert len(FakeLive.made) == 4 and [e["event"] for e in env.events()] == ["wake", "rechime", "rechime",
+                                                                              "no_followup"]
+
+
+def test_live_box_never_flashes_for_babble_before_the_wake_word(env, monkeypatch, fake_live):
+    """L1b: speech-like noise decoded as words before the wake word is a false trigger; its live text never shows,
+    not even once a command seems to follow."""
+    live_env(env, monkeypatch, ("Yeah.", ""), ("Yeah. Comp", "uter"), ("Yeah. Computer,", " open"),
+             ("Yeah. Computer, open Safari", ""), ("Slack brave computer.", ""))
+    env.say("Yeah. Computer.")
+    assert fake_live.calls == [] and env.sky.calls == []
+    assert [e["event"] for e in env.events()] == ["wake", "false_trigger"]
+
+
 def test_live_box_hides_when_the_command_isnt_typed(env, monkeypatch, fake_live):
     live_env(env, monkeypatch, ("Computah, open Safari", ""))
     env.sky.working = True  # busy since the wake check: busy_refused, nothing typed

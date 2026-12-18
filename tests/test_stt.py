@@ -346,10 +346,11 @@ class StreamingFake(FakeParakeet):
     """FakeParakeet with parakeet-mlx's streaming API; events: what ran, in order, from any thread."""
     def __init__(self, events):
         super().__init__()
-        self.events = events
+        self.events, self.configs = events, []
 
     def generate(self, mel, decoding_config):
         self.events.append("batch")
+        self.configs.append(decoding_config)
         return super().generate(mel, decoding_config)
 
     def transcribe_stream(self, keep_original_attention=False, decoding_config=None, **kw):
@@ -360,6 +361,7 @@ class StreamingFake(FakeParakeet):
 
             def __enter__(self):
                 events.append(("enter", keep_original_attention, type(decoding_config.decoding).__name__))
+                outer.configs.append(decoding_config)
                 return self
 
             def __exit__(self, *a):
@@ -396,13 +398,17 @@ def test_live_stream_is_closed_before_the_batch_transcription_runs(monkeypatch):
     for _ in range(12):  # 1.2 s in 0.1 s blocks: two 0.5 s chunks
         live.feed(np.zeros(1600, np.float32), True)
     assert wait_until(lambda: len(texts) == 2)
+    booster = t._decoding.decoding.booster
     batch = threading.Thread(target=t.transcribe, args=(np.zeros(1600, np.float32),))
     batch.start()
     batch.join(0.2)
     assert batch.is_alive() and "batch" not in events  # waiting for the lock the stream holds
     live.close()
     batch.join(5)
-    assert events == [("enter", True, "Greedy"), ("add", 8000), ("add", 8000), "exit", "batch"]
+    assert events == [("enter", True, "Beam"), ("add", 8000), ("add", 8000), "exit", "batch"]
+    stream_cfg, batch_cfg = t._parakeet.configs
+    assert stream_cfg is batch_cfg is t._decoding  # one shared config (the L1 booster), never replaced or copied
+    assert batch_cfg.decoding.booster is booster  # the stream didn't change it
     assert texts[0] == (" Computah,", " open")  # <unk> dropped; the draft keeps its space
 
 
