@@ -17,9 +17,11 @@ Skydive facts (verified 2026-12-16 on this Mac, Skydive 26.1214.1002552):
   105/106 are up. Control+Space is ignored while busy; after a task ONE press hides the panel (~0.75 s).
 NEVER post mouse events: any mouse movement hands control back from Skydive to the user.
 """
+import contextlib
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -202,10 +204,10 @@ def _status_item():
     return None
 
 
-def _press_status_item() -> bool:
+def _press_status_item(cancel=None) -> bool:
     """P5's last resort for a panel left on screen: AXPress Skydive's menu bar icon (the user's click on it
     minimizes the panel). An AX action: no mouse event, no key event. Its label (Skydive's own UI, never text) goes
-    to stderr once per run. False if AX shows no such item or the press failed."""
+    to stderr once per run. False if AX shows no such item, the press failed, or cancel (a HideCancel) was set."""
     global _status_label_logged
     item = _status_item()
     if not _status_label_logged:
@@ -213,11 +215,43 @@ def _press_status_item() -> bool:
         label = "none" if item is None else _ax_label({k: _ax_attr(item, "AX" + k) for k in ("Title", "Description",
                                                                                           "Help")})
         print(f"skydive: status_item label={label[:60]!r}", file=sys.stderr, flush=True)
-    if item is None or _ax_press(item) != 0:
+    if item is None:
         return False
+    AXUIElementSetMessagingTimeout(item, 1.0)  # bounds the press, and so a cancel's wait for it
+    with _unless(cancel) as go:
+        if not go or _ax_press(item) != 0:
+            return False
     if on_press:
         on_press("status item")
     return True
+
+
+class HideCancel:
+    """P5: stops the controller's hide tries. Every hide action (a Control+Space, an app hide, the icon's AXPress)
+    checks it just before it starts, under its lock (_unless), so once set() returns no action is in flight and
+    none can start. set() waits for at most the one action in flight: Control+Space ~0.03 s, an app hide (an
+    asynchronous request) ~ms, the icon's AXPress at most its 1 s AX messaging timeout."""
+
+    def __init__(self):
+        self.lock, self._flag = threading.Lock(), threading.Event()
+
+    def is_set(self) -> bool:
+        return self._flag.is_set()
+
+    def set(self) -> None:
+        self._flag.set()
+        with self.lock:  # the action in flight, if any, has returned
+            pass
+
+
+@contextlib.contextmanager
+def _unless(cancel):
+    """Around one hide action: yields False (don't act) once cancel is set; holds its lock while acting."""
+    if cancel is None:
+        yield True
+        return
+    with cancel.lock:
+        yield not cancel.is_set()
 
 
 def _parse_micwatch(text: str, prefix: str = BUNDLE_PREFIX) -> bool:
@@ -746,7 +780,7 @@ def _hide(report: dict | None = None, cancel=None) -> bool:
     the launcher is gone (that re-opens it), while AX can't see it, or while Skydive is busy (it ignores
     Control+Space then). False if Skydive is busy (nothing pressed then); never waits for that, so the caller's poll
     loop and wake word keep running. report (P5): gets the keyboard owner and each step ("ctrl_space", "app_hide").
-    cancel (P5's retries, an Event): nothing is pressed once it's set, and the waits end."""
+    cancel (P5's retries, a HideCancel): checked just before each action, which then can't start; the waits end."""
     stopped = cancel.is_set if cancel is not None else (lambda: False)
 
     def gone():
@@ -756,23 +790,27 @@ def _hide(report: dict | None = None, cancel=None) -> bool:
         if report is not None:
             report["hide_steps"].append(step)
     for _ in range(2):
-        if not launcher_on_screen():
+        if stopped() or not launcher_on_screen():
             return True
         if busy():
             return False
-        if stopped():
-            return True
         owner = keyboard_owner()
         if report is not None and not report["hide_steps"]:
             report["keyboard"] = owner
         if owner != "skydive":
-            _hide_app()
+            with _unless(cancel) as go:
+                if not go:
+                    return True
+                _hide_app()
             note("app_hide")
             _wait(gone, HIDE_WAIT_S)
             return True
         if not is_visible():  # on screen, but AX doesn't see the panel: a press could re-open it, not hide it
             return True
-        _press(_SPACE, _CTRL)
+        with _unless(cancel) as go:
+            if not go:
+                return True
+            _press(_SPACE, _CTRL)
         note("ctrl_space")
         _wait(gone, HIDE_WAIT_S)  # live: one press hides it in ~0.75 s
     return True
@@ -781,15 +819,17 @@ def _hide(report: dict | None = None, cancel=None) -> bool:
 def hide_again(cancel=None, status_item: bool = False) -> dict:
     """P5: one more try at a panel end_session left on screen, on the controller's worker thread: _hide() again
     (the same keyboard rules), or (status_item, the last resort) AXPress Skydive's menu bar icon. Nothing is pressed
-    once cancel is set or while Skydive is busy, and it never quits Skydive. Returns what's left:
-    {"busy", "on_screen", "ax_hidden"}."""
+    while Skydive is busy, and nothing starts once cancel (a HideCancel) is set; it never quits Skydive. Returns
+    what's left: {"busy", "on_screen", "ax_hidden"}; once cancelled, {"cancelled": True}, with nothing read."""
     stopped = cancel.is_set if cancel is not None else (lambda: False)
     is_busy = not stopped() and busy()
     if not (stopped() or is_busy):
         if not status_item:
             is_busy = not _hide(cancel=cancel)
-        elif _press_status_item():
+        elif _press_status_item(cancel):
             _wait(lambda: stopped() or not launcher_on_screen(), HIDE_WAIT_S)
+    if stopped():
+        return {"cancelled": True}
     return {"busy": is_busy, "on_screen": launcher_on_screen(), "ax_hidden": _app_hidden()}
 
 

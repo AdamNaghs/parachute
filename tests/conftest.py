@@ -90,7 +90,7 @@ def no_real_skydive(monkeypatch):
                         lambda *a: pytest.fail("a test read the real window list (CGWindowListCopyWindowInfo)"))
     monkeypatch.setattr(skydive, "launcher_on_screen", lambda: pytest.fail("a test read the real window list"))
     monkeypatch.setattr(skydive, "_status_item", lambda: pytest.fail("a test read Skydive's real AXExtrasMenuBar"))
-    monkeypatch.setattr(skydive, "_press_status_item", lambda: pytest.fail("a test pressed Skydive's real icon"))
+    monkeypatch.setattr(skydive, "_press_status_item", lambda *a: pytest.fail("a test pressed Skydive's real icon"))
 
 
 @pytest.fixture(autouse=True)

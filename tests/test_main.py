@@ -14,7 +14,7 @@ import pytest
 import parachute.__main__ as m
 from parachute.audio import record_utterance as real_record_utterance
 from parachute.audio import wait_for_speech as real_wait_for_speech
-from parachute import config, keyboard, settings, setup
+from parachute import config, keyboard, settings, setup, skydive
 from parachute.config import Config
 from parachute.ledger import Ledger, report
 
@@ -2335,8 +2335,9 @@ def test_a_wake_word_mid_retry_cancels_it_and_the_new_session_is_undisturbed(env
     def hide_again(cancel=None, icon=False):
         env.tries.append("retry")
         running.set()
-        cancel.wait(5)  # as hide_again's waits do
-        return UP
+        while not cancel.is_set():  # its 1.5 s check, as hide_again's waits do
+            time.sleep(0.01)
+        return {"cancelled": True}
     env.sky.hide_again, env.ctl.hider = hide_again, ThreadPoolExecutor(1)
     poll(env)
     assert running.wait(5)
@@ -2345,7 +2346,7 @@ def test_a_wake_word_mid_retry_cancels_it_and_the_new_session_is_undisturbed(env
     assert env.sky.calls == [("open",), ("ensure_typing",), ("send_command", "open Safari")]
     assert [e["event"] for e in env.events()][-3:] == ["session_end", "wake", "command"]
     assert ended(env)[-1]["hide_stopped"] == "wake" and env.ctl.hiding is None
-    poll(env, 8)
+    poll(env, 5)  # under idle_timeout_s: the new session's own end would start its own tries
     assert env.tries == ["retry"] and len(ended(env)) == 1
 
 
@@ -2362,3 +2363,49 @@ def test_stop_reaches_a_panel_on_screen_that_ax_calls_hidden(env):
     env.sky.on_screen = True  # app-hidden, yet up: is_visible() is False
     env.say("Computah stop")
     assert names(env.sky) == ["stop_task", "end_session"] and "stop_ignored" not in [e["event"] for e in env.events()]
+
+
+def gated(cancel, presses, n, during=None):
+    """A try's n presses, each behind skydive's own gate (as _hide and the icon press are); during(i): in press i."""
+    for i in range(n):
+        with skydive._unless(cancel) as go:
+            if not go:
+                return {"cancelled": True}
+            presses.append(i)
+            if during:
+                during(i)
+    return UP
+
+
+def test_a_wake_word_while_a_press_is_in_flight_waits_for_it_then_nothing_more_is_pressed(env):
+    from concurrent.futures import ThreadPoolExecutor
+    left_up(env)
+    order, in_flight, release = [], threading.Event(), threading.Event()
+
+    def pressing(i):
+        in_flight.set()
+        release.wait(5)
+        order.append(f"press {i} returned")
+    env.sky.hide_again = lambda cancel=None, icon=False: gated(cancel, env.tries, 2, pressing)
+    env.ctl.hider = hider = ThreadPoolExecutor(1)
+    env.sky.open = lambda: order.append("open") or env.sky.calls.append(("open",))
+    poll(env)
+    assert in_flight.wait(5)
+    threading.Timer(0.2, release.set).start()  # the press returns 0.2 s into the wake word's cancel
+    env.sky.calls.clear()
+    env.say("Computah, open Safari")
+    hider.shutdown(wait=True)
+    assert env.tries == [0] and order == ["press 0 returned", "open"]  # the 2nd press never started
+    assert env.sky.calls == [("open",), ("ensure_typing",), ("send_command", "open Safari")]
+    assert ended(env)[-1]["hide_stopped"] == "wake" and [e["event"] for e in env.events()][-2:] == ["wake", "command"]
+
+
+def test_a_wake_word_between_retries_leaves_zero_presses_after_it(env):
+    left_up(env)
+    env.sky.hide_again = lambda cancel=None, icon=False: gated(cancel, env.tries, 2)
+    poll(env)  # one try (two presses) done; the next starts at the next poll
+    assert env.tries == [0, 1] and env.ctl.hiding is not None
+    env.say("Computah, open Safari")
+    poll(env, 5)  # under idle_timeout_s: the new session is still on (its own end would start its own tries)
+    assert env.tries == [0, 1] and ended(env)[-1]["hide_stopped"] == "wake" and len(ended(env)) == 1
+    assert env.ctl.active and env.ctl.hiding is None

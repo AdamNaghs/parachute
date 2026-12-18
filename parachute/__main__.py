@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
@@ -23,7 +23,6 @@ from parachute.wake import LOOP_RUN, WakeSpotter, loop_counts, parse_command, st
 POLL_S = 1.0
 HIDE_RETRY_EVERY_S = 1.0  # P5: a panel end_session left on screen is hidden again this often (start to start)...
 HIDE_RETRY_FOR_S = 6.0  # ...this long (live: Skydive ignored a hide right after a stop, not 8 s later); then its icon
-HIDE_CANCEL_WAIT_S = 2.0  # a cancelled try ends in ~0.1 s (its waits watch the cancel); one AX call may take 1 s
 REWAKE_MAX = 2  # L1b: re-chimes in a row for a follow-up that is only the wake word, then no_followup
 AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessibility, "
            "for the app Parachute runs in (e.g. Terminal).")
@@ -38,11 +37,11 @@ class _Hiding:
     """P5: a session ended with Skydive's panel still on screen. Each try (hide_again) runs on Controller.hider, a
     worker thread, which makes every Skydive call; the poll (the audio loop's POLL_S timer) only schedules tries and
     reads their results. The session_end event (end) is logged once it settles: the panel's gone, the tries are
-    over, or they were cancelled (a wake word, Skydive busy, Parachute quitting)."""
+    over, or they were cancelled (a wake word, Parachute quitting), or Skydive turned busy."""
 
     def __init__(self, end: dict, now: float):
         self.end, self.started, self.next_at = end, now, now + HIDE_RETRY_EVERY_S
-        self.cancel, self.job, self.last = threading.Event(), None, False  # last: the menu bar icon's try
+        self.cancel, self.job, self.last = skydive.HideCancel(), None, False  # last: the menu bar icon's try
 
 
 class Controller:
@@ -660,14 +659,14 @@ class Controller:
         return left if isinstance(left, dict) else {"busy": False, "on_screen": True, "ax_hidden": False}
 
     def _cancel_hide(self, why: str) -> None:
-        """P5: stop the tries now (a wake word, Parachute quitting) and log the session's end as it stands. Once this
-        returns nothing more is pressed: the try in flight is waited for (its waits end on the cancel)."""
+        """P5: stop the tries now (a wake word, Parachute quitting) and log the session's end as it stands. Once
+        cancel.set() returns, no hide action is in flight and none can start (skydive.HideCancel): it waits for at
+        most the one action in flight, never a whole try. A try still running only returns; nothing reads it."""
         h = self.hiding
         if h is None:
             return
         h.cancel.set()
-        if h.job is not None and wait([h.job], HIDE_CANCEL_WAIT_S).done:
-            left = self._hide_left(h.job)
+        if h.job is not None and h.job.done() and not (left := self._hide_left(h.job)).get("cancelled"):
             h.end.update(on_screen_after=left["on_screen"], ax_hidden_after=left["ax_hidden"])
         self._hide_settled(why)
 

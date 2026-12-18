@@ -99,6 +99,7 @@ class FakeSkydive:
         monkeypatch.setattr(skydive, "launcher_on_screen", lambda: self.panel != "hidden" or self.stuck)
         monkeypatch.setattr(skydive, "_status_item", lambda: "icon" if self.icon else None)
         monkeypatch.setattr(skydive, "_press_status_item", REAL_PRESS_STATUS)
+        monkeypatch.setattr(skydive, "AXUIElementSetMessagingTimeout", lambda el, s: 0)
         monkeypatch.setattr(skydive.keyboard, "type_text", self.type_text)
         monkeypatch.setattr(skydive.keyboard, "key", self.key)
         self.pb = skydive.clipboard._pasteboard()  # conftest's fake: never the user's clipboard
@@ -1316,15 +1317,66 @@ def test_when_the_hides_and_the_icon_all_fail_the_panel_is_left_up_never_quit(mo
 
 
 def test_hide_again_presses_nothing_while_busy_or_once_cancelled(monkeypatch, fast_clock):
-    import threading
     f = FakeSkydive(monkeypatch, "working", front="TextEdit")
     assert skydive.hide_again(status_item=True)["busy"] is True and f.keys == []
     f = FakeSkydive(monkeypatch, "typing", front="TextEdit")
-    cancel = threading.Event()
+    cancel = skydive.HideCancel()
     cancel.set()
     for last in (False, True):
-        assert skydive.hide_again(cancel, last) == {"busy": False, "on_screen": True, "ax_hidden": False}
+        assert skydive.hide_again(cancel, last) == {"cancelled": True}  # nothing pressed, nothing read
     assert f.keys == []
+
+
+def cancel_when(monkeypatch, name, cond):
+    """A wake word at that point of a try: skydive.<name>, called by the try, sets the cancel once cond() holds."""
+    cancel, real = skydive.HideCancel(), getattr(skydive, name)
+
+    def at(*a):
+        if cond():
+            cancel.set()
+        return real(*a)
+    monkeypatch.setattr(skydive, name, at)
+    return cancel
+
+
+def test_a_wake_during_a_retrys_check_stops_the_second_press(monkeypatch, fast_clock):
+    """Control+Space ignored (Skydive still finishing); the wake word comes during the 1.5 s check after it."""
+    f = FakeSkydive(monkeypatch, "typing", ignore=2)
+    cancel = cancel_when(monkeypatch, "launcher_on_screen", lambda: f.keys.count(MIN) == 1)
+    assert skydive.hide_again(cancel) == {"cancelled": True}
+    assert f.keys == [MIN]  # zero presses after the cancel
+
+
+def test_a_wake_just_before_an_app_hide_or_the_icon_press_stops_it(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", front="TextEdit")
+    cancel = cancel_when(monkeypatch, "keyboard_owner", lambda: True)  # the last read before the app hide
+    assert skydive.hide_again(cancel) == {"cancelled": True} and f.keys == []
+    f = FakeSkydive(monkeypatch, "typing", front="TextEdit", window_stays=True)
+    cancel = cancel_when(monkeypatch, "_status_item", lambda: True)  # the icon's lookup, just before its press
+    assert skydive.hide_again(cancel, True) == {"cancelled": True} and f.keys == []
+
+
+def test_cancel_waits_for_the_action_in_flight_and_nothing_starts_after(monkeypatch, fast_clock):
+    import threading
+    f = FakeSkydive(monkeypatch, "typing", ignore=2)
+    in_flight, release, done = threading.Event(), threading.Event(), []
+    press = f.press
+
+    def slow_press(key, flags=0):
+        in_flight.set()
+        release.wait(5)
+        press(key, flags)
+        done.append(len(f.keys))
+    monkeypatch.setattr(skydive, "_press", slow_press)
+    cancel = skydive.HideCancel()
+    worker = threading.Thread(target=skydive.hide_again, args=(cancel,))
+    worker.start()
+    assert in_flight.wait(5)
+    threading.Timer(0.1, release.set).start()
+    cancel.set()  # returns once the press in flight has
+    assert done == [1] and f.keys == [MIN]
+    worker.join(5)
+    assert f.keys == [MIN]  # the second press never started
 
 
 def test_the_icon_is_the_first_menu_bar_item_and_its_label_is_logged_once(monkeypatch, fast_clock, capsys):
