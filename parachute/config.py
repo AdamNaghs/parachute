@@ -31,6 +31,7 @@ class Stt:
     language: str = "en"  # auto-detect costs a second encoder pass (~0.85 s)
     initial_prompt: str = "Skydive, Safari, Brave, Finder, Slack, Gmail."  # the wake word is added by stt.build_prompt
     app_vocab: bool = False  # append installed app names to initial_prompt; off: T8 measured WER 1.5% -> 4.1% with it on
+    live_transcript: bool = True  # T1: show the command as you speak, in a box below Skydive, whenever Parachute types it
 
 
 @dataclass
