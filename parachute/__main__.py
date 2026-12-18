@@ -39,7 +39,9 @@ class _Early:
     def __init__(self):
         self.fed = (0, 0.0)  # (samples the capture has fed, clock() when its newest block came)
         self.live = self.opened = self.typed = None  # the Live worker; the pool's open job; its prefix job
-        self.t_confirm = self.t_mic_on = self.mic_on_at = None  # mic_on_at: t_mic_on in samples of the capture
+        self.t_confirm = self.t_mic_on = self.t_capture = None  # t_capture: sky.capturing() first true; None: not seen
+        self.t_cut = self.cut_at = None  # S1b: the prefix cutoff (clock), and in samples of the capture
+        self.stop = threading.Event()  # set by _early_finish: the utterance is over, stop the capture poll
         self.step, self.prefix_words, self.prefix_typed, self.return_ok = "open", 0, False, False
 
 
@@ -82,6 +84,7 @@ class Controller:
         self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
         self.voice_window = False  # delivery=voice: from our ensure_voice to our mute, Skydive listening is ours
+        self.mute_at = None  # S1b: clock() when on_block mutes Skydive (the early_voice mute, put off); None: none
         self.voiced = False  # we turned Skydive's mic on in this session: the guard leaves it, _end turns it off
         self.notice = None  # fixed text for the menu's status line while it applies (VOICE_REPEAT), else None
         self.usage = None  # Skydive's last usage reading (status["usage"]); main() loads the saved one
@@ -93,6 +96,8 @@ class Controller:
     def on_block(self, block) -> None:
         if self.vad.is_speech(block):
             self.last_speech = self.clock()
+        if self.mute_at is not None and self.clock() >= self.mute_at:
+            self._late_mute()
         if self.spotter.feed(block) and not self.paused:  # paused ignores every wake, "Computah, stop" too
             self._on_wake()
         now = self.clock()
@@ -233,6 +238,7 @@ class Controller:
             self.live_shown = None
 
     def _on_wake(self) -> None:
+        self._late_mute()  # S1b: a mute still put off happens now, before this wake reads or presses anything
         self.live_shown, self.live_anchor = None, None
         try:
             self._wake_flow()
@@ -374,16 +380,16 @@ class Controller:
 
     def _early_feed(self, e: "_Early", w, block, speech: bool) -> None:
         """S1, the capture's on_block: feeds the stream, counts the capture's samples (the timebase) and starts
-        the prefix once the audio reaches t_mic_on + EARLY_MARGIN_S."""
+        the prefix once the audio reaches the cutoff + EARLY_MARGIN_S (a sample count: nothing waits here)."""
         e.live.feed(block, speech)
         e.fed = (e.fed[0] + len(block), self.clock())  # one assignment: the pool reads the pair
-        if e.mic_on_at is not None and e.typed is None and e.fed[0] >= e.mic_on_at + EARLY_MARGIN_S * SAMPLE_RATE:
+        if e.cut_at is not None and e.typed is None and e.fed[0] >= e.cut_at + EARLY_MARGIN_S * SAMPLE_RATE:
             e.typed = self.pool.submit(self._early_prefix, e, w)
 
     def _early_open(self, e: "_Early") -> None:
-        """S1, on the pool while the user is still talking: open Skydive, clear its stale draft, turn its mic on and
-        chime. No _quiet_before_speak: in this mode the mic is meant to come on mid-speech. Errors re-raise from
-        e.opened.result(), with e.step."""
+        """S1, on the pool while the user is still talking: open Skydive, clear its stale draft, turn its mic on, wait
+        for its capture to start (S1b: the cutoff) and chime. No _quiet_before_speak: in this mode the mic is meant to
+        come on mid-speech. Errors re-raise from e.opened.result(), with e.step."""
         if not self.active:
             self.active, self.session_start = True, e.t_confirm
             self._flush_mic()
@@ -397,25 +403,46 @@ class Controller:
         if not self.sky.ensure_voice():
             raise RuntimeError("Skydive didn't start listening")
         e.t_mic_on, self.voice_window = self.clock(), True
-        # The timebase: word times are seconds of the captured audio, t_mic_on is the clock. The capture had fed
+        e.step = "capture"  # S1b: AX shows it listening before it hears: the cutoff is when its capture starts
+        e.t_capture = self._capture_start(e)
+        e.t_cut = (e.t_mic_on + CAPTURE_FALLBACK_S if e.t_capture is None else e.t_capture) + CAPTURE_OVERLAP_S
+        # The timebase: word times are seconds of the captured audio, t_cut is the clock. The capture had fed
         # n samples when its newest block came, at `at`; sounddevice hands a block over once its 0.1 s is full and
-        # the capture keeps up (the VAD takes ~1 ms a block), so the audio at t_mic_on ends (t_mic_on - at) s later.
+        # the capture keeps up (the VAD takes ~1 ms a block), so the audio at t_cut ends (t_cut - at) s later.
         # CoreAudio's own input latency (~10 ms, not visible here) is left out: far below half a word.
         n, at = e.fed
-        e.mic_on_at = n + (e.t_mic_on - at) * SAMPLE_RATE
+        e.cut_at = n + (e.t_cut - at) * SAMPLE_RATE
         e.step = "chime"
-        self.chime()
+        self.chime()  # S1b: after the poll, so its ~0.6 s can't hide when the capture started
+
+    def _capture_start(self, e: "_Early") -> float | None:
+        """S1b, on the pool right after ensure_voice: clock() at the first sky.capturing() read that's true, every
+        CAPTURE_POLL_S for up to CAPTURE_WAIT_S after t_mic_on (the time after the read: a late cutoff types a word
+        twice, never drops it). None: not seen by then, no micwatch, or e.stop (the utterance ended)."""
+        while not e.stop.is_set():
+            on = self.sky.capturing()
+            if on:
+                return self.clock()
+            if on is None or self.clock() - e.t_mic_on >= CAPTURE_WAIT_S:
+                return None
+            e.stop.wait(CAPTURE_POLL_S)  # the pool's thread; returns at once when _early_finish sets it
+        return None
 
     def _early_prefix(self, e: "_Early", w) -> None:
-        """S1: type the command words said before Skydive's mic came on (word midpoint before t_mic_on), with
-        Return, while the mic stays on: Skydive joins them with what it hears next (checked by hand). Nothing for a
-        bare wake (a pause after the wake word: Skydive heard all of it), a stop phrase or the start of one (the
-        final parse handles it)."""
+        """S1: type the command words said before Skydive's capture started (S1b: word midpoint before the cutoff),
+        with Return, while the mic stays on: Skydive joins them with what it hears next (checked by hand). Nothing for
+        a bare wake (a pause after the wake word: Skydive heard all of it), a stop phrase or the start of one (the
+        final parse handles it). One word of up to 2 letters ("go") only once a word after the cutoff shows it starts
+        a command; alone it is S1c's short command (a bare wake)."""
         e.step = "prefix"
-        cut = e.mic_on_at / SAMPLE_RATE
-        audio = e.live.audio()[:round(e.mic_on_at + EARLY_MARGIN_S * SAMPLE_RATE)]
-        heard = " ".join(word for word, start, end in self.stt.timed_words(audio) if (start + end) / 2 < cut)
-        parsed = parse_command(heard, w, quiet=True)
+        cut = e.cut_at / SAMPLE_RATE
+        audio = e.live.audio()[:round(e.cut_at + EARLY_MARGIN_S * SAMPLE_RATE)]
+        timed = self.stt.timed_words(audio)
+        said = [word for word, start, end in timed if (start + end) / 2 < cut]
+        parsed = parse_command(" ".join(said), w, quiet=True)
+        if (parsed == ("wake", "short_command") and len(timed) > len(said) and sum(map(str.isalpha, said[-1])) <= 2
+                and parse_command(" ".join(said[:-1]), w, quiet=True) == ("wake", "")):  # the wake word, then it
+            parsed = ("command", said[-1])
         if not parsed or parsed[0] != "command" or stop_prefix(parsed[1], w):
             return
         e.prefix_words, e.step = len(parsed[1].split()), "send_prefix"
@@ -426,11 +453,13 @@ class Controller:
         """S1, after the whole utterance: Skydive heard what came after its mic went on, so nothing more is delivered
         (typing it too would deliver it twice, as with busy_wake "listen"). Every exit mutes Skydive and ends the
         session as the voice flow does: an error (the open, NoComposer, the prefix, Return, anything unexpected), a
-        stop phrase, or a final parse that's now a false trigger."""
+        stop phrase, or a final parse that's now a false trigger. S1b: a command's mute waits for the capture lag (on
+        on_block, via mute_at: the audio loop never sleeps)."""
         failed = None
+        e.stop.set()  # a capture poll still running ends at once: this thread waits for it next
         try:
             e.opened.result()  # re-raises the open's error
-            if e.typed is None:  # the capture ended before t_mic_on + the margin: all of its audio is there
+            if e.typed is None:  # the capture ended before the cutoff + the margin: all of its audio is there
                 e.typed = self.pool.submit(self._early_prefix, e, w)
             e.typed.result()
             if e.prefix_typed and not e.return_ok:
@@ -439,19 +468,28 @@ class Controller:
             failed = err
         except Exception as err:  # billing safety: whatever failed, Skydive's mic must not stay on
             failed = RuntimeError(type(err).__name__)  # the type only: an unexpected message may hold words
-        if e.t_mic_on is not None:
-            self.ledger.log("early_voice", mic_on_s=round(e.t_mic_on - e.t_confirm, 2), prefix_words=e.prefix_words,
-                            prefix_typed=e.prefix_typed, return_ok=e.return_ok)
         parsed = None if failed else parse_command(text, w)
+        delay = 0.0  # S1b: Skydive hears the end of the command up to the capture lag late
+        if parsed and parsed[0] == "command" and e.t_cut is not None:
+            delay = min(e.t_cut - CAPTURE_OVERLAP_S - e.t_mic_on, MUTE_DELAY_CAP_S)
+        if e.t_mic_on is not None:
+            lag = None if e.t_capture is None else round(e.t_capture - e.t_mic_on, 2)
+            self.ledger.log("early_voice", mic_on_s=round(e.t_mic_on - e.t_confirm, 2), prefix_words=e.prefix_words,
+                            prefix_typed=e.prefix_typed, return_ok=e.return_ok, capture_lag_s=lag,
+                            cutoff_s=None if e.t_cut is None else round(e.t_cut - e.t_confirm, 2),
+                            mute_delay_s=round(delay, 2))
         if parsed and parsed[0] == "wake" and not e.prefix_typed:  # a pause after the wake word: Skydive listens on
             return self._voice_listen(w, e.t_mic_on, 0.0, 0.0, delivery="early_voice")
-        self._voice_mute()  # the end of speech (a no-op if the mic never came on)
+        if delay > 0:
+            self.mute_at = self.clock() + delay  # on_block mutes then; a new wake or the session's end, sooner
+        else:
+            self._voice_mute()  # the end of speech (a no-op if the mic never came on)
         listen_s = 0.0
-        if e.t_mic_on is not None:  # no poll ran during the capture: count Skydive's listening here
-            listen_s = round(self.clock() - e.t_mic_on, 2)
+        if e.t_mic_on is not None:  # no poll ran during the capture: count Skydive's listening here, to the mute
+            listen_s = round(self.clock() + delay - e.t_mic_on, 2)
             self.billed_s += listen_s
             self.mic_s_session += listen_s
-            self.last_poll = self.clock()
+            self.last_poll = self.clock() + delay  # the next poll counts from the mute on
         if failed is not None:
             self._error(e.step, failed)
             return self._end("error")  # the fail-safe checks Skydive isn't left listening
@@ -606,6 +644,13 @@ class Controller:
         finally:
             self.voice_window = False
 
+    def _late_mute(self) -> None:
+        """S1b: the mute _early_finish put off (mute_at), now: it's due (on_block), a new wake word came, or the
+        session ends. Never dropped: Skydive's mic must not stay on."""
+        if self.mute_at is not None:
+            self.mute_at = None
+            self._voice_mute()
+
     def _adopt(self) -> dict:
         """A busy Skydive outside our session (a task the user started by hand) that we just turned the mic on for,
         or hold a command for: supervise it so the done rule mutes and hides it, or sends the held command."""
@@ -729,6 +774,7 @@ class Controller:
             return "error"
 
     def _end(self, reason: str) -> None:
+        self._late_mute()  # S1b: before end_session reads or presses anything
         self.held = None  # a held command never outlives its session, and "stop" drops it
         step = self._end_session()
         if step == "busy" and reason != "exit":  # nothing was pressed: keep watching, the done rule ends it
@@ -829,7 +875,8 @@ def _prewarm_wasted(path: str, now: float | None = None) -> dict[str, int]:
 class DryRun:
     """Wraps the skydive module: reads pass through, actions are printed instead of performed."""
 
-    READS = {"is_running", "is_visible", "mic_active", "busy", "state", "reply_on_screen", "last_send", "usage"}
+    READS = {"is_running", "is_visible", "mic_active", "capturing", "busy", "state", "reply_on_screen", "last_send",
+             "usage"}
     RESULTS = {"ensure_typing": True, "ensure_voice": True, "ensure_composer": True, "end_session": "dry-run",
                "clear_draft": 0, "send_prefix": True}
 
@@ -846,8 +893,13 @@ class DryRun:
 BUSY_DROPPED = "Skydive was busy and couldn't listen; say it again when it's done"
 VOICE_REPEAT = "Say your command again after the chime"  # one breath, no keyboard helper: Skydive missed it
 HELPER_PING_S = 0.3  # the delivery-time helper check: short, the user is waiting
-EARLY_MARGIN_S = 0.4  # S1: audio after t_mic_on decoded with the prefix: a word whose midpoint is just before it
+EARLY_MARGIN_S = 0.4  # S1: audio after the cutoff decoded with the prefix: a word whose midpoint is just before it
 # (it's typed) ends up to half its length later, ~0.4 s for a long word, and must be whole to be spelled right
+CAPTURE_POLL_S = 0.05  # S1b: how often sky.capturing() is read after ensure_voice...
+CAPTURE_WAIT_S = 3.0  # ...for at most this long after t_mic_on
+CAPTURE_FALLBACK_S = 1.5  # S1b: capture never seen: assume it started this long after t_mic_on
+CAPTURE_OVERLAP_S = 0.3  # S1b: the cutoff is this long after capture starts: a word Skydive half-heard is typed too
+MUTE_DELAY_CAP_S = 2.0  # S1b: the early_voice mute waits for the capture lag, at most this long
 QUIET_BEFORE_SPEAK_S = 0.3  # silence the local VAD must hear before voice mode presses Speak
 USAGE_EVERY_S = 30.0  # read Skydive's usage notice at most this often during our session (plus once at hiding)
 SPEAK_WAIT_CAP_S = 3.0  # ...but never wait longer than this for it (TV, noisy room): Speak anyway

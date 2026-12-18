@@ -8,6 +8,7 @@ import pytest
 from parachute import skydive
 
 MICWATCH = "349\t0\tcom.apple.mediaremoted\n402\t0\t\n9001\t0\tcom.openai.sky.dive\n692\t{r}\tcom.apple.replayd\n"
+REAL_CAPTURING = skydive.capturing  # conftest guards it; the S1b unit test fakes what it reads
 
 
 def test_parse_micwatch():
@@ -540,6 +541,15 @@ def test_send_command_errors_type_nothing(monkeypatch, fast_clock):
     with pytest.raises(RuntimeError):
         skydive.send_command("x")
     assert f.keys == []
+
+
+def test_capturing_reads_replayd_only_with_micwatch(monkeypatch):
+    """S1b: the capture signal is micwatch's replayd line; with no micwatch, None (can't tell), never built."""
+    monkeypatch.setattr(skydive, "_replayd_input", lambda: True)
+    monkeypatch.setattr(skydive, "_micwatch", lambda: None)
+    assert REAL_CAPTURING() is None
+    monkeypatch.setattr(skydive, "_micwatch", lambda: Path("/nonexistent/micwatch"))
+    assert REAL_CAPTURING() is True
 
 
 def test_replayd_input_false_when_micwatch_hangs(monkeypatch):

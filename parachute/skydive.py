@@ -199,6 +199,13 @@ def _replayd_input() -> bool:
     return _parse_micwatch(out, REPLAYD)
 
 
+def capturing() -> bool | None:
+    """S1b: is Skydive's audio capture running (its mic "takes a second or two to start sometimes" after AX shows it
+    listening)? micwatch's com.apple.replayd input: Skydive records through ScreenCaptureKit, so its own pid never
+    shows; a proxy (any screen recorder trips it). None without micwatch: a passive read, never builds it."""
+    return _replayd_input() if _micwatch() is not None else None
+
+
 def mic_active() -> bool:
     """True if Skydive is listening: from its AX tree, or (only while its panel is hidden) replayd."""
     rows = _ax_rows()
