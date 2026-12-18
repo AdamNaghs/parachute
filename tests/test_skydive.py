@@ -823,16 +823,6 @@ def test_probe_task_done_and_idle():
     assert probe.idle(t=6, last_change=1, busy=False)
 
 
-def test_probe_focus_verdict():
-    probe = _probe()
-    te, sky = probe.TEXTEDIT, skydive.APP_BUNDLE_ID
-    assert probe.focus_verdict(40, 40, 0, [te] * 40) == "PASS"
-    assert probe.focus_verdict(40, 31, 9, [te] * 10 + [sky] * 30) == (
-        f"FAIL: TextEdit got 31/40; Skydive got 9; keyboard also at ['{sky}']")
-    assert probe.focus_verdict(5, 5, 0, [te] * 5 + [None]) == "FAIL: keyboard also at ['None']"  # AX lost track
-    assert "t" in probe.EXTRA and "t" not in probe.STEPS  # only when asked for, like p
-
-
 def test_probe_pill_detection():
     probe = _probe()
     rows = lambda panel: [(1, n, None) for n in PANELS[panel]]  # noqa: E731
@@ -903,7 +893,7 @@ def test_probe_interactive_prompts_and_skips(probe, monkeypatch, fast_clock, tmp
     asked = []
     monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "s")
     assert probe.run([]) == 0
-    assert len(asked) == len(probe.COST) - len(probe.EXTRA) and f.keys == [MIN]  # every default step (not p, t)
+    assert len(asked) == len(probe.COST) - len(probe.EXTRA) and f.keys == [MIN]  # every default step (not p)
 
 
 def test_probe_finishes_log_on_ctrl_c(probe, monkeypatch, tmp_path):

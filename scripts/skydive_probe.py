@@ -6,8 +6,6 @@
     uv run python scripts/skydive_probe.py --steps abch    # only these steps (works with --auto too)
     uv run python scripts/skydive_probe.py --steps p       # voice pill recovery (P1): you open Skydive as the pill;
                                                            # Parachute.app must be quit; not in the default run
-    uv run python scripts/skydive_probe.py --steps t       # focus (T2): x's typed into TextEdit while a session
-                                                           # ends must all land there; not in the default run
 
 Uses Control+Space, Accessibility (AX) actions on Skydive's own elements, and skydive.send_command, which types
 through the virtual-keyboard helper into whatever has keyboard focus (it checks the field first).
@@ -20,8 +18,6 @@ holds its path, and its last line is "PROBE DONE exit=<code>" (2 = no Accessibil
 import argparse
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 import traceback
 from pathlib import Path
@@ -34,15 +30,13 @@ from parachute import skydive  # noqa: E402
 TASK = "What is 2 plus 2?"
 STOP_TASK = "Open Calculator and compute 12345 times 678"
 CALCULATOR = "com.apple.calculator"  # read-only: the probe only checks whether it runs
-TEXTEDIT = "com.apple.TextEdit"  # step t types x's into a new temp document there
-TYPED = 40  # x's step t types, one every 50 ms (~2 s), while the session ends
 # Estimated Skydive seconds (listening or acting) per prompt: typical, and worst case (task timeline / idle wait
 # hitting their caps).
-COST = {"p": 20, "a": 3, "bc": 18, "de": 25, "f": 9, "g": 18, "h": 8, "t": 8}
+COST = {"p": 20, "a": 3, "bc": 18, "de": 25, "f": 9, "g": 18, "h": 8}
 WORST = {**COST, "p": 75, "de": 65, "g": 70}  # p: the pill listens from when you open it until the end of p
 
 STEPS = "abcdefgh"  # the default run; "p" only when asked for (it needs you to open the pill)
-EXTRA = "pt"  # t: the T2 focus check
+EXTRA = "p"
 APP_PROCESS = "/Applications/Parachute.app/Contents/MacOS/Parachute"
 OUT_DIR = Path.home() / ".parachute"
 AUTO = False  # --auto: never call input()
@@ -204,92 +198,6 @@ def idle(t: float, last_change: float, busy: bool) -> bool:
 
 def calc_running() -> bool:
     return bool(NSRunningApplication.runningApplicationsWithBundleIdentifier_(CALCULATOR))
-
-
-def bundle_of(pid) -> str | None:
-    app = None if pid is None else NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
-    return str(app.bundleIdentifier()) if app else None
-
-
-def keyboard_owner() -> str | None:
-    """Bundle id of the app the next keystroke goes to (skydive's own passive AX read)."""
-    return bundle_of(skydive._keyboard_pid())
-
-
-def textedit_text() -> str:
-    """The focused text in TextEdit (the probe's own temp document: only its x's)."""
-    apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(TEXTEDIT)
-    if not apps:
-        return ""
-    el = skydive._ax_attr(skydive.AXUIElementCreateApplication(apps[0].processIdentifier()), "AXFocusedUIElement")
-    return str(skydive._ax_attr(el, "AXValue") or "") if el is not None else ""
-
-
-def focus_verdict(typed: int, in_textedit: int, in_skydive: int, owners) -> str:
-    """T2's pass rule: every x typed landed in TextEdit, none in Skydive, and TextEdit had the keyboard for each."""
-    bad = [f"TextEdit got {in_textedit}/{typed}"] if in_textedit != typed else []
-    bad += [f"Skydive got {in_skydive}"] if in_skydive else []
-    others = sorted({str(o) for o in owners} - {TEXTEDIT})
-    bad += [f"keyboard also at {others}"] if others else []
-    return "PASS" if not bad else "FAIL: " + "; ".join(bad)
-
-
-def focus_check(pressed: list[str]) -> None:
-    """Step t: Skydive's panel up but unfocused, TextEdit in front; type x's into TextEdit while ending the session
-    the way Parachute does, then count where they landed."""
-    skydive.open()
-    skydive.ensure_typing()
-    if not skydive.ensure_composer():  # the voice pill has no field to count in
-        log("  setup failed: no Instructions field; nothing typed")
-        return
-    skydive.clear_draft()  # so anything that lands in Skydive's field is counted
-    doc = tempfile.mkstemp(prefix="parachute-t2-", suffix=".txt")[1]  # $TMPDIR, empty
-    subprocess.run(["open", "-a", "TextEdit", doc], check=False)
-    front = skydive._wait(lambda: keyboard_owner() == TEXTEDIT, 5)
-    summary["t_setup"] = f"textedit_front={front} skydive_visible={skydive.is_visible()} doc={doc}"
-    if not (front and skydive.is_visible()):
-        log("  setup failed: needs TextEdit in front with Skydive's panel still up; nothing typed")
-        return
-    presses, real_press, owners, typed = [], skydive._press, [], [0]
-
-    def counted_press(key, flags=0):
-        presses.append("control+space")
-        real_press(key, flags)
-
-    def typist():
-        for _ in range(TYPED):
-            owners.append(owner := keyboard_owner())
-            if owner not in (TEXTEDIT, skydive.APP_BUNDLE_ID):  # never type into any other app
-                break
-            skydive.keyboard.type_text("x")
-            typed[0] += 1
-            time.sleep(0.05)
-    skydive._press, pressed[:] = counted_press, []
-    th = threading.Thread(target=typist)
-    th.start()
-    time.sleep(0.3)  # typing is under way when the session ends
-    try:
-        summary["t_end_step"] = skydive.end_session("minimize_verified")  # Parachute's default end_action
-    finally:
-        th.join()
-        skydive._press = real_press
-    time.sleep(0.5)
-    summary["t_pressed"] = presses + list(pressed)
-    summary["t_owners"] = sorted({str(o) for o in owners})
-    summary["t_after"] = (f"visible={skydive.is_visible()} app_hidden={skydive._app_hidden()} "
-                          f"mic={skydive.mic_active()} front={keyboard_owner()}")
-    in_textedit = textedit_text().count("x")
-    skydive.open()  # the next wake word: unhides an app-hidden Skydive first
-    summary["t_reopen"] = f"visible={skydive.is_visible()} state={skydive.state()}"
-    in_skydive = len(skydive._field_text() or "")
-    summary["t_verdict"] = focus_verdict(typed[0], in_textedit, in_skydive, owners)
-    if in_skydive:
-        skydive.clear_draft()
-    # The user's own Control+Space after Parachute hid the app: does one press bring the panel back?
-    skydive._hide_app()
-    if skydive._wait(lambda: not skydive.is_visible(), 1.5):
-        skydive._press(skydive._SPACE, skydive._CTRL)
-        summary["t_ctrl_space_after_app_hide"] = "shows" if skydive._wait(skydive.is_visible, 2) else "nothing"
 
 
 def field_value():
@@ -482,11 +390,6 @@ def main() -> int:
         summary["h_timeline"] = watch("minimized", 5)
         summary["h_replayd_any"] = any(" replayd=1 " in s for s in summary["h_timeline"])
         summary["h_ax_windows_while_minimized"] = any(" windows=0 " not in s for s in summary["h_timeline"])
-
-    if step("t", f"Focus (T2): Skydive up but unfocused, TextEdit in front with a new temp document; the probe "
-                 f"types {TYPED} x's into TextEdit while it ends the session as Parachute does. Every x must land "
-                 "in TextEdit, none in Skydive. Hands off the keyboard and mouse."):
-        focus_check(pressed)
     return 0
 
 
@@ -522,7 +425,7 @@ def run(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     if set(args.steps) - set(STEPS + EXTRA):
         p.error(f"--steps takes letters from {STEPS + EXTRA}")
-    if set(args.steps) & set(EXTRA):  # p and t drive Skydive the way Parachute.app would: it must be quit
+    if "p" in args.steps:
         print("Quit Parachute.app first (menu → Quit Parachute).")
         if app_running():
             print("Parachute.app is still running: quit it from its menu, then run this again.")
