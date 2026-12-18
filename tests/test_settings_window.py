@@ -52,6 +52,8 @@ def test_every_setting_control_writes_a_whitelisted_key_with_the_values_it_offer
         assert [v for v, _ in sw.OPTIONS[key]] == list(values)
     assert [label for _, label in sw.OPTIONS["capture.end_silence_s"]] == ["0.5 s", "0.8 s", "1.2 s", "1.6 s"]
     assert ("switch", "log.debug", "Debug logging (records what you say)", None) in sw.rows()
+    assert ("switch", "stt.live_transcript", "Show what you say",  # T1, draft wording
+            "While Parachute transcribes a command, a box below Skydive shows what it hears.") in sw.rows()
 
 
 def test_values_for_the_defaults(tmp_path):
@@ -67,6 +69,7 @@ def test_values_for_the_defaults(tmp_path):
         "skydive.done_grace_s": 1, "skydive.reply_linger_s": 2, "wake.word": "computah"}
     assert v["wake.aliases"] == Config().wake.aliases and v["wake.stop_phrases"] == Config().wake.stop_phrases
     assert v["stt.initial_prompt"] == ["Skydive", "Safari", "Brave", "Finder", "Slack", "Gmail"]
+    assert v["stt.live_transcript"] is True
     assert v["delivery_note"].startswith("Say “Computah”, wait for the chime, then speak:")
     assert (v["language_note"], v["helper"]) == ("", "Not installed")
 

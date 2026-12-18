@@ -1,7 +1,9 @@
 """Local speech-to-text: Whisper large-v3-turbo (mlx-whisper) or Parakeet TDT 0.6B v3 (parakeet-mlx), chosen by
 stt.model. OWNER: task T2."""
+import contextlib
 import re
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -156,6 +158,7 @@ class Transcriber:
         self.model, self.backend = cfg.model, backend(cfg.model)
         self.supports_language = self.backend == "whisper"  # Parakeet v3 detects the language itself: no parameter
         self._prompt_key = self._parakeet = self._decoding = self._path = None
+        self.lock = threading.Lock()  # T1b: every model use (warm, batch, Parakeet's live stream) holds it
         if self.backend == "parakeet" and cfg.language and cfg.language not in PARAKEET_LANGUAGES:  # kept: no switch
             print(f"stt: Parakeet doesn't support language {cfg.language[:10]!r}; choose Whisper in Speech Model "
                   "for it", flush=True)
@@ -182,40 +185,69 @@ class Transcriber:
     def transcribe(self, audio: np.ndarray) -> str:
         """16 kHz mono float32 audio -> stripped text."""
         t0 = time.monotonic()
-        if self.backend == "parakeet":
-            text, language = self._parakeet_text(audio), "n/a"
-        else:
-            # mlx-whisper caches the loaded model per repo, so repeated calls don't reload weights.
-            result = mlx_whisper.transcribe(
-                audio.astype(np.float32, copy=False),
-                path_or_hf_repo=self._model_path(),
-                initial_prompt=self._prompt() or None,
-                language=self.cfg.language or None,  # "" = auto-detect
-                condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
-            )
-            text, language = result["text"].strip(), result.get("language")
+        with self.lock:
+            if self.backend == "parakeet":
+                text, language = self._parakeet_text(audio), "n/a"
+            else:
+                # mlx-whisper caches the loaded model per repo, so repeated calls don't reload weights.
+                result = mlx_whisper.transcribe(
+                    audio.astype(np.float32, copy=False),
+                    path_or_hf_repo=self._model_path(),
+                    initial_prompt=self._prompt() or None,
+                    language=self.cfg.language or None,  # "" = auto-detect
+                    condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
+                )
+                text, language = result["text"].strip(), result.get("language")
         debug(lambda: f"stt[{self.backend}]: {text!r} (language {language}, {time.monotonic() - t0:.2f} s, "
                       f"{len(audio) / 16000:.2f} s of audio)")
         return text
 
-    def _parakeet_text(self, audio: np.ndarray) -> str:
-        """In memory: parakeet-mlx's own transcribe() reads files through ffmpeg, which the app doesn't bundle."""
+    @contextlib.contextmanager
+    def stream(self):
+        """T1b, Parakeet: its streaming decoder, for the live transcript; yields add(audio) -> (final, draft) text.
+        The caller holds self.lock until it closes. keep_original_attention: parakeet-mlx's default switches the
+        shared model's encoder to local attention until the stream closes; kept, the batch transcription (which
+        types the command) always runs on the model as loaded. Decoded with the batch's own config (the L1 booster),
+        passed by reference and never changed; the typed text still comes from the batch transcription."""
         import mlx.core as mx
-        from parakeet_mlx import Beam, DecodingConfig, boost, from_pretrained
-        from parakeet_mlx.audio import get_logmel
 
+        def text(tokens) -> str:
+            return "".join(t.text for t in tokens).replace("<unk>", "")
+        with self._load_parakeet().transcribe_stream(keep_original_attention=True,
+                                                     decoding_config=self._parakeet_decoding()) as s:
+            def add(audio: np.ndarray) -> tuple[str, str]:
+                s.add_audio(mx.array(audio.astype(np.float32, copy=False)))
+                return text(s.finalized_tokens), text(s.draft_tokens)
+            yield types.SimpleNamespace(add=add)
+
+    def _load_parakeet(self):
+        from parakeet_mlx import from_pretrained
         if self._parakeet is None:
             model = from_pretrained(self._model_path())
             if model.preprocessor_config.sample_rate != 16000:
                 raise RuntimeError(f"{self.model} expects {model.preprocessor_config.sample_rate} Hz audio, not 16 kHz")
             self._parakeet = model
+        return self._parakeet
+
+    def _parakeet_decoding(self):
+        """The one decoding config (Beam + the L1 booster) for batch and stream; rebuilt when the prompt changes."""
+        from parakeet_mlx import Beam, DecodingConfig, boost
+
         self._prompt()  # a menu change to initial_prompt or app_vocab clears _decoding
         if self._decoding is None:
             wake = {w.strip().lower() for w in [self.wake_word, *self.aliases]}
             weights = {w: WAKE_BOOST if w in wake else BOOST for w in boost_words(self.prompt, self.aliases)}
             self._decoding = DecodingConfig(decoding=Beam(booster=boost.lift(
-                boost.prebind(str.lower, once_words(weights, wake)), self._parakeet.vocabulary)))
+                boost.prebind(str.lower, once_words(weights, wake)), self._load_parakeet().vocabulary)))
+        return self._decoding
+
+    def _parakeet_text(self, audio: np.ndarray) -> str:
+        """In memory: parakeet-mlx's own transcribe() reads files through ffmpeg, which the app doesn't bundle."""
+        import mlx.core as mx
+        from parakeet_mlx.audio import get_logmel
+
+        decoding = self._parakeet_decoding()
         # float32, as its own load_audio returns (a bfloat16 input breaks its STFT view)
         mel = get_logmel(mx.array(audio.astype(np.float32, copy=False)), self._parakeet.preprocessor_config)
-        text = self._parakeet.generate(mel, decoding_config=self._decoding)[0].text
+        text = self._parakeet.generate(mel, decoding_config=decoding)[0].text
         return " ".join(text.replace("<unk>", " ").split())  # <unk>: a token it couldn't spell (seen on Aman)

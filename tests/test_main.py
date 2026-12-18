@@ -21,6 +21,41 @@ from parachute.ledger import Ledger, report
 BLOCK = np.zeros(1600, dtype=np.float32)
 
 
+class FakeOverlay:
+    """T1b: the live box, recorded; the real panel is never built in tests."""
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):  # show / finish / hide
+        return lambda *a: self.calls.append((name, *a))
+
+
+class FakeLive:
+    """T1b: the live worker. script: (final, draft) texts it reports while the capture runs (at close())."""
+    script, made = [], []
+
+    def __init__(self, stt, on_text):
+        self.on_text, self.closed = on_text, False
+        FakeLive.made.append(self)
+
+    def feed(self, block, speech):
+        pass
+
+    def close(self):
+        for final, draft in FakeLive.script:
+            self.on_text(final, draft)
+        FakeLive.script, self.closed = [], True
+
+
+@pytest.fixture(autouse=True)
+def fake_live(monkeypatch):
+    box = FakeOverlay()
+    monkeypatch.setattr(m, "overlay", box)
+    monkeypatch.setattr(m, "Live", FakeLive)
+    FakeLive.script, FakeLive.made = [], []
+    return box
+
+
 @pytest.fixture(autouse=True)
 def tmp_settings(tmp_path, monkeypatch):
     """Tests never read or write the real ~/.parachute/settings.json (main() and apply_settings read it), nor take
@@ -61,6 +96,9 @@ class Sky:
     def reply_on_screen(self):
         return self.reply
 
+    def frame(self):  # T1b-3: Skydive's frame for the live box; a read, like busy(): not in calls. None: not up
+        return None
+
     def usage(self):  # a read, like busy(): not in calls
         self.usage_reads += 1
         return self.usage_shown
@@ -89,6 +127,8 @@ class Vad:
 
 
 class Stt:
+    backend = "parakeet"
+
     def __init__(self):
         self.texts, self.seen, self.sky = [], [], None
 
@@ -2025,3 +2065,179 @@ def test_voice_mode_logs_a_loop_in_the_spoken_command(voice, monkeypatch):
     voice.run(["Computah", "computah computah computah computah computah"], VOICE_SPEECH)
     loops = [e for e in voice.events() if e["event"] == "stt_loop"]
     assert loops and set(loops[0]) == {"ts", "event", "words", "run"} and loops[0]["run"] == 5
+
+
+# --- T1b: the live transcript box ---
+
+def live_env(env, monkeypatch, *script):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    FakeLive.script = list(script)
+    return env
+
+
+def test_live_box_shows_the_command_without_the_wake_word_then_the_typed_text(env, monkeypatch, fake_live):
+    live_env(env, monkeypatch, ("Computah, open", ""), ("Computah, open Saf", "ari and"))
+    env.sky.frame = lambda: (10.0, 20.0, 300.0, 60.0)
+    env.say("Computah, open Safari")
+    assert fake_live.calls == [("show", "open", "", (10.0, 20.0, 300.0, 60.0)),
+                               ("show", "open Saf", " ari and", (10.0, 20.0, 300.0, 60.0)),
+                               ("finish", "open Safari", 2.0)]
+    assert FakeLive.made[0].closed
+
+
+LAUNCHER_ONLY, BOTH = (601.0, 6.0, 509.0, 116.0), (601.0, 6.0, 509.0, 164.0)  # T1b-3, measured: + the backdrop
+
+
+def box_top_left(anchor):
+    """Where overlay.place puts the 131x39 box for this anchor, top-left, on the measured 1710x1107 screen."""
+    from parachute import overlay
+    screen = ((0.0, 0.0, 1710.0, 1107.0), (0.0, 0.0, 1710.0, 1073.0))
+    x, y = overlay.place((131, 39), anchor, [screen], screen, 1107)
+    return x, 1107 - y - 39
+
+
+def test_live_box_rereads_skydives_frame_until_known_then_moves_below_it_after_the_open(env, monkeypatch, fake_live):
+    """T1b-3: Skydive isn't up at the first preview (the box goes under the menu bar, or the run's last spot); the
+    frame is read again per preview only while unknown; once Parachute has opened Skydive, one read before typing
+    moves the box below the launcher and composer; one more at finish (Skydive may still be animating)."""
+    frames = iter([None, LAUNCHER_ONLY, BOTH, BOTH])
+    reads = []
+    env.sky.frame = lambda: reads.append(1) or next(frames)
+    env.sky.send_command = lambda cmd: fake_live.calls.append(("typed", cmd))
+    live_env(env, monkeypatch, ("Computah, open", ""), ("Computah, open Saf", ""), ("Computah, open Safari", ""))
+    env.say("Computah, open Safari")
+    assert len(reads) == 4  # preview 1: None; preview 2: the launcher; preview 3: none; before typing; at finish
+    assert fake_live.calls == [("show", "open", "", None), ("show", "open Saf", "", LAUNCHER_ONLY),
+                               ("show", "open Safari", "", LAUNCHER_ONLY), ("show", "open Safari", "", BOTH),
+                               ("typed", "open Safari"), ("finish", "open Safari", 2.0)]
+    assert box_top_left(BOTH) == (790.0, 178.0)
+
+
+def test_live_box_moves_at_finish_if_skydive_was_still_animating(env, monkeypatch, fake_live):
+    frames = iter([LAUNCHER_ONLY, LAUNCHER_ONLY, BOTH])
+    env.sky.frame = lambda: next(frames)
+    live_env(env, monkeypatch, ("Computah, open Safari", ""))
+    env.say("Computah, open Safari")
+    assert fake_live.calls == [("show", "open Safari", "", LAUNCHER_ONLY), ("show", "open Safari", "", BOTH),
+                               ("finish", "open Safari", 2.0)]
+
+
+@pytest.mark.parametrize("later", [LAUNCHER_ONLY, None])  # None: AX lost Skydive; the box keeps its spot
+def test_live_box_stays_put_when_skydives_frame_is_unchanged_or_gone(env, monkeypatch, fake_live, later):
+    frames = iter([LAUNCHER_ONLY, later, later])
+    env.sky.frame = lambda: next(frames)
+    live_env(env, monkeypatch, ("Computah, open Safari", ""))
+    env.say("Computah, open Safari")
+    assert fake_live.calls == [("show", "open Safari", "", LAUNCHER_ONLY), ("finish", "open Safari", 2.0)]
+
+
+def test_whisper_box_lands_below_skydive_then_keeps_the_runs_last_spot(env, monkeypatch, fake_live):
+    """T1b-3: Whisper has no previews, so the box isn't up before finish: one read there places the typed text
+    below the launcher and composer (show, then finish at once: the same as finish alone, positioned). A later
+    finish whose read finds no frame is finish alone: the overlay keeps the run's last anchor
+    (test_overlay.py::test_the_last_anchor_is_kept_for_this_run)."""
+    frames = iter([BOTH, None])
+    env.sky.frame = lambda: next(frames)
+    live_env(env, monkeypatch)
+    env.stt.backend = "whisper"
+    env.say("Computah, open Safari")
+    assert FakeLive.made == [] and fake_live.calls == [("show", "open Safari", "", BOTH),
+                                                       ("finish", "open Safari", 2.0)]
+    assert box_top_left(BOTH) == (790.0, 178.0)
+    env.say("Computah, open Notes")
+    assert fake_live.calls[2:] == [("finish", "open Notes", 2.0)]
+
+
+@pytest.mark.parametrize("live", [
+    ["Computah"],  # a bare wake
+    ["Computah, stop"],  # a stop phrase
+    ["Computah, never"],  # the start of one ("never mind")
+    ["Computah, a"],  # a short command (S1c)
+    ["computah computah computah computah"],  # a loop (L1)
+    ["Hello there"],  # no wake word: a false trigger
+])
+def test_live_box_never_flashes_for_what_wont_be_typed(env, monkeypatch, fake_live, live):
+    live_env(env, monkeypatch, *[(t, "") for t in live])
+    env.say(live[0], "stop")  # a bare wake's follow-up: a stop phrase, never typed either
+    assert [c for c in fake_live.calls if c[0] == "show"] == []
+
+
+@pytest.mark.parametrize("heard", [("Computah", ""), ("Computer.", ""), ("Computah,", " computah")])
+def test_live_box_never_flashes_across_a_rechime(env, monkeypatch, fake_live, heard):
+    """L1b's re-chime (a follow-up that is only the wake word): no box, and overlay.hide() before each re-chime."""
+    live_env(env, monkeypatch, heard)
+    env.ctl.chime = lambda: fake_live.calls.append(("chime",))
+    transcribe = env.stt.transcribe
+    env.stt.transcribe = lambda audio: (setattr(FakeLive, "script", [heard]), transcribe(audio))[1]  # every capture
+    env.say("Computah", "Computah", "Computah", "Computah")
+    assert fake_live.calls == [("chime",), ("hide",), ("chime",), ("hide",), ("chime",)]
+    assert len(FakeLive.made) == 4 and [e["event"] for e in env.events()] == ["wake", "rechime", "rechime",
+                                                                              "no_followup"]
+
+
+def test_live_box_never_flashes_for_babble_before_the_wake_word(env, monkeypatch, fake_live):
+    """L1b: speech-like noise decoded as words before the wake word is a false trigger; its live text never shows,
+    not even once a command seems to follow."""
+    live_env(env, monkeypatch, ("Yeah.", ""), ("Yeah. Comp", "uter"), ("Yeah. Computer,", " open"),
+             ("Yeah. Computer, open Safari", ""), ("Slack brave computer.", ""))
+    env.say("Yeah. Computer.")
+    assert fake_live.calls == [] and env.sky.calls == []
+    assert [e["event"] for e in env.events()] == ["wake", "false_trigger"]
+
+
+def test_live_box_hides_when_the_command_isnt_typed(env, monkeypatch, fake_live):
+    live_env(env, monkeypatch, ("Computah, open Safari", ""))
+    env.sky.working = True  # busy since the wake check: busy_refused, nothing typed
+    monkeypatch.setattr(m.Controller, "_wake_flow", lambda self: self._live_text("Computah, open Safari", "",
+                                                                                   self.cfg.wake, False))
+    env.say("Computah, open Safari")
+    assert [c[0] for c in fake_live.calls] == ["show", "hide"]
+
+
+def test_live_box_off_and_busy_skydive_get_no_live_worker(env, monkeypatch, fake_live):
+    live_env(env, monkeypatch)
+    env.cfg.stt.live_transcript = False
+    env.say("Computah, open Safari")
+    assert FakeLive.made == [] and fake_live.calls == []  # off: no worker, no box (not even the typed text)
+    env.cfg.stt.live_transcript, env.cfg.skydive.busy_wake, env.sky.working = True, "queue", True
+    env.say("Computah, open Finder")
+    assert FakeLive.made == []  # Skydive is busy: nothing is typed now
+
+
+def test_whisper_never_previews_the_box_shows_only_the_typed_text(env, monkeypatch, fake_live):
+    """T1b-2: Whisper can't stream, so no live worker runs (stt.preview is gone): the box stays hidden while the user
+    speaks and shows the typed text via finish, as Parakeet's does."""
+    live_env(env, monkeypatch, ("Computah, open", ""))
+    env.stt.backend = "whisper"
+    env.say("Computah, open Safari")
+    assert FakeLive.made == [] and fake_live.calls == [("finish", "open Safari", 2.0)]
+    env.say("Computah", "open Notes")  # a bare wake's follow-up too
+    assert FakeLive.made == [] and fake_live.calls[1:] == [("finish", "open Notes", 2.0)]
+
+
+def test_live_box_follow_up_after_a_bare_wake(env, monkeypatch, fake_live):
+    live_env(env, monkeypatch)
+    env.say("Computah", "open Notes")
+    assert len(FakeLive.made) == 2 and fake_live.calls == [("finish", "open Notes", 2.0)]  # a worker per capture
+    env.sky.frame = lambda: None
+    env.ctl._live_text("open No", "tes", env.cfg.wake, True)  # the follow-up has no wake word: the final's own rule
+    env.ctl._live_text("open No", "tes", env.cfg.wake, False)  # but a first capture without one is a false trigger
+    assert fake_live.calls[1:] == [("show", "open No", " tes", None)]
+
+
+def test_voice_mode_hides_the_box_before_skydive_listens(voice, monkeypatch, fake_live):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    FakeLive.script = [("Computah, open Safari", "")]
+    monkeypatch.setattr(m.Controller, "_helper_answers", lambda self: False)  # no helper: Skydive hears it again
+    voice.run(["Computah, open Safari", "open Safari"], VOICE_SPEECH)
+    assert [c[0] for c in fake_live.calls] == ["show", "hide"]
+
+
+def test_the_live_text_is_never_logged(env, monkeypatch, fake_live, capsys, debug_on):
+    live_env(env, monkeypatch, ("Computah, open secret", " plans"))
+    env.say("Computah, open Safari")
+    assert "secret" not in capsys.readouterr().out
+    assert "secret" not in env.path.read_text()
+    assert [e["event"] for e in env.events()] == ["wake", "command"]  # the ledger is unchanged

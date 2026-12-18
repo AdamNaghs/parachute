@@ -1196,3 +1196,30 @@ def test_usage_ignores_text_fields_and_a_cousin_resets(monkeypatch):
         "b": {"AXRole": "AXGroup", "AXChildren": ["when"]},
         "when": {"AXRole": "AXStaticText", "AXValue": "Resets Fri"}})  # not a sibling: another group
     assert skydive.usage() == {"window": "weekly", "used_pct": 3, "resets": None}
+
+
+def test_frame_spans_the_launcher_and_the_composer_backdrop_below_it(monkeypatch):
+    """T1b-3, the measured windows (1710x1107 screen, 34 pt menu bar): the box (131x39) goes GAP below the lower
+    bottom edge, centred on the launcher: top-left (790, 178); launcher only: y 122 + GAP = 130. Fakes only."""
+    from types import SimpleNamespace as NS
+
+    from parachute import overlay
+    wins = {"Skydive Launcher": (601, 6, 509, 116), "Skydive composer backdrop": (657, 0, 397, 170)}
+
+    def attr(w, name):
+        x, y, ww, h = wins[w]
+        return {"AXTitle": w, "AXPosition": NS(x=x, y=y), "AXSize": NS(width=ww, height=h)}[name]
+    monkeypatch.setattr(skydive, "_ax_attr", attr)
+    monkeypatch.setattr(skydive, "AXValueGetValue", lambda v, kind, _: (True, v))
+    screen = ((0.0, 0.0, 1710.0, 1107.0), (0.0, 0.0, 1710.0, 1073.0))
+
+    def box_top_left(anchor):
+        x, y = overlay.place((131, 39), anchor, [screen], screen, 1107)
+        return x, 1107 - y - 39
+    for roots in (list(wins), list(wins)[::-1]):  # either order in AX
+        monkeypatch.setattr(skydive, "_ax_roots", lambda: roots)
+        assert skydive.frame() == (601.0, 6.0, 509.0, 164.0) and box_top_left(skydive.frame()) == (790.0, 178.0)
+    monkeypatch.setattr(skydive, "_ax_roots", lambda: ["Skydive Launcher"])
+    assert skydive.frame() == (601.0, 6.0, 509.0, 116.0) and box_top_left(skydive.frame()) == (790.0, 130.0)
+    monkeypatch.setattr(skydive, "_ax_roots", lambda: ["Skydive composer backdrop"])  # no launcher: not up
+    assert skydive.frame() is None

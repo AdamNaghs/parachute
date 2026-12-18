@@ -56,7 +56,9 @@ TABS = (
                      ("switch", "paused", "Pause listening",
                       "Parachute ignores the wake word until you turn this off."))),
         ("Delivery", (("segment", "skydive.delivery", "How commands reach Skydive", None),
-                      ("note", "delivery_note", None, None))),
+                      ("note", "delivery_note", None, None),
+                      ("switch", "stt.live_transcript", "Show what you say",
+                       "While Parachute transcribes a command, a box below Skydive shows what it hears."))),
         ("This week", (("bars", "week", None, None), ("allowance", "usage", "Skydive allowance", None))),
     )),
     ("Wake Word", "mic", (

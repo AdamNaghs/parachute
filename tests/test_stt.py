@@ -18,6 +18,7 @@ CLIPS = ROOT / "testdata/clips/stt"
 
 
 REAL_MODEL_TESTS = {"test_transcribes_command", "test_parakeet_no_longer_loops_on_the_wake_word",
+                    "test_parakeet_live_stream_on_a_clip",
                     "test_parakeet_invents_no_app_names_from_babble_before_the_wake_word"}
 
 
@@ -337,6 +338,122 @@ def test_parakeet_no_longer_loops_on_the_wake_word(tmp_path):
     t._decoding = None  # the app's own
     text = t.transcribe(audio)
     assert loop_counts(text, Wake())[1] < 3 and parse_command(text, Wake()) in (("wake", ""), ("wake", "short_command"))
+
+
+# --- T1b: the live transcript worker (audio.Live) on a Transcriber ---
+
+class StreamingFake(FakeParakeet):
+    """FakeParakeet with parakeet-mlx's streaming API; events: what ran, in order, from any thread."""
+    def __init__(self, events):
+        super().__init__()
+        self.events, self.configs = events, []
+
+    def generate(self, mel, decoding_config):
+        self.events.append("batch")
+        self.configs.append(decoding_config)
+        return super().generate(mel, decoding_config)
+
+    def transcribe_stream(self, keep_original_attention=False, decoding_config=None, **kw):
+        events, outer = self.events, self
+
+        class S:
+            finalized_tokens, draft_tokens = [], []
+
+            def __enter__(self):
+                events.append(("enter", keep_original_attention, type(decoding_config.decoding).__name__))
+                outer.configs.append(decoding_config)
+                return self
+
+            def __exit__(self, *a):
+                events.append("exit")
+
+            def add_audio(self, audio):
+                events.append(("add", audio.shape[0]))
+                self.finalized_tokens = [type("T", (), {"text": " Computah,"})()]
+                self.draft_tokens = [type("T", (), {"text": " open<unk>"})()]
+        return S()
+
+
+def wait_until(pred, timeout=5.0):
+    import time
+    end = time.monotonic() + timeout
+    while not pred() and time.monotonic() < end:
+        time.sleep(0.01)
+    return pred()
+
+
+def test_live_stream_is_closed_before_the_batch_transcription_runs(monkeypatch):
+    """The stream holds stt.lock from open to close: a batch transcription asked for meanwhile waits for it."""
+    import threading
+
+    import parakeet_mlx
+
+    import parachute.stt as stt
+    from parachute.audio import Live
+    events, texts = [], []
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda repo: StreamingFake(events))
+    monkeypatch.setattr(parakeet_mlx.audio, "get_logmel", lambda x, cfg: "mel")
+    t = stt.Transcriber(Stt(model=PARAKEET, app_vocab=False), "computah")
+    live = Live(t, lambda final, draft: texts.append((final, draft)))
+    for _ in range(12):  # 1.2 s in 0.1 s blocks: two 0.5 s chunks
+        live.feed(np.zeros(1600, np.float32), True)
+    assert wait_until(lambda: len(texts) == 2)
+    booster = t._decoding.decoding.booster
+    batch = threading.Thread(target=t.transcribe, args=(np.zeros(1600, np.float32),))
+    batch.start()
+    batch.join(0.2)
+    assert batch.is_alive() and "batch" not in events  # waiting for the lock the stream holds
+    live.close()
+    batch.join(5)
+    assert events == [("enter", True, "Beam"), ("add", 8000), ("add", 8000), "exit", "batch"]
+    stream_cfg, batch_cfg = t._parakeet.configs
+    assert stream_cfg is batch_cfg is t._decoding  # one shared config (the L1 booster), never replaced or copied
+    assert batch_cfg.decoding.booster is booster  # the stream didn't change it
+    assert texts[0] == (" Computah,", " open")  # <unk> dropped; the draft keeps its space
+
+
+def test_live_stream_starts_no_chunk_in_trailing_silence(monkeypatch):
+    import parakeet_mlx
+
+    import parachute.stt as stt
+    from parachute.audio import Live
+    events = []
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda repo: StreamingFake(events))
+    t = stt.Transcriber(Stt(model=PARAKEET, app_vocab=False), "computah")
+    live = Live(t, lambda final, draft: None)
+    for _ in range(5):
+        live.feed(np.zeros(1600, np.float32), True)  # 0.5 s of speech: one chunk
+    assert wait_until(lambda: ("add", 8000) in events)
+    for _ in range(15):
+        live.feed(np.zeros(1600, np.float32), False)  # then the VAD hears silence: 1.5 s more, no chunk starts
+    import time
+    time.sleep(0.2)
+    live.close()
+    assert events.count(("add", 8000)) == 1 and events[-1] == "exit"
+
+
+@pytest.mark.skipif(not _parakeet_cached(), reason="Parakeet model not downloaded")
+def test_parakeet_live_stream_on_a_clip():
+    """Offline, the real model: the live text of a clip reads like it, and the batch transcription after the stream
+    is exactly what it was before (the shared model is never changed)."""
+    import parachute.stt as stt
+    from parachute.audio import Live
+    from parachute.config import Wake
+    path = CLIPS / "daniel_safari.wav"  # made if missing, as test_transcribes_command does: testdata/ isn't tracked
+    if not path.exists():
+        subprocess.run([ROOT / "scripts/make_clips.sh", CLIPS, "Daniel (English (UK))",
+                        "Computah, open Safari and go to apple.com", "daniel_safari"], check=True)
+    with wave.open(str(path)) as f:
+        audio = np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
+    t = stt.Transcriber(Stt(), Wake().word, Wake().aliases)
+    before = t.transcribe(audio)
+    texts = []
+    live = Live(t, lambda final, draft: texts.append(final + draft))
+    for i in range(0, len(audio) - len(audio) % 1600, 1600):
+        live.feed(audio[i:i + 1600], True)
+    assert wait_until(lambda: len(texts) >= len(audio) // 8000, timeout=30)
+    live.close()
+    assert "safari" in texts[-1].lower() and t.transcribe(audio) == before
 
 
 @pytest.mark.skipif(not _parakeet_cached(), reason="Parakeet model not downloaded")

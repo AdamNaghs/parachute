@@ -45,6 +45,7 @@ VALID = {
     "stt.model": lambda v: type(v) is str and v in STT_MODELS,  # exact repo ids only: never a path or another repo
     "stt.initial_prompt": lambda v: isinstance(v, str) and len(v) <= 300 and v.isprintable(),  # no newlines
     "stt.app_vocab": _bool,
+    "stt.live_transcript": _bool,  # T1: the live transcript box below Skydive
     "guard.enabled": _bool,
     "log.debug": _bool,  # debug: lines include transcripts; real booleans only
     "paused": _bool,
