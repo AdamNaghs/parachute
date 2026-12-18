@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/AdamNaghs/parachute/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/AdamNaghs/parachute/test.yml?branch=main&label=CI&logo=github" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/macOS-14.2%2B-black?logo=apple" alt="macOS 14.2+">
   <img src="https://img.shields.io/badge/Apple%20silicon-required-black" alt="Apple silicon required">
 </p>
