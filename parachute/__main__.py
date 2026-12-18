@@ -162,21 +162,21 @@ class Controller:
         """Record and transcribe one utterance. followup (after the bare wake word's chime): only audio from after
         the chime counts (the lookback still holds the wake word), and None if nobody speaks within
         capture.followup_wait_s. live_wake (T1b; the running wake config): show what's heard while it's said, if
-        stt.live_transcript is on."""
+        stt.live_transcript is on and the model is Parakeet (T1b-2: Whisper shows only the typed text, via finish)."""
         c = self.cfg.capture
         if followup:
             self.mic.drain()
             if not wait_for_speech(self.mic, self.vad, getattr(c, "followup_wait_s", 5.0)):
                 return None
         live = None
-        if live_wake is not None and self.cfg.stt.live_transcript:
+        if live_wake is not None and self.cfg.stt.live_transcript and self.stt.backend == "parakeet":
             live = Live(self.stt, lambda final, draft: self._live_text(final, draft, live_wake, followup))
         try:
             audio = record_utterance(self.mic, self.vad, c.end_silence_s, c.max_command_s, *([live.feed] if live else []))
         finally:
             self.last_speech = self.heard_at = self.clock()  # before close(): its wait counts in stt_s and latency_s
             if live:
-                live.close()  # no preview runs and the stream is closed: the batch transcription has the model
+                live.close()  # the stream is closed: the batch transcription has the model
         text = self._transcribe(audio)
         self.stt_s = self.clock() - self.heard_at
         return text

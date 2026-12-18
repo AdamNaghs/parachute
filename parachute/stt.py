@@ -158,7 +158,7 @@ class Transcriber:
         self.model, self.backend = cfg.model, backend(cfg.model)
         self.supports_language = self.backend == "whisper"  # Parakeet v3 detects the language itself: no parameter
         self._prompt_key = self._parakeet = self._decoding = self._path = None
-        self.lock = threading.Lock()  # T1b: every model use (warm, batch, live preview or stream) holds it
+        self.lock = threading.Lock()  # T1b: every model use (warm, batch, Parakeet's live stream) holds it
         if self.backend == "parakeet" and cfg.language and cfg.language not in PARAKEET_LANGUAGES:  # kept: no switch
             print(f"stt: Parakeet doesn't support language {cfg.language[:10]!r}; choose Whisper in Speech Model "
                   "for it", flush=True)
@@ -189,25 +189,18 @@ class Transcriber:
             if self.backend == "parakeet":
                 text, language = self._parakeet_text(audio), "n/a"
             else:
-                result = self._whisper(audio)
+                # mlx-whisper caches the loaded model per repo, so repeated calls don't reload weights.
+                result = mlx_whisper.transcribe(
+                    audio.astype(np.float32, copy=False),
+                    path_or_hf_repo=self._model_path(),
+                    initial_prompt=self._prompt() or None,
+                    language=self.cfg.language or None,  # "" = auto-detect
+                    condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
+                )
                 text, language = result["text"].strip(), result.get("language")
         debug(lambda: f"stt[{self.backend}]: {text!r} (language {language}, {time.monotonic() - t0:.2f} s, "
                       f"{len(audio) / 16000:.2f} s of audio)")
         return text
-
-    def _whisper(self, audio: np.ndarray) -> dict:
-        # mlx-whisper caches the loaded model per repo, so repeated calls don't reload weights.
-        return mlx_whisper.transcribe(
-            audio.astype(np.float32, copy=False),
-            path_or_hf_repo=self._model_path(),
-            initial_prompt=self._prompt() or None,
-            language=self.cfg.language or None,  # "" = auto-detect
-            condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
-        )
-
-    def preview(self, audio: np.ndarray) -> str:
-        """T1b, Whisper: the live transcript of the audio so far. The caller holds self.lock. Never logged."""
-        return self._whisper(audio)["text"].strip()
 
     @contextlib.contextmanager
     def stream(self):

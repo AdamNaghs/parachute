@@ -432,53 +432,6 @@ def test_live_stream_starts_no_chunk_in_trailing_silence(monkeypatch):
     assert events.count(("add", 8000)) == 1 and events[-1] == "exit"
 
 
-def test_whisper_previews_skip_ticks_while_one_runs_never_queue(monkeypatch):
-    """PREVIEW_EVERY_S 0.1 s, each preview takes 0.25 s: the next starts on the first tick after it ends, never
-    right away; no preview starts once the VAD hears silence; close() waits for the one in flight only."""
-    import threading
-    import time
-
-    import parachute.audio as audio
-    monkeypatch.setattr(audio, "PREVIEW_EVERY_S", 0.1)
-    runs, shown = [], []
-
-    class Whisper:
-        backend, lock = "whisper", threading.Lock()
-
-        def preview(self, a):
-            start = time.monotonic()
-            time.sleep(0.25)
-            runs.append((start, time.monotonic(), len(a)))
-            return "Computah, open"
-    live = audio.Live(Whisper(), lambda final, draft: shown.append((final, draft)))
-    live.feed(np.zeros(1600, np.float32), True)
-    time.sleep(1.0)
-    live.feed(np.zeros(1600, np.float32), False)  # trailing silence: no new preview starts
-    time.sleep(0.4)
-    n = len(runs)
-    time.sleep(0.4)
-    live.close()
-    assert 2 <= n <= 4 and len(runs) == n  # ~1.0 s / (0.25 s + the wait for the next tick), none after the silence
-    for (_, end, _), (start, _, _) in zip(runs, runs[1:]):
-        assert start - end > 0.01  # waited for the next tick: not queued behind the run
-    assert shown and shown[0] == ("Computah, open", "")
-
-
-def test_next_tick_skips_the_ticks_a_run_missed():
-    from parachute.audio import next_tick
-    assert next_tick(1.0, 0.5, 1.0) == 1.0  # not due yet
-    assert next_tick(1.0, 1.0, 1.0) == 2.0
-    assert next_tick(1.0, 3.7, 1.0) == 4.0  # 2.0 and 3.0 passed during the run: skipped, not queued
-
-
-def test_whisper_preview_logs_nothing(monkeypatch, capsys, debug_on):
-    import parachute.stt as stt
-    monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda audio, **kw: {"text": " Computah, open secret "})
-    assert stt.Transcriber(Stt(model=WHISPER, app_vocab=False)).preview(np.zeros(160, np.float32)) == \
-        "Computah, open secret"
-    assert capsys.readouterr().out == ""
-
-
 @pytest.mark.skipif(not _parakeet_cached(), reason="Parakeet model not downloaded")
 def test_parakeet_live_stream_on_a_clip():
     """Offline, the real model: the live text of a clip reads like it, and the batch transcription after the stream

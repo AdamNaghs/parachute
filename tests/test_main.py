@@ -124,6 +124,8 @@ class Vad:
 
 
 class Stt:
+    backend = "parakeet"
+
     def __init__(self):
         self.texts, self.seen, self.sky = [], [], None
 
@@ -2132,6 +2134,17 @@ def test_live_box_off_and_busy_skydive_get_no_live_worker(env, monkeypatch, fake
     env.cfg.stt.live_transcript, env.cfg.skydive.busy_wake, env.sky.working = True, "queue", True
     env.say("Computah, open Finder")
     assert FakeLive.made == []  # Skydive is busy: nothing is typed now
+
+
+def test_whisper_never_previews_the_box_shows_only_the_typed_text(env, monkeypatch, fake_live):
+    """T1b-2: Whisper can't stream, so no live worker runs (stt.preview is gone): the box stays hidden while the user
+    speaks and shows the typed text via finish, as Parakeet's does."""
+    live_env(env, monkeypatch, ("Computah, open", ""))
+    env.stt.backend = "whisper"
+    env.say("Computah, open Safari")
+    assert FakeLive.made == [] and fake_live.calls == [("finish", "open Safari", 2.0)]
+    env.say("Computah", "open Notes")  # a bare wake's follow-up too
+    assert FakeLive.made == [] and fake_live.calls[1:] == [("finish", "open Notes", 2.0)]
 
 
 def test_live_box_follow_up_after_a_bare_wake(env, monkeypatch, fake_live):

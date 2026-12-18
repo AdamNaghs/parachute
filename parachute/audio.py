@@ -1,7 +1,6 @@
 """Mic capture and voice-activity detection. OWNER: task T1."""
 import queue
 import threading
-import time
 import wave
 from collections import deque
 from collections.abc import Iterator
@@ -167,23 +166,15 @@ def record_utterance(mic: Mic, vad: Vad, end_silence_s: float, max_s: float, on_
 
 
 STREAM_CHUNK_S = 0.5  # T1b: Parakeet's streaming decoder gets this much audio at a time
-PREVIEW_EVERY_S = 1.0  # T1b: Whisper can't stream: the growing buffer is transcribed again this often
-
-
-def next_tick(tick: float, now: float, every: float) -> float:
-    """The first tick after now: ticks that passed while a preview ran are skipped, never queued."""
-    while tick <= now:
-        tick += every
-    return tick
 
 
 class Live:
     """T1b: what the user is saying, while a command is captured, for the live transcript box. feed() takes each
     captured block on the capture's thread and never blocks; a worker thread turns the audio into on_text(final,
-    draft): Parakeet through stt.stream(), STREAM_CHUNK_S at a time; Whisper by transcribing the whole buffer every
-    PREVIEW_EVERY_S (stt.preview). Neither starts new work once the VAD hears trailing silence, so close() waits for
-    at most the one run in flight; every run holds stt.lock, as the batch transcription does.
-    The text goes to on_text only: never logged, never stored."""
+    draft) through Parakeet's stt.stream(), STREAM_CHUNK_S at a time. Parakeet only (T1b-2): Whisper can't stream,
+    and re-transcribing for previews delayed its final by up to seconds. No chunk starts once the VAD hears trailing
+    silence, so close() waits for at most the one in flight; the stream holds stt.lock, as the batch transcription
+    does. The text goes to on_text only: never logged, never stored."""
 
     def __init__(self, stt, on_text):
         self.stt, self.on_text = stt, on_text
@@ -209,7 +200,7 @@ class Live:
 
     def _run(self) -> None:
         try:
-            (self._stream if self.stt.backend == "parakeet" else self._previews)()
+            self._stream()
         except Exception as e:  # the box is a nicety: the command still comes from the batch transcription
             debug(lambda: f"live transcript stopped ({type(e).__name__})")  # the type only: never the text
 
@@ -223,15 +214,3 @@ class Live:
                 while len(audio) - sent >= chunk and not self._quiet and not self._done.is_set():
                     self.on_text(*s.add(audio[sent:sent + chunk]))
                     sent += chunk
-
-    def _previews(self) -> None:
-        tick = time.monotonic() + PREVIEW_EVERY_S
-        while not self._done.wait(max(0.0, tick - time.monotonic())):
-            if not self._quiet and self._blocks:
-                audio = self._audio()
-                with self.stt.lock:
-                    if self._done.is_set():
-                        return
-                    text = self.stt.preview(audio)
-                self.on_text(text, "")
-            tick = next_tick(tick, time.monotonic(), PREVIEW_EVERY_S)
