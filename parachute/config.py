@@ -97,7 +97,11 @@ def load(path: str | Path = "config.toml") -> Config:
     unknown = data.keys() - sections.keys()
     if unknown:
         raise TypeError(f"unknown config sections: {sorted(unknown)}")
-    return Config(**{name: cls(**data.get(name, {})) for name, cls in sections.items()})
+    cfg = Config(**{name: cls(**data.get(name, {})) for name, cls in sections.items()})
+    if cfg.stt.model not in STT_MODELS:  # as settings.json: a swapped model picks what gets typed (SEC1 e)
+        print("config: ignoring unsupported [stt] model; using the default", flush=True)  # never the value
+        cfg.stt.model = Stt().model
+    return cfg
 
 
 def resolve(arg: str | None, home: Path = HOME_CONFIG) -> Path:

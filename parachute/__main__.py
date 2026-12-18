@@ -630,6 +630,15 @@ def in_app_bundle(executable: str | None = None) -> bool:
     return ".app/Contents/" in exe and "/Python.app/" not in exe
 
 
+def _drop_hf_env() -> list[str]:
+    """Pop HF_* and HUGGINGFACE_* (HF_HOME, HF_ENDPOINT, ...: they redirect where models come from, SEC1 e).
+    Returns the names, for one log line: never the values."""
+    dropped = sorted(k for k in os.environ if k.startswith(("HF_", "HUGGINGFACE_")))
+    for k in dropped:
+        del os.environ[k]
+    return [k if k.isidentifier() else repr(k)[:40] for k in dropped]
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="parachute", description="Wake-word gate for OpenAI Skydive.")
     p.add_argument("cmd", nargs="?", choices=["run", "app", "report"],
@@ -669,6 +678,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.stdout.reconfigure(line_buffering=True)
     if locked and os.environ.pop("PARACHUTE_MODELS", None) is not None:
         print("parachute: ignoring PARACHUTE_MODELS without --dry-run; using the bundled models", flush=True)
+    if locked and (dropped := _drop_hf_env()):  # before anything imports huggingface_hub: it reads them at import
+        print(f"parachute: ignoring Hugging Face environment settings: {', '.join(dropped)}", flush=True)
     lock = _take_lock(LOCK_WAIT_S if cmd == "app" else 0)  # held until exit; exec (restart) releases it too
     if lock is None:
         print("Parachute is already running", file=sys.stderr, flush=True)

@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 from parachute import config
 
 
@@ -85,3 +87,16 @@ def test_debug_is_silent_with_no_live_config_or_the_default(capsys):
     config.set_live(config.Config())
     config.debug(lambda: 1 / 0)
     assert capsys.readouterr().out == "" and config.Config().log.debug is False
+
+
+@pytest.mark.parametrize("line,warned", [
+    ('model = "someone/evil-whisper"', True), ('model = "/tmp/my-model"', True), ("model = 5", True),
+    ('model = "mlx-community/whisper-large-v3-turbo"', False), ('model = "mlx-community/parakeet-tdt-0.6b-v3"', False)])
+def test_config_toml_takes_only_the_supported_models(tmp_path, capsys, line, warned):
+    (tmp_path / "c.toml").write_text(f"[stt]\n{line}\n")
+    model = config.load(tmp_path / "c.toml").stt.model
+    out = capsys.readouterr().out
+    if warned:  # the default, one warning naming the key only, as settings.json does
+        assert model == config.Stt().model and out == "config: ignoring unsupported [stt] model; using the default\n"
+    else:
+        assert model in config.STT_MODELS and line.endswith(f'"{model}"') and out == ""

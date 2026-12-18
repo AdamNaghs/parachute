@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +29,9 @@ def tmp_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LOCK", tmp_path / "parachute.lock")
     monkeypatch.setattr(config, "LOG", tmp_path / "parachute.log")
     monkeypatch.setattr(config, "HOME_CONFIG", tmp_path / "c.toml")  # what every non-dry run reads
+    for k, v in os.environ.items():  # a locked main() pops HF_* (SEC1b): put this process's back afterwards
+        if k.startswith(("HF_", "HUGGINGFACE_")):
+            monkeypatch.setenv(k, v)
 
 
 class Clock:
@@ -1814,3 +1818,44 @@ def test_first_use_parakeet_logs_and_shows_the_download(tmp_path, monkeypatch, c
     m.main(["run"])
     assert "parachute: Downloading speech model (about 2.5 GB)…" in capsys.readouterr().out.splitlines()
     assert seen[0]["state"] == "loading" and seen[0]["loading"] == "Downloading speech model (about 2.5 GB)…"
+
+
+HF_VARS = {"HF_ENDPOINT": "https://evil.example", "HF_HOME": "/tmp/evil-hf", "HUGGINGFACE_HUB_CACHE": "/tmp/evil"}
+
+
+@pytest.mark.parametrize("args,env,popped", [(["run"], HF_VARS, True), (["run", "--dry-run"], HF_VARS, False),
+                                             (["run"], {}, False)])
+def test_a_locked_run_drops_hugging_face_env_with_one_line(monkeypatch, capsys, args, env, popped):
+    for k in [k for k in os.environ if k.startswith(("HF_", "HUGGINGFACE_"))]:
+        monkeypatch.delenv(k)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(m, "_take_lock", lambda wait: (_ for _ in ()).throw(Reached()))  # right after the clear
+    with pytest.raises(Reached):
+        m.main(args)
+    out = capsys.readouterr().out
+    lines = [x for x in out.splitlines() if "Hugging Face" in x]
+    if popped:
+        assert not {k for k in os.environ if k.startswith(("HF_", "HUGGINGFACE_"))}
+        assert lines == ["parachute: ignoring Hugging Face environment settings: HF_ENDPOINT, HF_HOME, "
+                         "HUGGINGFACE_HUB_CACHE"] and "evil" not in out  # names only, never the values
+    else:
+        assert lines == [] and {k: os.environ[k] for k in env} == env  # a dry run keeps them (evals use HF_HOME)
+
+
+def test_hugging_face_env_is_dropped_before_anything_imports_it(tmp_path):
+    """A fresh interpreter, the real module and main(): at the clear, no Hugging Face code has been imported."""
+    script = """
+import json, sys
+import parachute.__main__ as m
+def spy():
+    print(json.dumps(sorted(n for n in sys.modules if n.split(".")[0] in
+                            ("huggingface_hub", "mlx_whisper", "parakeet_mlx", "mlx", "transformers"))))
+    raise SystemExit(0)
+m._drop_hf_env = spy
+m.main(["run"])
+"""
+    env = {**os.environ, "HOME": str(tmp_path)}  # config.HOME_CONFIG: never the user's config
+    out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert json.loads(out.stdout.strip().splitlines()[-1]) == []
