@@ -38,13 +38,14 @@ The helper is built for one Team ID, so a build signed by someone else gets its 
 - **Launch guard.** The app's launcher (from Briefcase) lets whoever starts it choose which bundled Python module runs. Left open, any program could start the signed Parachute running its own code, inheriting Parachute's Microphone and Accessibility permissions and passing the helper's signature check. A guard that runs before any module refuses to start unless the module is Parachute's own, and every signed build checks that it does.
 - **Isolated Python.** The app's Python ignores `PYTHONPATH`, `PYTHONSTARTUP` and the other `PYTHON*` variables, doesn't parse interpreter options from its arguments, and loads code only from inside the signed app bundle.
 - **Two speech models only.** Both `settings.json` and `config.toml` accept only the two supported model ids. Hugging Face environment variables (`HF_ENDPOINT`, `HF_HOME` and the like) are cleared at startup, so they can't point Parachute at another model server or folder.
-- **Safe model formats.** The model loaders read JSON, safetensors, npz, ONNX and plain text. Nothing they load is unpickled or executed.
+- **Pinned, verified models.** Each speech model is pinned to an exact Hugging Face revision, with the size and SHA-256 of every file Parachute loads ([parachute/models.py](../parachute/models.py)). Before every load Parachute checks each file and then loads from those verified files, never by name. If anything doesn't match, it refuses to load, says so in the menu, and downloads the files again on the next start.
+- **Safe model formats.** The model loaders read JSON, safetensors, npz, ONNX and plain text. Nothing they load is unpickled or executed. The wake-word and voice-activity models ship inside the signed app.
 
 ## Known limits
 
 Parachute protects you from other programs *using its permissions*. It can't fully protect against a program that already runs as you and sets out to steer what Parachute hears:
 
-- **Model files.** The downloaded speech models live in `~/.cache/huggingface`, which any program running as you can write to. A replaced model could make Parachute "hear" something you didn't say the next time you use the wake word. Pinning each model's exact version and verifying its SHA-256 before loading is planned before the first public release.
+- **Model files.** The downloaded speech models live in `~/.cache/huggingface`, which any program running as you can write to. Parachute verifies every file before it loads it, but about a second passes between the check and the load. A program that swapped a file in exactly that window could make Parachute "hear" something you didn't say. Winning that race is much harder than the other options such a program has (below).
 - **Audio.** Such a program could play audio, or install a virtual microphone, to say the wake word and a command. That is about the same reach it would have by playing audio to Skydive directly.
 - **Your files.** `~/.parachute` (settings, config, log, usage history) is yours and readable by programs running as you. The usage history contains the text of transcribed commands; debug logging, when on, writes what the speech model heard.
 
