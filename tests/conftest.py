@@ -84,6 +84,7 @@ def no_real_skydive(monkeypatch):
     def real_lookup(*a):
         pytest.fail("a test reached the real Skydive (skydive._apps); fake _windows/_ax_rows/is_running instead")
     monkeypatch.setattr(skydive, "_apps", real_lookup)
+    monkeypatch.setattr(skydive, "_keyboard_pid", lambda: pytest.fail("a test read the real keyboard focus (AX)"))
 
 
 @pytest.fixture(autouse=True)

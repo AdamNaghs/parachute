@@ -30,6 +30,8 @@ from ApplicationServices import (
     AXUIElementCopyActionNames,
     AXUIElementCopyAttributeValue,
     AXUIElementCreateApplication,
+    AXUIElementCreateSystemWide,
+    AXUIElementGetPid,
     AXUIElementPerformAction,
     AXUIElementSetAttributeValue,
     AXUIElementSetMessagingTimeout,
@@ -119,8 +121,44 @@ def reply_on_screen() -> bool:
 def is_visible() -> bool:
     """True while AX shows the "Skydive Launcher" window (the panel). Other on-screen windows (overlays, the hide
     animation) don't count: they outlive the panel, and counting them made a second Control+Space re-open it.
-    Always False without Accessibility permission."""
-    return any(str(_ax_attr(w, "AXTitle") or "").lower() == LAUNCHER for w in _ax_roots())
+    Always False without Accessibility permission, and while the app is hidden (T2's _hide_app)."""
+    return any(str(_ax_attr(w, "AXTitle") or "").lower() == LAUNCHER for w in _ax_roots()) and not _app_hidden()
+
+
+def _app_hidden() -> bool:
+    """Skydive hidden as an app (Cmd-H style), read live from AX (NSRunningApplication.isHidden only changes with
+    a run loop)."""
+    return any(_ax_attr(AXUIElementCreateApplication(a.processIdentifier()), "AXHidden") is True for a in _apps())
+
+
+def _keyboard_pid() -> int | None:
+    """The process the user's next keystroke goes to: the owner of AX's system-wide focused element, else of the
+    focused app. Passive AX reads; None if AX can't tell."""
+    system = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(system, 1.0)
+    for attr in ("AXFocusedUIElement", "AXFocusedApplication"):
+        el = _ax_attr(system, attr)
+        if el is not None:
+            err, pid = AXUIElementGetPid(el, None)
+            if err == 0:
+                return pid
+    return None
+
+
+def has_keyboard() -> bool:
+    """True if Skydive gets the user's next keystroke. False when another app does, or AX can't tell (T2: then
+    Control+Space would first take the keyboard from the user's app)."""
+    pid = _keyboard_pid()
+    return pid is not None and pid in {a.processIdentifier() for a in _apps()}
+
+
+def _hide_app() -> None:
+    """Hide Skydive like Cmd-H, with no key event and no activation (NSRunningApplication.hide), so the app the
+    user is typing in keeps the keyboard. open() unhides it."""
+    for app in _apps():
+        app.hide()
+    if on_press:
+        on_press("hide app")
 
 
 def _parse_micwatch(text: str, prefix: str = BUNDLE_PREFIX) -> bool:
@@ -316,6 +354,10 @@ def open() -> None:
         if not _wait(is_running, 10):
             raise RuntimeError("Skydive did not start within 10 s")
         _wait(is_visible, 2)  # it may show its panel by itself on launch
+    if not is_visible() and _app_hidden():  # _hide_app hid it: show it the same way, then press only if needed
+        for app in _apps():
+            app.unhide()
+        _wait(is_visible, 1)
     if not is_visible():
         _press(_SPACE, _CTRL)
         if not _wait(is_visible, 2):
@@ -390,6 +432,9 @@ def ensure_typing(timeout_s: float = 4.0) -> bool:
     if not is_visible():
         if busy():  # open() is Control+Space: never on a busy Skydive, not even at exit
             print("skydive: mic_left_on reason=busy_hidden", file=sys.stderr, flush=True)
+            return False
+        if not has_keyboard():  # T2: open() would take the keyboard from the app the user is typing in
+            print("skydive: mic_left_on reason=keyboard_elsewhere", file=sys.stderr, flush=True)
             return False
         open()
     end = time.monotonic() + timeout_s
@@ -611,15 +656,22 @@ def state() -> str:
 
 
 def _hide() -> bool:
-    """Control+Space until the launcher is gone, at most twice. Never presses while the launcher is gone (that
-    re-opens it) or while Skydive is busy (it ignores Control+Space then). The 2nd press is for an unfocused
-    panel, which the 1st press only focuses. False if Skydive is busy (nothing pressed then); never waits for
-    that, so the caller's poll loop and wake word keep running."""
+    """Make the launcher go away without taking the user's keyboard. Control+Space only while Skydive has the
+    keyboard, at most twice (the 2nd for a panel the 1st only focused). When another app has it, a press would
+    FOCUS the panel first and the user's typing would land in Skydive (T2), so hide the app instead (no key
+    event); if that doesn't hide it, it stays up rather than take the keyboard (end_session checks what's left).
+    Never presses while the launcher is gone (that re-opens it) or while Skydive is busy (it ignores Control+Space
+    then). False if Skydive is busy (nothing pressed then); never waits for that, so the caller's poll loop and
+    wake word keep running."""
     for _ in range(2):
         if not is_visible():
             return True
         if busy():
             return False
+        if not has_keyboard():
+            _hide_app()
+            _wait(lambda: not is_visible(), 1.5)
+            return True
         _press(_SPACE, _CTRL)
         _wait(lambda: not is_visible(), 1.5)  # live: one press hides it in ~0.75 s
     return True
@@ -628,10 +680,12 @@ def _hide() -> bool:
 def end_session(end_action: str) -> str:
     """Stop Skydive from billing. Returns the step that ended it.
 
-    minimize: Control+Space if visible -> "minimize".
-    minimize_verified: stop listening (AX needs the panel visible), then Control+Space (a 2nd time only if the
-        panel is still up and Skydive isn't busy). Hidden: "minimize" once AX/replayd show it not listening,
-        else quit -> "quit".
+    minimize: _hide() if visible -> "minimize".
+    minimize_verified: stop listening (AX needs the panel visible; a hidden one is never opened while another app
+        has the keyboard), then _hide(). Hidden: "minimize" once AX/replayd show it not listening, else quit ->
+        "quit".
+    _hide() presses Control+Space only while Skydive has the keyboard; otherwise it hides the app with no key event,
+    so the app the user is typing in keeps every keystroke (T2).
         Still visible: quit -> "quit" if the voice session is open (replayd), else "visible_idle" (an idle
         Typing composer; usage starts only when you type or it listens).
         Without Accessibility permission nothing can be pressed -> "no_accessibility".

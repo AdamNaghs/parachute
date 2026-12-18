@@ -988,6 +988,17 @@ def test_session_end_turns_off_the_mic_we_turned_on(env, action):
     assert names(env.sky)[1:] == want
 
 
+def test_minimize_end_verifies_when_the_mic_couldnt_be_muted(env):
+    """T2: ensure_typing won't open a hidden Skydive while another app has the keyboard; plain minimize then ends
+    as minimize_verified, which quits a Skydive that still listens (no billed listening)."""
+    env.cfg.skydive.end_action = "minimize"
+    mic_busy(env)
+    env.sky.working = False
+    env.sky.ensure_typing = lambda: env.sky.calls.append(("ensure_typing",)) or False
+    poll(env, int(env.cfg.skydive.done_grace_s))
+    assert env.sky.calls[-2:] == [("ensure_typing",), ("end_session", "minimize_verified")]
+
+
 # --- menu bar (T16 part B): status(), pause, billed_s, settings, shutdown/restart, `parachute app`
 
 
