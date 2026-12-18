@@ -303,6 +303,7 @@ class Controller:
         finally:
             self.notice = None
         self._voice_mute()
+        self._read_usage()  # the command is with Skydive now (muted at the end of speech): a notice may show
         listen_s = round(self.clock() - t_listen, 2)
         debug(lambda: f"voice: muted {listen_s:.2f} s after listening; overlap {overlap_s:.2f} s")
         self.billed_s += listen_s  # no poll runs inside the window: count Skydive's listening here
@@ -440,6 +441,7 @@ class Controller:
         self.ledger.log("command", text=cmd, latency_s=round(self.last_command - self.heard_at, 2),
                         stt_s=round(self.stt_s, 2), **times, **self.sky.last_send,
                         **({"delivery": delivery} if delivery else {}))
+        self._read_usage()  # Return pressed: a notice may show now
 
     def _prewarm(self) -> None:
         self.sky.open()
@@ -490,6 +492,8 @@ class Controller:
             return
         if self.usage is None or {k: self.usage[k] for k in u} != u:
             self.ledger.log("usage", **u)
+            print(f"usage: {u['window']} {u['used_pct']}% used" + (f", resets {u['resets']}" if u["resets"] else ""),
+                  flush=True)  # Skydive's UI text, not speech
         self.usage = {**u, "seen_at": round(time.time(), 1)}
         self.ledger.save_usage(self.usage)
 
@@ -523,6 +527,7 @@ class Controller:
         self.ledger.log("session_end", open_s=round(open_s, 1), billed_s=round(min(self.billed_s, open_s), 1),
                         skydive_mic_s=round(self.mic_s_session, 1), end_reason=reason, end_step=step)
         self.active, self.mic_s_session, self.voiced, self.billed_s = False, 0.0, False, 0.0
+        self.usage_read_at = None  # the next session starts its own 30 s timer: its first poll reads
         self.linger_until = None
 
     def _flush_mic(self) -> None:

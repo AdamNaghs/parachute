@@ -553,11 +553,37 @@ def parse_usage(value, help=None) -> dict | None:
     return {"window": m[1].lower(), "used_pct": min(int(m[2]), 100), "resets": resets}
 
 
+def _resets_near(rows, i: int) -> str | None:
+    """A sibling of rows[i] (same depth, same parent) labelled "Resets …": the reset time if Skydive splits it out."""
+    depth = rows[i][0]
+    for step in (-1, 1):
+        j = i + step
+        while 0 <= j < len(rows) and rows[j][0] >= depth:
+            n = rows[j][1]
+            if rows[j][0] == depth and n["Role"] not in _TEXT_ROLES:
+                for k in ("Value", "Title", "Description", "Help"):
+                    if str(n.get(k) or "").lower().startswith("resets "):
+                        return str(n[k])
+            j += step
+    return None
+
+
 def usage() -> dict | None:
-    """Skydive's usage notice, if its panel shows one: attribute reads only. Never opens Skydive, switches modes or
-    presses anything (that would bill), and never presses "Dismiss usage notice" (NEVER_PRESS)."""
-    row = _ax_named(_ax_rows(), USAGE)
-    return None if row is None else parse_usage(row[1].get("Value"), row[1].get("Help"))
+    """Skydive's usage notice, wherever its windows show one: the first node (any window of either process, within
+    _ax_walk's caps) whose value, title or description reads "<window> usage · N%"; resets from its help or a
+    "Resets …" sibling. Attribute reads only: never opens Skydive, switches modes or presses anything (that would
+    bill), never presses "Dismiss usage notice" (NEVER_PRESS). Text fields are skipped: their value is the user's."""
+    rows = _ax_rows()
+    for i, (_, n, _) in enumerate(rows):
+        if n["Role"] in _TEXT_ROLES:
+            continue
+        for k in ("Value", "Title", "Description"):
+            text = str(n.get(k) or "")
+            if "%" in text and "usage" in text.lower():  # cheap filter: parse_usage only on likely notices
+                help_ = n.get("Help") if str(n.get("Help") or "").lower().startswith("resets") else None
+                if u := parse_usage(text, help_ or _resets_near(rows, i)):
+                    return u
+    return None
 
 
 def busy() -> bool:

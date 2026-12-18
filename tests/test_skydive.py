@@ -1066,3 +1066,41 @@ def test_usage_reads_the_notice_with_attribute_reads_only(monkeypatch):
     assert skydive.usage() == {"window": "weekly", "used_pct": 10, "resets": "Tue 9:03 AM"}
     del tree["panel"]["AXChildren"][0]  # no notice on the panel (or hidden): nothing
     assert skydive.usage() is None
+
+
+
+def _tree(monkeypatch, tree, root="panel"):
+    monkeypatch.setattr(skydive, "_ax_roots", lambda: [root])
+    monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: tree[el].get(name))
+    monkeypatch.setattr(skydive, "_ax_actions", lambda el: [])
+    for name in ("_ax_press", "_ax_set_value", "_press", "AXUIElementPerformAction", "AXUIElementSetAttributeValue"):
+        monkeypatch.setattr(skydive, name, lambda *a, name=name: pytest.fail(f"usage() called {name}"))
+
+
+def test_usage_finds_a_value_only_notice_after_a_decoy_usage_label(monkeypatch):
+    _tree(monkeypatch, {
+        "panel": {"AXRole": "AXWindow", "AXTitle": "Skydive Launcher", "AXChildren": ["decoy", "field", "group"]},
+        "decoy": {"AXRole": "AXButton", "AXDescription": "Usage"},  # labelled Usage, no numbers
+        "field": {"AXRole": "AXTextArea", "AXDescription": "Instructions", "AXValue": "my usage 50% of"},  # user text
+        "group": {"AXRole": "AXGroup", "AXChildren": ["notice", "when"]},
+        "notice": {"AXRole": "AXStaticText", "AXValue": "Weekly usage · 10%"},
+        "when": {"AXRole": "AXStaticText", "AXValue": "Resets Tue 9:03 AM"}})  # the reset time as a sibling
+    assert skydive.usage() == {"window": "weekly", "used_pct": 10, "resets": "Tue 9:03 AM"}
+
+
+def test_usage_resets_come_from_the_same_node_first(monkeypatch):
+    _tree(monkeypatch, {
+        "panel": {"AXRole": "AXWindow", "AXChildren": ["notice", "other"]},
+        "notice": {"AXRole": "AXStaticText", "AXDescription": "Daily usage · 85%", "AXHelp": "Resets 6 PM"},
+        "other": {"AXRole": "AXStaticText", "AXValue": "Resets never"}})
+    assert skydive.usage() == {"window": "daily", "used_pct": 85, "resets": "6 PM"}
+
+
+def test_usage_ignores_text_fields_and_a_cousin_resets(monkeypatch):
+    _tree(monkeypatch, {
+        "panel": {"AXRole": "AXWindow", "AXChildren": ["a", "b"]},
+        "a": {"AXRole": "AXGroup", "AXChildren": ["notice"]},
+        "notice": {"AXRole": "AXStaticText", "AXValue": "Weekly usage 3%"},
+        "b": {"AXRole": "AXGroup", "AXChildren": ["when"]},
+        "when": {"AXRole": "AXStaticText", "AXValue": "Resets Fri"}})  # not a sibling: another group
+    assert skydive.usage() == {"window": "weekly", "used_pct": 3, "resets": None}

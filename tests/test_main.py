@@ -1871,9 +1871,8 @@ WEEKLY = {"window": "weekly", "used_pct": 10, "resets": "Tue 9:03 AM"}
 
 def test_usage_is_read_every_30_s_in_our_session_and_logged_only_when_it_changes(env):
     env.sky.usage_shown = WEEKLY
-    env.say("Computah, uninstall Ollama")
+    env.say("Computah, uninstall Ollama")  # read once right after Return (U1c)
     env.sky.working = True
-    poll(env)
     assert env.sky.usage_reads == 1 and {k: v for k, v in env.ctl.status()["usage"].items() if k != "seen_at"} == WEEKLY
     seen = env.ctl.status()["usage"]["seen_at"]
     assert isinstance(seen, float) and abs(seen - time.time()) < 5
@@ -1909,3 +1908,33 @@ def test_usage_none_or_a_failing_read_keeps_the_last_reading(env):
     env.sky.usage = lambda: (_ for _ in ()).throw(RuntimeError("AX timeout"))
     poll(env, 30)
     assert env.ctl.status()["usage"] == {**WEEKLY, "seen_at": 1.0} and env.ctl.active
+
+
+def test_usage_line_is_printed_only_when_the_reading_changes(env, capsys):
+    env.sky.usage_shown = WEEKLY
+    env.say("Computah, open Safari")
+    env.sky.working = True
+    poll(env, 30)
+    env.sky.usage_shown = {"window": "daily", "used_pct": 85, "resets": None}
+    poll(env, 30)
+    lines = [x for x in capsys.readouterr().out.splitlines() if x.startswith("usage:")]
+    assert lines == ["usage: weekly 10% used, resets Tue 9:03 AM", "usage: daily 85% used"]
+
+
+def test_usage_timer_restarts_with_each_session(env):
+    env.say("Computah, open Safari")
+    env.ctl._end("done")  # read before hiding: the timer was just used
+    reads = env.sky.usage_reads
+    env.ctl.active, env.ctl.session_start, env.ctl.last_command = True, env.clock.t, env.clock.t  # e.g. adopted
+    poll(env)
+    assert env.sky.usage_reads == reads + 1  # the new session's first poll reads, though <30 s since the last
+
+
+def test_usage_is_read_right_after_the_end_of_speech_mute_in_voice(voice):
+    order = []
+    voice.sky.usage = lambda: order.append(("usage", voice.sky.mic)) or WEEKLY
+    mute = voice.sky.ensure_typing
+    voice.sky.ensure_typing = lambda: order.append(("mute",)) or mute()
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
+    assert order[:2] == [("mute",), ("usage", False)]  # muted first, then the passive read
+    assert voice.ctl.status()["usage"]["used_pct"] == 10
