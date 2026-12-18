@@ -11,8 +11,9 @@ composer, yet an answer on screen covers it, and Parachute finds the answer only
 window (skydive.reply_on_screen), whose bounds can't place the box. Frames only, never text:
 
 1. Opens Skydive (typing mode) and records the frames below with no answer up.
-2. You type a question it answers on screen and press Return in Skydive; once the answer shows, you press Enter
-   here: it records them again, and again 3 s later (the card may grow).
+2. You press Enter here, then ask Skydive a question it answers on screen; you never come back to Terminal while
+   the answer shows. From Enter it records them every 2 s for 40 s (21 records, t+0 to t+40 s), each labelled with
+   its time since Enter and reply_on_screen(), so the log shows when the answer appeared and went.
 3. Stops listening and minimizes (skydive_probe's cleanup).
 
 Each record: reply_on_screen(), Parachute's anchor (skydive.frame(), which finds its two windows by title as
@@ -34,8 +35,9 @@ from ApplicationServices import AXUIElementCopyElementAtPosition, AXUIElementCre
 from parachute import skydive  # noqa: E402
 
 HIT_STEPS = range(10, 410, 25)  # points this far below the launcher's bottom edge, on its centre line
-ASK = ("In Skydive, type a question it answers on screen (e.g. What is 2 plus 2?) and press Return. When the answer "
-       "is showing, come back here and press Enter.")
+ASK = ("Press Enter, then within 10 s ask Skydive something it answers on screen (e.g. type What is 2 plus 2? and "
+       "press Return). Don't come back here; the probe records for 40 s.")
+RECORD_EVERY_S, RECORD_FOR_S = 2, 40  # step 2: t+0 s to t+40 s, 21 records
 
 
 def frame_of(el) -> tuple | None:
@@ -136,12 +138,15 @@ def main() -> int:
     time.sleep(1)
     before = record("r_before")
     probe.log(ASK)
-    input("  Enter when the answer shows: ")
-    after = record("r_answer")
-    time.sleep(3)
-    later = record("r_answer_3s")
-    for label, lines in (("r_new", new_lines(before, after)), ("r_new_3s", new_lines(before, later))):
-        probe.summary[label] = lines[:40]
+    input("  Enter, then ask Skydive: ")
+    t0, most = time.monotonic(), []
+    for i in range(RECORD_FOR_S // RECORD_EVERY_S + 1):
+        time.sleep(max(0.0, t0 + i * RECORD_EVERY_S - time.monotonic()))  # on a 2 s grid; a slow record catches up
+        label = f"t+{time.monotonic() - t0:.1f}s"  # the time since Enter, as measured; record() adds reply_on_screen
+        new = new_lines(before, record(label))
+        probe.summary[f"{label}_new"] = len(new)
+        most = max(most, new, key=len)
+    probe.summary["r_new"] = most[:40]  # the record with the most elements that weren't there before
     return 0
 
 

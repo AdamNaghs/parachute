@@ -95,38 +95,71 @@ def test_answer_probe_stops_before_touching_skydive(monkeypatch, tmp_path, why):
     assert lines[-1] == "ANSWER PROBE DONE exit=2"
 
 
-def test_answer_probe_opens_skydive_then_waits_for_your_question_then_records_twice_3_s_apart(
-        monkeypatch, tmp_path, answer_ax):
-    """Step 1 opens Skydive (faked) and records; step 2 is yours: it prints the ask, waits for Enter (input()),
-    records, and again 3 s later on a fake clock (no real sleep). Never send_command or the keyboard helper; the
-    cleanup is skydive_probe's."""
+@pytest.fixture
+def manual_run(monkeypatch, tmp_path, answer_ax):
+    """A step-2 run on fakes: Skydive's AX tree and windows, input(), and a fake clock (sleep moves it; no real
+    sleep). reply_on_screen() is true from t+6 s to t+20 s. env.calls: open, ensure_typing, probe.cleanup;
+    env.records: (label, reply_on_screen) per record."""
+    from types import SimpleNamespace
+
     from parachute import keyboard
     mod = _answer_probe(monkeypatch, tmp_path)
+    env = SimpleNamespace(mod=mod, clock=[100.0], calls=[], prompts=[], records=[], tmp_path=tmp_path)
     launcher, overlay, card, menu = _answer_tree()
-    clock, calls, prompts, records = [100.0], [], [], []
     monkeypatch.setattr(skydive, "_check_accessibility", lambda: None)
     monkeypatch.setattr(mod.probe, "app_running", lambda: False)
-    monkeypatch.setattr(mod.probe, "cleanup", lambda: calls.append("probe.cleanup"))
+    monkeypatch.setattr(mod.probe, "cleanup", lambda: env.calls.append("probe.cleanup"))
     for name in ("open", "ensure_typing"):
-        monkeypatch.setattr(skydive, name, lambda name=name: calls.append(name))
+        monkeypatch.setattr(skydive, name, lambda name=name: env.calls.append(name))
     monkeypatch.setattr(skydive, "send_command", lambda *a: pytest.fail("the probe typed the question"))
     for name in ("type_text", "key", "ping"):
         monkeypatch.setattr(keyboard, name, lambda *a, name=name: pytest.fail(f"the probe used keyboard.{name}"))
-    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or "")
-    monkeypatch.setattr(mod.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(mod.time, "monotonic", lambda: env.clock[0])
+    monkeypatch.setattr(mod.time, "sleep", lambda s: env.clock.__setitem__(0, env.clock[0] + s))
     monkeypatch.setattr(mod, "apps", lambda: [{"AXWindows": [launcher], "AXChildren": [launcher, overlay, menu]}])
     monkeypatch.setattr(mod, "AXUIElementCopyElementAtPosition", lambda app, x, y, _: (0, card))
-    for name, value in (("frame", (601.0, 6.0, 509.0, 116.0)), ("_windows", []), ("reply_on_screen", True),
-                        ("busy", False)):
+    for name, value in (("frame", (601.0, 6.0, 509.0, 116.0)), ("_windows", []), ("busy", False)):
         monkeypatch.setattr(skydive, name, lambda value=value: value)
+    env.enter = None  # clock() when input() returned: step 2's t+0
+    monkeypatch.setattr("builtins.input", lambda prompt="": env.prompts.append(prompt) or setattr(
+        env, "enter", env.clock[0]) or "")
+    monkeypatch.setattr(skydive, "reply_on_screen", lambda: env.enter is not None and
+                        6 <= env.clock[0] - env.enter <= 20)
     real = mod.record
-    monkeypatch.setattr(mod, "record", lambda label: records.append((label, clock[0])) or real(label))
-    assert mod.run() == 0
-    assert calls == ["open", "ensure_typing", "probe.cleanup"] and len(prompts) == 1
-    assert records == [("r_before", 104.0), ("r_answer", 104.0), ("r_answer_3s", 107.0)]
-    assert set(answer_ax) <= FRAME_READS and not hasattr(mod, "cleanup")
-    log = next(tmp_path.glob("answer-probe-*.txt")).read_text()
-    assert ("In Skydive, type a question it answers on screen (e.g. What is 2 plus 2?) and press Return. When the "
-            "answer is showing, come back here and press Enter.") in log
+    monkeypatch.setattr(mod, "record", lambda label: env.records.append(label) or real(label))
+    env.log = lambda: next(tmp_path.glob("answer-probe-*.txt")).read_text()
+    return env
+
+
+def test_answer_probe_step_2_records_every_2_s_for_40_s_with_reply_on_screen(manual_run, answer_ax):
+    """Step 1 unchanged (open, ensure_typing, a record); step 2: the planner's ask, one Enter, then 21 records
+    (t+0 s to t+40 s), each with reply_on_screen(); never send_command or the helper; then the original cleanup."""
+    env = manual_run
+    assert env.mod.run() == 0
+    assert env.calls == ["open", "ensure_typing", "probe.cleanup"] and len(env.prompts) == 1
+    times = [f"t+{t}.0s" for t in range(0, 41, 2)]
+    assert env.records == ["r_before"] + times  # 21 step-2 records: t+0 s included
+    summary = env.mod.probe.summary
+    assert [summary[f"{t}_reply_on_screen"] for t in times] == [6 <= t <= 20 for t in range(0, 41, 2)]
+    assert set(answer_ax) <= FRAME_READS
+    log = env.log()
+    assert ("Press Enter, then within 10 s ask Skydive something it answers on screen (e.g. type What is 2 plus 2? "
+            "and press Return). Don't come back here; the probe records for 40 s.") in log
+    assert "--- t+8.0s: reply_on_screen=True" in log and "--- t+22.0s: reply_on_screen=False" in log
+    assert log.index("--- t+40.0s:") < log.index("ANSWER PROBE DONE")
     assert "2+2=4" not in log and "secret" not in log and "what the user typed" not in log  # frames, never text
     assert log.splitlines()[-1] == "ANSWER PROBE DONE exit=0"
+
+
+def test_answer_probe_ctrl_c_in_step_2_still_runs_the_original_cleanup(manual_run, monkeypatch):
+    env = manual_run
+    real = env.mod.record
+
+    def interrupted(label):
+        if label == "t+10.0s":
+            raise KeyboardInterrupt
+        return real(label)
+    monkeypatch.setattr(env.mod, "record", interrupted)
+    assert env.mod.run() == 130
+    assert env.calls == ["open", "ensure_typing", "probe.cleanup"]
+    assert env.log().splitlines()[-1] == "ANSWER PROBE DONE exit=130"
