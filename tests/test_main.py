@@ -1327,6 +1327,18 @@ def test_speech_model_failure_stops_with_a_reason(env, loading, error):
     assert (env.ctl.loading, env.ctl.last_error) == (None, error)  # the type only, never the exception's text
 
 
+@pytest.mark.parametrize("loading", ["Loading speech model…", "Downloading speech model (about 2.5 GB)…"])
+def test_a_model_check_failure_shows_its_own_text(env, loading):
+    from parachute.models import MISMATCH, ModelMismatch
+
+    def fail():
+        raise ModelMismatch(MISMATCH)
+    env.stt.warm, env.ctl.loading = fail, loading
+    with pytest.raises(RuntimeError) as raised:
+        env.ctl.warm_then_run("banner")
+    assert str(raised.value) == MISMATCH and env.ctl.last_error == MISMATCH  # SEC2: not the download error
+
+
 # --- R3 review, finding 1: inside Parachute.app nothing a caller passes may pick the audio, config or models ---
 
 class Reached(Exception):
