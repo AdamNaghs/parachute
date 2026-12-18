@@ -21,6 +21,41 @@ from parachute.ledger import Ledger, report
 BLOCK = np.zeros(1600, dtype=np.float32)
 
 
+class FakeOverlay:
+    """T1b: the live box, recorded; the real panel is never built in tests."""
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):  # show / finish / hide
+        return lambda *a: self.calls.append((name, *a))
+
+
+class FakeLive:
+    """T1b: the live worker. script: (final, draft) texts it reports while the capture runs (at close())."""
+    script, made = [], []
+
+    def __init__(self, stt, on_text):
+        self.on_text, self.closed = on_text, False
+        FakeLive.made.append(self)
+
+    def feed(self, block, speech):
+        pass
+
+    def close(self):
+        for final, draft in FakeLive.script:
+            self.on_text(final, draft)
+        FakeLive.script, self.closed = [], True
+
+
+@pytest.fixture(autouse=True)
+def fake_live(monkeypatch):
+    box = FakeOverlay()
+    monkeypatch.setattr(m, "overlay", box)
+    monkeypatch.setattr(m, "Live", FakeLive)
+    FakeLive.script, FakeLive.made = [], []
+    return box
+
+
 @pytest.fixture(autouse=True)
 def tmp_settings(tmp_path, monkeypatch):
     """Tests never read or write the real ~/.parachute/settings.json (main() and apply_settings read it), nor take
@@ -1986,3 +2021,90 @@ def test_voice_mode_logs_a_loop_in_the_spoken_command(voice, monkeypatch):
     voice.run(["Computah", "computah computah computah computah computah"], VOICE_SPEECH)
     loops = [e for e in voice.events() if e["event"] == "stt_loop"]
     assert loops and set(loops[0]) == {"ts", "event", "words", "run"} and loops[0]["run"] == 5
+
+
+# --- T1b: the live transcript box ---
+
+def live_env(env, monkeypatch, *script):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    FakeLive.script = list(script)
+    return env
+
+
+def test_live_box_shows_the_command_without_the_wake_word_then_the_typed_text(env, monkeypatch, fake_live):
+    live_env(env, monkeypatch, ("Computah, open", ""), ("Computah, open Saf", "ari and"))
+    env.sky.frame = lambda: (10.0, 20.0, 300.0, 60.0)
+    env.say("Computah, open Safari")
+    assert fake_live.calls == [("show", "open", "", (10.0, 20.0, 300.0, 60.0)),
+                               ("show", "open Saf", " ari and", (10.0, 20.0, 300.0, 60.0)),
+                               ("finish", "open Safari", 2.0)]
+    assert FakeLive.made[0].closed
+
+
+def test_live_box_reads_skydives_frame_once_per_command(env, monkeypatch, fake_live):
+    frames = []
+    env.sky.frame = lambda: frames.append(1)  # None: Skydive isn't up yet; the box goes under the menu bar
+    live_env(env, monkeypatch, ("Computah, open", ""), ("Computah, open Finder", ""))
+    env.say("Computah, open Finder")
+    assert frames == [1] and [c[-1] for c in fake_live.calls if c[0] == "show"] == [None, None]
+
+
+@pytest.mark.parametrize("live", [
+    ["Computah"],  # a bare wake
+    ["Computah, stop"],  # a stop phrase
+    ["Computah, never"],  # the start of one ("never mind")
+    ["Computah, a"],  # a short command (S1c)
+    ["computah computah computah computah"],  # a loop (L1)
+    ["Hello there"],  # no wake word: a false trigger
+])
+def test_live_box_never_flashes_for_what_wont_be_typed(env, monkeypatch, fake_live, live):
+    live_env(env, monkeypatch, *[(t, "") for t in live])
+    env.say(live[0], "stop")  # a bare wake's follow-up: a stop phrase, never typed either
+    assert [c for c in fake_live.calls if c[0] == "show"] == []
+
+
+def test_live_box_hides_when_the_command_isnt_typed(env, monkeypatch, fake_live):
+    live_env(env, monkeypatch, ("Computah, open Safari", ""))
+    env.sky.working = True  # busy since the wake check: busy_refused, nothing typed
+    monkeypatch.setattr(m.Controller, "_wake_flow", lambda self: self._live_text("Computah, open Safari", "",
+                                                                                   self.cfg.wake, False))
+    env.say("Computah, open Safari")
+    assert [c[0] for c in fake_live.calls] == ["show", "hide"]
+
+
+def test_live_box_off_and_busy_skydive_get_no_live_worker(env, monkeypatch, fake_live):
+    live_env(env, monkeypatch)
+    env.cfg.stt.live_transcript = False
+    env.say("Computah, open Safari")
+    assert FakeLive.made == [] and fake_live.calls == []  # off: no worker, no box (not even the typed text)
+    env.cfg.stt.live_transcript, env.cfg.skydive.busy_wake, env.sky.working = True, "queue", True
+    env.say("Computah, open Finder")
+    assert FakeLive.made == []  # Skydive is busy: nothing is typed now
+
+
+def test_live_box_follow_up_after_a_bare_wake(env, monkeypatch, fake_live):
+    live_env(env, monkeypatch)
+    env.say("Computah", "open Notes")
+    assert len(FakeLive.made) == 2 and fake_live.calls == [("finish", "open Notes", 2.0)]  # a worker per capture
+    env.ctl.live_framed = True
+    env.ctl._live_text("open No", "tes", env.cfg.wake, True)  # the follow-up has no wake word: the final's own rule
+    env.ctl._live_text("open No", "tes", env.cfg.wake, False)  # but a first capture without one is a false trigger
+    assert fake_live.calls[1:] == [("show", "open No", " tes", None)]
+
+
+def test_voice_mode_hides_the_box_before_skydive_listens(voice, monkeypatch, fake_live):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    FakeLive.script = [("Computah, open Safari", "")]
+    monkeypatch.setattr(m.Controller, "_helper_answers", lambda self: False)  # no helper: Skydive hears it again
+    voice.run(["Computah, open Safari", "open Safari"], VOICE_SPEECH)
+    assert [c[0] for c in fake_live.calls] == ["show", "hide"]
+
+
+def test_the_live_text_is_never_logged(env, monkeypatch, fake_live, capsys, debug_on):
+    live_env(env, monkeypatch, ("Computah, open secret", " plans"))
+    env.say("Computah, open Safari")
+    assert "secret" not in capsys.readouterr().out
+    assert "secret" not in env.path.read_text()
+    assert [e["event"] for e in env.events()] == ["wake", "command"]  # the ledger is unchanged

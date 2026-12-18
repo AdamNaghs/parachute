@@ -132,3 +132,23 @@ def test_capture_logs_nothing_with_debug_off(capsys):
     record_utterance(FakeMic(np.zeros(0, np.float32), [speech] * 200), LoudVad(), 1.0, 2.0)
     wait_for_speech(FakeMic(np.zeros(0, np.float32), [speech]), LoudVad(), wait_s=1.0)
     assert capsys.readouterr().out == ""
+
+
+def test_record_utterance_hands_each_block_to_on_block_with_the_vad_verdict():
+    """T1b: the live worker sees the lookback (as speech) and every block as it arrives, with the VAD's verdict."""
+    from parachute.audio import record_utterance
+
+    class Mic:
+        def lookback(self):
+            return np.ones(3, np.float32)
+
+        def blocks(self):
+            yield from (np.full(1600, v, np.float32) for v in (1, 1, 0, 0, 0))
+
+    class Vad:
+        def is_speech(self, block):
+            return bool(block[0])
+    seen = []
+    audio = record_utterance(Mic(), Vad(), 0.3, 15.0, lambda block, speech: seen.append((len(block), speech)))
+    assert seen == [(3, True), (1600, True), (1600, True), (1600, False), (1600, False), (1600, False)]
+    assert len(audio) == 3 + 2 * 1600 + int(0.25 * 16000)  # the capture itself is unchanged

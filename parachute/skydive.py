@@ -33,6 +33,9 @@ from ApplicationServices import (
     AXUIElementPerformAction,
     AXUIElementSetAttributeValue,
     AXUIElementSetMessagingTimeout,
+    AXValueGetValue,
+    kAXValueCGPointType,
+    kAXValueCGSizeType,
 )
 
 from parachute import clipboard, keyboard
@@ -169,6 +172,19 @@ def mic_active() -> bool:
 # --- Accessibility (AX) tree: read Skydive's state and press its buttons without keystrokes. Needs AX trust.
 _AX_FIELDS = ("Role", "Subrole", "Title", "Description", "Help", "Value", "Enabled", "Focused")
 _TEXT_ROLES = ("AXTextArea", "AXTextField")  # their Value is user text ("send mail"), never a control label
+
+
+def frame() -> tuple[float, float, float, float] | None:
+    """T1b: the launcher window's AX frame (x, y, w, h; top-left origin), where the live transcript box goes; None
+    while it isn't up. A passive read: nothing pressed, focused or opened."""
+    for w in _ax_roots():
+        if str(_ax_attr(w, "AXTitle") or "").lower() == LAUNCHER:
+            pos, size = _ax_attr(w, "AXPosition"), _ax_attr(w, "AXSize")
+            ok_p, p = AXValueGetValue(pos, kAXValueCGPointType, None) if pos else (False, None)
+            ok_s, sz = AXValueGetValue(size, kAXValueCGSizeType, None) if size else (False, None)
+            if ok_p and ok_s:
+                return float(p.x), float(p.y), float(sz.width), float(sz.height)
+    return None
 
 
 def _ax_attr(el, name: str):

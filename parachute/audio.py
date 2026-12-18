@@ -1,5 +1,7 @@
 """Mic capture and voice-activity detection. OWNER: task T1."""
 import queue
+import threading
+import time
 import wave
 from collections import deque
 from collections.abc import Iterator
@@ -136,18 +138,24 @@ def wait_for_speech(mic: Mic, vad: Vad, wait_s: float) -> bool:
 TRAIL_KEEP_S = 0.25  # non-speech kept after the last speech block (the VAD already lags speech end ~0.2 s)
 
 
-def record_utterance(mic: Mic, vad: Vad, end_silence_s: float, max_s: float) -> np.ndarray:
+def record_utterance(mic: Mic, vad: Vad, end_silence_s: float, max_s: float, on_block=None) -> np.ndarray:
     """mic.lookback() + following blocks until `end_silence_s` of non-speech or `max_s` total, minus trailing
-    non-speech beyond TRAIL_KEEP_S: Whisper invents words from it (live: "Since 12." was never said)."""
+    non-speech beyond TRAIL_KEEP_S: Whisper invents words from it (live: "Since 12." was never said).
+    on_block(block, speech): each block as it arrives (the lookback first, as speech), e.g. Live.feed."""
     out = [mic.lookback()]
     total, silent, first, last, why = len(out[0]), 0, None, None, "audio ended"
+    if on_block:
+        on_block(out[0], True)
     for block in mic.blocks():
         out.append(block)
         total += len(block)
-        if vad.is_speech(block):
+        speech = vad.is_speech(block)
+        if speech:
             silent, first, last = 0, total - len(block) if first is None else first, total
         else:
             silent += len(block)
+        if on_block:
+            on_block(block, speech)
         if silent >= end_silence_s * SAMPLE_RATE or total >= max_s * SAMPLE_RATE:
             why = "silence" if silent >= end_silence_s * SAMPLE_RATE else "max length"
             break
@@ -156,3 +164,74 @@ def record_utterance(mic: Mic, vad: Vad, end_silence_s: float, max_s: float) -> 
                   + (f"{first / SAMPLE_RATE:.1f}-{last / SAMPLE_RATE:.1f} s" if first is not None else "none after the "
                      "lookback") + f"; ended by {why}")
     return audio[:len(audio) - max(0, silent - int(TRAIL_KEEP_S * SAMPLE_RATE))]
+
+
+STREAM_CHUNK_S = 0.5  # T1b: Parakeet's streaming decoder gets this much audio at a time
+PREVIEW_EVERY_S = 1.0  # T1b: Whisper can't stream: the growing buffer is transcribed again this often
+
+
+def next_tick(tick: float, now: float, every: float) -> float:
+    """The first tick after now: ticks that passed while a preview ran are skipped, never queued."""
+    while tick <= now:
+        tick += every
+    return tick
+
+
+class Live:
+    """T1b: what the user is saying, while a command is captured, for the live transcript box. feed() takes each
+    captured block on the capture's thread and never blocks; a worker thread turns the audio into on_text(final,
+    draft): Parakeet through stt.stream(), STREAM_CHUNK_S at a time; Whisper by transcribing the whole buffer every
+    PREVIEW_EVERY_S (stt.preview). Neither starts new work once the VAD hears trailing silence, so close() waits for
+    at most the one run in flight; every run holds stt.lock, as the batch transcription does.
+    The text goes to on_text only: never logged, never stored."""
+
+    def __init__(self, stt, on_text):
+        self.stt, self.on_text = stt, on_text
+        self._blocks: list[np.ndarray] = []
+        self._quiet = False
+        self._new, self._done = threading.Event(), threading.Event()
+        self._thread = threading.Thread(target=self._run, name="live-transcript", daemon=True)
+        self._thread.start()
+
+    def feed(self, block: np.ndarray, speech: bool) -> None:
+        self._blocks.append(block)
+        self._quiet = not speech
+        self._new.set()
+
+    def close(self) -> None:
+        """Stop and wait for the run in flight; for Parakeet the stream is closed when this returns."""
+        self._done.set()
+        self._new.set()
+        self._thread.join()
+
+    def _audio(self) -> np.ndarray:
+        return np.concatenate(self._blocks) if self._blocks else np.zeros(0, np.float32)
+
+    def _run(self) -> None:
+        try:
+            (self._stream if self.stt.backend == "parakeet" else self._previews)()
+        except Exception as e:  # the box is a nicety: the command still comes from the batch transcription
+            debug(lambda: f"live transcript stopped ({type(e).__name__})")  # the type only: never the text
+
+    def _stream(self) -> None:
+        chunk, sent = int(STREAM_CHUNK_S * SAMPLE_RATE), 0
+        with self.stt.lock, self.stt.stream() as s:
+            while not self._done.is_set():
+                self._new.wait()
+                self._new.clear()
+                audio = self._audio()
+                while len(audio) - sent >= chunk and not self._quiet and not self._done.is_set():
+                    self.on_text(*s.add(audio[sent:sent + chunk]))
+                    sent += chunk
+
+    def _previews(self) -> None:
+        tick = time.monotonic() + PREVIEW_EVERY_S
+        while not self._done.wait(max(0.0, tick - time.monotonic())):
+            if not self._quiet and self._blocks:
+                audio = self._audio()
+                with self.stt.lock:
+                    if self._done.is_set():
+                        return
+                    text = self.stt.preview(audio)
+                self.on_text(text, "")
+            tick = next_tick(tick, time.monotonic(), PREVIEW_EVERY_S)

@@ -118,7 +118,13 @@ def _squash(rest: str, cfg: Wake) -> str:
     return " ".join(t for r in runs for t in (r[:1] if len(r) >= LOOP_RUN else r))
 
 
-def parse_command(text: str, cfg: Wake) -> tuple[str, str] | None:
+def stop_prefix(text: str, cfg: Wake) -> bool:
+    """T1b: text is a stop phrase or the start of one ("never" of "never mind"): the live box doesn't show it yet."""
+    t = " ".join(_norm(text).split())
+    return any(" ".join(_norm(p).split()).startswith(t) for p in cfg.stop_phrases)
+
+
+def parse_command(text: str, cfg: Wake, quiet: bool = False) -> tuple[str, str] | None:
     """Check a Whisper transcript of "<wake word>, <command>".
 
     Returns None if it doesn't start with cfg.word or an alias (fuzzy, case/punctuation-insensitive),
@@ -127,7 +133,9 @@ def parse_command(text: str, cfg: Wake) -> tuple[str, str] | None:
     ("wake", "short_command") if only fillers or one token of at most 2 letters follow ("Compute a"), or only more
     wake words (a decoder loop),
     ("command", "<remainder with original casing>") otherwise. The remainder is _squash()ed first.
+    quiet (T1b's live text, which is never logged): no debug lines.
     """
+    log = (lambda msg: None) if quiet else debug
     words = [m for m in re.finditer(r"\S+", text) if _norm(m.group())]
     names = [_norm(n).replace(" ", "") for n in [cfg.word, *cfg.aliases]]
     def ratio(a: str, b: str) -> float:
@@ -150,26 +158,26 @@ def parse_command(text: str, cfg: Wake) -> tuple[str, str] | None:
                 # Two words only for split names ("compute ah"), so "my computer ..." doesn't match.
                 if n == 1 or ratio(first, name[:len(first)]) >= 0.8:
                     best = max(best, (ratio(head, name), k + n, name))
-    debug(lambda: f"wake check: first words {' '.join(_norm(m.group()) for m in words[:best[1] if best[0] >= 0.8 else 3])!r}, best alias "
+    log(lambda: f"wake check: first words {' '.join(_norm(m.group()) for m in words[:best[1] if best[0] >= 0.8 else 3])!r}, best alias "
                   f"{best[2]!r} similarity {best[0]:.2f} (needs 0.80): {'accepted' if best[0] >= 0.8 else 'rejected'}")
     if best[0] < 0.8:
         return None
     rest = text[words[best[1] - 1].end():].lstrip(" \t\n,.!?;:-")
     squashed = _squash(rest, cfg)
     if squashed != rest and not _norm(squashed):
-        debug("wake check: only more wake words after the wake word: bare wake (short_command)")
+        log("wake check: only more wake words after the wake word: bare wake (short_command)")
         return ("wake", "short_command")
     rest = squashed
     norm_rest = " ".join(_norm(rest).split())
     if not norm_rest:
-        debug("wake check: nothing after the wake word: bare wake")
+        log("wake check: nothing after the wake word: bare wake")
         return ("wake", "")
     if norm_rest in {" ".join(_norm(p).split()) for p in cfg.stop_phrases}:
-        debug(lambda: f"stop phrases: {norm_rest!r} matched")
+        log(lambda: f"stop phrases: {norm_rest!r} matched")
         return ("stop", "")
     tokens = norm_rest.split()
     if all(t in SHORT_FILLERS for t in tokens) or (len(tokens) == 1 and len(tokens[0]) <= 2):
-        debug(lambda: f"wake check: {norm_rest!r} is too short for a command: bare wake (short_command)")
+        log(lambda: f"wake check: {norm_rest!r} is too short for a command: bare wake (short_command)")
         return ("wake", "short_command")
-    debug(lambda: f"stop phrases: {norm_rest!r} matched none: a command")
+    log(lambda: f"stop phrases: {norm_rest!r} matched none: a command")
     return ("command", rest)

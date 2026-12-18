@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CLIPS = ROOT / "testdata/clips/stt"
 
 
-REAL_MODEL_TESTS = {"test_transcribes_command", "test_parakeet_no_longer_loops_on_the_wake_word"}
+REAL_MODEL_TESTS = {"test_transcribes_command", "test_parakeet_no_longer_loops_on_the_wake_word",
+                    "test_parakeet_live_stream_on_a_clip"}
 
 
 @pytest.fixture(autouse=True)
@@ -336,3 +337,156 @@ def test_parakeet_no_longer_loops_on_the_wake_word(tmp_path):
     t._decoding = None  # the app's own
     text = t.transcribe(audio)
     assert loop_counts(text, Wake())[1] < 3 and parse_command(text, Wake()) in (("wake", ""), ("wake", "short_command"))
+
+
+# --- T1b: the live transcript worker (audio.Live) on a Transcriber ---
+
+class StreamingFake(FakeParakeet):
+    """FakeParakeet with parakeet-mlx's streaming API; events: what ran, in order, from any thread."""
+    def __init__(self, events):
+        super().__init__()
+        self.events = events
+
+    def generate(self, mel, decoding_config):
+        self.events.append("batch")
+        return super().generate(mel, decoding_config)
+
+    def transcribe_stream(self, keep_original_attention=False, decoding_config=None, **kw):
+        events, outer = self.events, self
+
+        class S:
+            finalized_tokens, draft_tokens = [], []
+
+            def __enter__(self):
+                events.append(("enter", keep_original_attention, type(decoding_config.decoding).__name__))
+                return self
+
+            def __exit__(self, *a):
+                events.append("exit")
+
+            def add_audio(self, audio):
+                events.append(("add", audio.shape[0]))
+                self.finalized_tokens = [type("T", (), {"text": " Computah,"})()]
+                self.draft_tokens = [type("T", (), {"text": " open<unk>"})()]
+        return S()
+
+
+def wait_until(pred, timeout=5.0):
+    import time
+    end = time.monotonic() + timeout
+    while not pred() and time.monotonic() < end:
+        time.sleep(0.01)
+    return pred()
+
+
+def test_live_stream_is_closed_before_the_batch_transcription_runs(monkeypatch):
+    """The stream holds stt.lock from open to close: a batch transcription asked for meanwhile waits for it."""
+    import threading
+
+    import parakeet_mlx
+
+    import parachute.stt as stt
+    from parachute.audio import Live
+    events, texts = [], []
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda repo: StreamingFake(events))
+    monkeypatch.setattr(parakeet_mlx.audio, "get_logmel", lambda x, cfg: "mel")
+    t = stt.Transcriber(Stt(model=PARAKEET, app_vocab=False), "computah")
+    live = Live(t, lambda final, draft: texts.append((final, draft)))
+    for _ in range(12):  # 1.2 s in 0.1 s blocks: two 0.5 s chunks
+        live.feed(np.zeros(1600, np.float32), True)
+    assert wait_until(lambda: len(texts) == 2)
+    batch = threading.Thread(target=t.transcribe, args=(np.zeros(1600, np.float32),))
+    batch.start()
+    batch.join(0.2)
+    assert batch.is_alive() and "batch" not in events  # waiting for the lock the stream holds
+    live.close()
+    batch.join(5)
+    assert events == [("enter", True, "Greedy"), ("add", 8000), ("add", 8000), "exit", "batch"]
+    assert texts[0] == (" Computah,", " open")  # <unk> dropped; the draft keeps its space
+
+
+def test_live_stream_starts_no_chunk_in_trailing_silence(monkeypatch):
+    import parakeet_mlx
+
+    import parachute.stt as stt
+    from parachute.audio import Live
+    events = []
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda repo: StreamingFake(events))
+    t = stt.Transcriber(Stt(model=PARAKEET, app_vocab=False), "computah")
+    live = Live(t, lambda final, draft: None)
+    for _ in range(5):
+        live.feed(np.zeros(1600, np.float32), True)  # 0.5 s of speech: one chunk
+    assert wait_until(lambda: ("add", 8000) in events)
+    for _ in range(15):
+        live.feed(np.zeros(1600, np.float32), False)  # then the VAD hears silence: 1.5 s more, no chunk starts
+    import time
+    time.sleep(0.2)
+    live.close()
+    assert events.count(("add", 8000)) == 1 and events[-1] == "exit"
+
+
+def test_whisper_previews_skip_ticks_while_one_runs_never_queue(monkeypatch):
+    """PREVIEW_EVERY_S 0.1 s, each preview takes 0.25 s: the next starts on the first tick after it ends, never
+    right away; no preview starts once the VAD hears silence; close() waits for the one in flight only."""
+    import threading
+    import time
+
+    import parachute.audio as audio
+    monkeypatch.setattr(audio, "PREVIEW_EVERY_S", 0.1)
+    runs, shown = [], []
+
+    class Whisper:
+        backend, lock = "whisper", threading.Lock()
+
+        def preview(self, a):
+            start = time.monotonic()
+            time.sleep(0.25)
+            runs.append((start, time.monotonic(), len(a)))
+            return "Computah, open"
+    live = audio.Live(Whisper(), lambda final, draft: shown.append((final, draft)))
+    live.feed(np.zeros(1600, np.float32), True)
+    time.sleep(1.0)
+    live.feed(np.zeros(1600, np.float32), False)  # trailing silence: no new preview starts
+    time.sleep(0.4)
+    n = len(runs)
+    time.sleep(0.4)
+    live.close()
+    assert 2 <= n <= 4 and len(runs) == n  # ~1.0 s / (0.25 s + the wait for the next tick), none after the silence
+    for (_, end, _), (start, _, _) in zip(runs, runs[1:]):
+        assert start - end > 0.01  # waited for the next tick: not queued behind the run
+    assert shown and shown[0] == ("Computah, open", "")
+
+
+def test_next_tick_skips_the_ticks_a_run_missed():
+    from parachute.audio import next_tick
+    assert next_tick(1.0, 0.5, 1.0) == 1.0  # not due yet
+    assert next_tick(1.0, 1.0, 1.0) == 2.0
+    assert next_tick(1.0, 3.7, 1.0) == 4.0  # 2.0 and 3.0 passed during the run: skipped, not queued
+
+
+def test_whisper_preview_logs_nothing(monkeypatch, capsys, debug_on):
+    import parachute.stt as stt
+    monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda audio, **kw: {"text": " Computah, open secret "})
+    assert stt.Transcriber(Stt(model=WHISPER, app_vocab=False)).preview(np.zeros(160, np.float32)) == \
+        "Computah, open secret"
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.skipif(not _parakeet_cached(), reason="Parakeet model not downloaded")
+def test_parakeet_live_stream_on_a_clip():
+    """Offline, the real model: the live text of a clip reads like it, and the batch transcription after the stream
+    is exactly what it was before (the shared model is never changed)."""
+    import parachute.stt as stt
+    from parachute.audio import Live
+    from parachute.config import Wake
+    with wave.open(str(ROOT / "testdata/clips/accent/Daniel_02.wav")) as f:
+        audio = np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
+    t = stt.Transcriber(Stt(), Wake().word, Wake().aliases)
+    before = t.transcribe(audio)
+    texts = []
+    live = Live(t, lambda final, draft: texts.append(final + draft))
+    for i in range(0, len(audio) - len(audio) % 1600, 1600):
+        live.feed(audio[i:i + 1600], True)
+    assert wait_until(lambda: len(texts) >= len(audio) // 8000, timeout=30)
+    live.close()
+    assert "safari" in texts[-1].lower() and t.transcribe(audio) == before
