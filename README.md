@@ -128,7 +128,7 @@ The helper only types for the signed, notarized copy of Parachute in `/Applicati
 ## Troubleshooting
 
 - **Nothing happens after allowing Accessibility:** Parachute restarts itself once you allow it. If the menu still says setup is needed, choose **Restart Parachute**.
-- **The wake word isn't heard, or fires by mistake:** add spellings under **Also accept**, or try the other speech model. **Debug logging** shows what the model heard and why each wake was accepted or rejected.
+- **The wake word isn't heard, or fires by mistake:** start with the wake word: anything you say in the second or two before it makes Parachute ignore the whole thing. If that's not it, add spellings under **Also accept**, or try the other speech model. **Debug logging** shows what the model heard and why each wake was accepted or rejected.
 - **The old icon still shows after an update:** macOS caches app icons; it updates after you log out and back in.
 
 ## Uninstall
