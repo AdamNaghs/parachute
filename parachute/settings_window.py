@@ -20,6 +20,7 @@ from parachute.setup import LOGIN_ENABLED
 
 WIDTH = 520
 GROUP, ROW = WIDTH - 40, 40  # a group's width (20 pt margins), a one-line row's height
+TOKEN_PAD, TOKEN_LINE, TOKEN_LINES = 5, 16, 5  # a token field: bezel, one line of 13 pt tokens (measured), most
 OPTIONS = {  # popup and segment choices: (setting value, label)
     "skydive.delivery": (("voice", "Voice"), ("text", "Typed")),
     "stt.language": (("en", "English"), ("", "Automatic")),
@@ -125,6 +126,17 @@ def helper_button(shown: dict) -> str | None:
     if shown.get("installing") or shown.get("uninstalling"):
         return None
     return "install" if shown["install"] else "uninstall" if shown["uninstall"] else None
+
+
+def token_height(lines: int) -> float:
+    """A token field's height for its wrapped lines: one line at least, TOKEN_LINES at most (then it scrolls)."""
+    return TOKEN_PAD + TOKEN_LINE * min(max(lines, 1), TOKEN_LINES)
+
+
+def regrow(field, refit) -> None:
+    """A token field's tokens changed: measure it again, then fit the window to the tab."""
+    field.invalidateIntrinsicContentSize()
+    refit()
 
 
 def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True) -> dict:
@@ -245,19 +257,37 @@ def _symbol(name):
     return NSImage.imageWithSystemSymbolName_accessibilityDescription_(name, None)
 
 
-def _fit(window, size) -> None:
-    """The window to one tab's size, its top edge where it was (animated only when it's on screen)."""
+def _size(tab):
+    """A tab's size: its groups and their 20 pt margins (in a window, the tab's own fittingSize is its frame)."""
+    return WIDTH, tab.subviews()[0].fittingSize().height + 40
+
+
+def _fit(tabs, animate: bool) -> None:
+    """The window to the selected tab's size, its top edge where it was."""
+    vc, window = tabs.tabViewItems()[tabs.selectedTabViewItemIndex()].viewController(), tabs.view().window()
+    size = _size(vc.view())
+    vc.setPreferredContentSize_(size)
+    if window is None or tuple(window.contentView().frame().size) == tuple(size):
+        return  # typing within a line: nothing moves
     old = window.frame()
     new = window.frameRectForContentRect_(((old.origin.x, 0), size))
     new.origin.y = old.origin.y + old.size.height - new.size.height
-    window.setFrame_display_animate_(new, True, window.isVisible())
+    window.setFrame_display_animate_(new, True, animate and window.isVisible())
 
 
 class _Tabs(NSTabViewController):
     def tabView_didSelectTabViewItem_(self, view, item):
         objc.super(_Tabs, self).tabView_didSelectTabViewItem_(view, item)
-        if self.view().window():
-            _fit(self.view().window(), item.viewController().preferredContentSize())
+        _fit(self, True)
+
+    def controlTextDidChange_(self, note):  # the token fields' delegate: they grow and shrink as you type
+        regrow(note.object(), lambda: _fit(self, False))
+
+
+class _Tokens(NSTokenField):
+    def intrinsicContentSize(self):  # NSTokenField's ignores wrapping: as tall as its wrapped tokens instead
+        needed = self.cell().cellSizeForBounds_(((0, 0), (GROUP - 24, 10_000))).height
+        return (-1, token_height(round((needed - TOKEN_PAD) / TOKEN_LINE)))  # -1: NSViewNoIntrinsicMetric
 
 
 class _Window:
@@ -265,6 +295,7 @@ class _Window:
         self.ctl, self.setup, self.config_path, self.restart = ctl, setup, config_path, restart
         self.controls, self.stats = {}, menubar.Stats(ctl.cfg.log.ledger)
         self.titles, self.groups, self.notes, self.above = [], [], [], {}  # above: a row's separator
+        self.window = None
         self.target = menubar._Target.alloc().init()
         self.target.actions = []
         tabs = _Tabs.alloc().init()
@@ -281,12 +312,15 @@ class _Window:
             tabs.addTabViewItem_(item)
         self.sync(TEXTS)  # the notes' text first: their height counts
         for item, v in zip(tabs.tabViewItems(), self.views):  # each tab its own height, like System Settings
-            item.viewController().setPreferredContentSize_(v.fittingSize())
+            item.viewController().setPreferredContentSize_(_size(v))
         self.window = NSWindow.windowWithContentViewController_(tabs)
         self.window.setStyleMask_(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
         self.window.setToolbarStyle_(NSWindowToolbarStylePreference)
         self.window.setReleasedWhenClosed_(False)
-        _fit(self.window, self.views[0].fittingSize())
+        for kind, key, _, _ in rows():
+            if kind == "tokens":
+                self.controls[key].setDelegate_(tabs)
+        _fit(tabs, False)
         self.window.center()
 
     # building
@@ -344,7 +378,8 @@ class _Window:
             self.notes.append(control)
             return _line([control])
         control = self._buttons(key) if kind in ("buttons", "helper") else self._control(kind, key)
-        wrap = GROUP - 36 - control.fittingSize().width  # what the control leaves: the notes wrap to fit it
+        # what the control leaves the notes; a token field goes under them, full width, with room to wrap
+        wrap = GROUP - 24 if kind == "tokens" else GROUP - 36 - control.fittingSize().width
         texts = [_label(label or "", wrap=wrap)] if label or not note else []
         if note:
             texts.append(_label(note, 11, NSColor.secondaryLabelColor, wrap))
@@ -352,6 +387,8 @@ class _Window:
         if kind == "helper":
             self.controls["helper"] = texts[0]  # "Keyboard helper — <status>"
         left = _stack(texts, True, 2, NSLayoutAttributeLeading)
+        if kind == "tokens":
+            return _line([_stack([left, control], True, 6, NSLayoutAttributeLeading)])
         left.setHuggingPriority_forOrientation_(1, 0)  # the label takes the slack: controls sit on the right edge
         return _line([left, control])
 
@@ -368,8 +405,8 @@ class _Window:
                 [label for _, label in OPTIONS[key]], 0, None, None)
             self._bind(c, lambda: self._choose(key, c.selectedSegment()))
         else:  # text, tokens: saved when editing ends (the wake word only by Save and Restart)
-            c = _width(NSTextField.textFieldWithString_("") if kind == "text" else NSTokenField.alloc().init(),
-                       180 if kind == "text" else 240)
+            c = _width(NSTextField.textFieldWithString_("") if kind == "text" else _Tokens.alloc().init(),
+                       180 if kind == "text" else GROUP - 24)
             c.cell().setSendsActionOnEndEditing_(True)
             self._bind(c, lambda: self._text(key))
         c.setContentHuggingPriority_forOrientation_(751, 0)
@@ -496,8 +533,11 @@ class _Window:
                     text.setStringValue_(shown)
             elif key in texts:
                 c.setObjectValue_(value) if kind == "tokens" else c.setStringValue_(value)
+                c.invalidateIntrinsicContentSize()
             if kind in ("switch", "popup"):
                 c.setEnabled_(key not in off)
+        if texts and self.window:  # new tokens: the tab may be taller or shorter now
+            _fit(self.window.contentViewController(), False)
 
 
 _open: _Window | None = None

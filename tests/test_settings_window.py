@@ -96,6 +96,17 @@ def test_keyboard_helper_status(state, text):
     assert sw.helper_status(fake_setup(**{"helper": False, **state})) == text
 
 
+def test_a_token_field_is_one_to_five_lines_tall():
+    assert [sw.token_height(n) for n in (0, 1, 2, 5, 6, 30)] == [21, 21, 37, 85, 85, 85]
+
+
+def test_a_text_change_measures_the_token_field_again_then_fits_the_window():
+    calls = []
+    field = SimpleNamespace(invalidateIntrinsicContentSize=lambda: calls.append("measure"))
+    sw.regrow(field, lambda: calls.append("fit"))
+    assert calls == ["measure", "fit"]
+
+
 @pytest.mark.parametrize("shown, button", [
     ({"install": "Install keyboard helper…", "uninstall": None}, "install"),
     ({"install": "Finish installing keyboard helper…", "uninstall": None}, "install"),
@@ -195,7 +206,7 @@ def test_notes_wrap_without_truncation(window):
         needed = note.cell().cellSizeForBounds_(((0, 0), (width, 10_000))).height
         assert height >= needed - 0.5, note.stringValue()
         lines[note.stringValue()] = round(height / note.font().boundingRectForFont().size.height)
-    assert lines["Say the wake word, then one of these, to stop Skydive."] >= 2
+    assert lines[next(text for text in lines if text.startswith("Say “"))] >= 2  # Delivery's note
     assert lines["Parakeet picks the language by itself (English and 24 European languages)"] == 1
 
 
@@ -209,3 +220,38 @@ def test_the_helper_row_and_reset_in_advanced(window):
     assert c["install"].isHidden() and c["uninstall"].isHidden()
     reset = c["reset"]
     assert reset.superview() not in window.groups and reset.window() is window.window
+
+
+TOKENS = ("wake.aliases", "wake.stop_phrases", "stt.initial_prompt")
+
+
+def test_token_fields_sit_under_their_label_at_full_width(window):
+    for i in (1, 2):
+        show_tab(window, i)
+    for key in TOKENS:
+        field = window.controls[key]
+        texts, last = field.superview().arrangedSubviews()  # (label and note), then the field
+        assert last is field and field.frame().size.width == sw.WIDTH - 64
+        f, label = (v.convertRect_toView_(v.bounds(), None) for v in (field, texts.arrangedSubviews()[0]))
+        assert f.origin.y + f.size.height <= label.origin.y  # below it (window coordinates grow upwards)
+
+
+def test_typing_tokens_grows_the_window_down_and_keeps_its_top(window):
+    from AppKit import NSNotification
+    show_tab(window, 2)
+    tabs, field = window.window.contentViewController(), window.controls["stt.initial_prompt"]
+
+    def type_(words):
+        field.setObjectValue_(words)
+        tabs.controlTextDidChange_(NSNotification.notificationWithName_object_("NSControlTextDidChangeNotification",
+                                                                               field))
+        window.window.contentView().superview().layoutSubtreeIfNeeded()
+        frame = window.window.frame()
+        return frame.origin.y + frame.size.height, frame.size.height, field.frame().size.height
+
+    top, height, one = type_(["Computah"])
+    assert one == sw.token_height(1)
+    nine = "Computah Skydive Safari Brave Finder Slack Gmail Xcode Nimbalyst".split()
+    assert type_(nine) == (top, height + 16, sw.token_height(2))  # a second line: 16 pt more, the top stays
+    assert type_(nine + ["Arc"]) == (top, height + 16, sw.token_height(2))  # same line: nothing moves
+    assert type_(nine * 4) == (top, height + 64, sw.token_height(5))  # five lines at most
