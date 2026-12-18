@@ -544,3 +544,26 @@ def test_reset_all_settings_applies_config_toml_live(tmp_path):
     assert menubar.reset_settings(ctl, tmp_path / "config.toml") is False
     assert not settings.PATH.exists() and ctl.calls[-1] == ("apply", {})  # applied: "paused" is off again
     assert ctl.cfg.skydive.prewarm is False
+
+
+USAGE = {"window": "weekly", "used_pct": 10, "resets": "Tue 9:03 AM", "seen_at": NOW - 60}
+
+
+def test_skydive_usage_line_says_whats_left_as_skydive_showed_it():
+    assert menubar.usage_line(None, NOW) is None  # never seen: the row hides
+    assert menubar.usage_line(USAGE, NOW) == "Skydive: 90% of weekly limit left · resets Tue 9:03 AM"
+    daily = {"window": "daily", "used_pct": 85, "resets": None, "seen_at": NOW}
+    assert menubar.usage_line(daily, NOW) == "Skydive: 15% of daily limit left"  # no reset time seen
+    assert menubar.usage_line({**USAGE, "seen_at": NOW - 3 * 3600}, NOW).endswith("resets Tue 9:03 AM (as of 3 h ago)")
+    assert menubar.usage_line({**USAGE, "seen_at": NOW - 3600}, NOW).endswith("AM")  # an hour old is still fresh
+    assert menubar.usage_line({**USAGE, "seen_at": NOW - 2 * 86400 - 5}, NOW).endswith("(as of 2 d ago)")
+    assert (menubar._ago(45 * 60), menubar._ago(3 * 3600 + 59), menubar._ago(2 * 86400)) == ("45 min", "3 h", "2 d")
+    assert menubar.usage_line({**USAGE, "used_pct": 0}, NOW).startswith("Skydive: 100% of weekly limit left")
+    assert menubar.usage_line({**USAGE, "used_pct": 100}, NOW).startswith("Skydive: 0% of weekly limit left")
+
+
+def test_the_menu_shows_skydives_usage_under_the_table_once_seen(tmp_path):
+    ctl, rep = FakeController(), ledger.report(str(tmp_path / "none.jsonl"), NOW)
+    assert menubar.view(ctl.status(), ctl.cfg, rep, NOW)["usage"] is None
+    status = {**ctl.status(), "usage": USAGE}
+    assert menubar.view(status, ctl.cfg, rep, NOW)["usage"] == "Skydive: 90% of weekly limit left · resets Tue 9:03 AM"

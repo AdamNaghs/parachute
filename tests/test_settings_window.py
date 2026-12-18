@@ -141,6 +141,17 @@ def test_this_week_bars_come_from_the_ledger_on_one_scale(tmp_path):
     assert [f for _, f, _, _ in sw.week_bars(report(tmp_path))] == [0, 0, 0]  # an empty week: no division by zero
 
 
+def test_skydive_allowance_bar_turns_orange_then_red_as_it_runs_out(tmp_path):
+    usage = {"window": "daily", "used_pct": 85, "resets": None, "seen_at": NOW}
+    assert sw.allowance(None, NOW) is None
+    assert sw.allowance(usage, NOW) == ("Skydive: 15% of daily limit left", 0.85, "85% used", "orange")
+    assert [sw.allowance({**usage, "used_pct": p}, NOW)[3] for p in (0, 74, 75, 89, 90, 95, 100)] == [
+        "green", "green", "orange", "orange", "red", "red", "red"]
+    v = sw.values(Config(), {"state": "idle", "usage": usage}, fake_setup(), report(tmp_path), now=NOW)
+    assert v["usage"][0] == "Skydive: 15% of daily limit left"  # the menu's text
+    assert sw.values(Config(), {"state": "idle"}, fake_setup(), report(tmp_path), now=NOW)["usage"] is None
+
+
 def test_words_to_recognize_round_trip():
     words = sw.prompt_words("Computah. Skydive, Safari; Brave.")
     assert words == ["Computah", "Skydive", "Safari", "Brave"]
@@ -269,3 +280,14 @@ def test_typing_tokens_grows_the_window_down_and_keeps_its_top(window):
     assert type_(nine) == (top, height + 16, sw.token_height(2))  # a second line: 16 pt more, the top stays
     assert type_(nine + ["Arc"]) == (top, height + 16, sw.token_height(2))  # same line: nothing moves
     assert type_(nine * 4) == (top, height + 64, sw.token_height(5))  # five lines at most
+
+
+def test_the_allowance_row_hides_until_skydives_usage_is_seen(window):
+    show_tab(window, 0)
+    row, bar, used, text = window.controls["usage"]
+    assert row.isHidden() and window.above["usage"].isHidden()
+    window.ctl.status = lambda: {"state": "idle", "usage": {"window": "weekly", "used_pct": 92, "resets": None,
+                                                              "seen_at": 0.0}}
+    window.sync()
+    assert not row.isHidden() and (bar.doubleValue(), used.stringValue()) == (0.92, "92% used")
+    assert text.stringValue().startswith("Skydive: 8% of weekly limit left (as of ")

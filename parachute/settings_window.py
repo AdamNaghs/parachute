@@ -20,6 +20,7 @@ from parachute.setup import LOGIN_ENABLED
 
 WIDTH = 520
 GROUP, ROW = WIDTH - 40, 40  # a group's width (20 pt margins), a one-line row's height
+BAR_LABEL = 120  # This week's label column: wide enough for "Skydive allowance"
 TOKEN_PAD, TOKEN_LINE, TOKEN_LINES = 5, 16, 5  # a token field: bezel, one line of 13 pt tokens (measured), most
 OPTIONS = {  # popup and segment choices: (setting value, label)
     "skydive.delivery": (("voice", "Voice"), ("text", "Typed")),
@@ -44,7 +45,7 @@ TABS = (
                       "Parachute ignores the wake word until you turn this off."))),
         ("Delivery", (("segment", "skydive.delivery", "How commands reach Skydive", None),
                       ("note", "delivery_note", None, None))),
-        ("This week", (("bars", "week", None, None),)),
+        ("This week", (("bars", "week", None, None), ("allowance", "usage", "Skydive allowance", None))),
     )),
     ("Wake Word", "mic", (
         ("Wake word", (("text", "wake.word", "Wake word", None),
@@ -139,7 +140,16 @@ def regrow(field, refit) -> None:
     refit()
 
 
-def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True) -> dict:
+def allowance(usage: dict | None, now: float):
+    """This week's Skydive allowance row: (text, used fraction, used text, colour), or None (never seen: hidden)."""
+    line = menubar.usage_line(usage, now)
+    if line is None:
+        return None
+    used = usage["used_pct"]
+    return line, used / 100, f"{used}% used", "red" if used >= 90 else "orange" if used >= 75 else "green"
+
+
+def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True, now: float = 0.0) -> dict:
     """Control key -> what it shows: a bool (switch), an option index (popup, segment, models; -1 for a config.toml
     value the window doesn't offer), a str or list (text, tokens, label, note), the bars; "disabled": greyed out."""
     out = {}
@@ -159,6 +169,7 @@ def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True) 
             "delivery_note": DELIVERY_NOTE.format(word=word[:1].upper() + word[1:]),
             "language_note": "" if supports_language else (menubar.MODELS.get(cfg.stt.model, {}).get("language") or ""),
             "week": week_bars(rep),
+            "usage": allowance(status.get("usage"), now),
             "helper": helper_status(setup),
             "helper_button": helper_button(shown),
             "disabled": {key for key, off in (
@@ -240,6 +251,13 @@ def _line(views, spacing: float = 12.0):
     for view in views:  # the stack alone lets a two-line label touch the separators
         row.heightAnchor().constraintGreaterThanOrEqualToAnchor_constant_(view.heightAnchor(), 16).setActive_(True)
     return row
+
+
+def _level():
+    bar = NSLevelIndicator.alloc().init()
+    bar.setLevelIndicatorStyle_(NSLevelIndicatorStyleContinuousCapacity)
+    bar.setMaxValue_(1.0)
+    return bar
 
 
 def _separator():
@@ -373,6 +391,12 @@ class _Window:
             return self._models(key)
         if kind == "bars":
             return _line([self._bars(key)])
+        if kind == "allowance":
+            bar, used, text = _level(), _width(_label("", 12), 60), _label("", 11, NSColor.secondaryLabelColor, GROUP - 24)
+            row = _line([_stack([_width(_stack([_width(_label(label, 12), BAR_LABEL), bar, used], False), GROUP - 24),
+                                 text], True, 4, NSLayoutAttributeLeading)])
+            self.controls[key] = row, bar, used, text
+            return row
         if kind == "note":
             self.controls[key] = control = _label("", 11, NSColor.secondaryLabelColor, GROUP - 24)
             self.notes.append(control)
@@ -416,14 +440,12 @@ class _Window:
     def _bars(self, key):
         rows = []
         for label, _, colour in BARS:
-            bar = NSLevelIndicator.alloc().init()
-            bar.setLevelIndicatorStyle_(NSLevelIndicatorStyleContinuousCapacity)
-            bar.setMaxValue_(1.0)
+            bar = _level()
             bar.setFillColor_(menubar.COLOURS[colour]())
             text = _width(_label("", 12), 60)
             rows.append((bar, text))
         self.controls[key] = rows
-        return _stack([_width(_stack([_width(_label(label, 12), 70), bar, text], False), GROUP - 24)
+        return _stack([_width(_stack([_width(_label(label, 12), BAR_LABEL), bar, text], False), GROUP - 24)
                        for (label, _, _), (bar, text) in zip(BARS, rows)], True, 6)
 
     def _models(self, key):
@@ -502,8 +524,8 @@ class _Window:
 
     def sync(self, texts=()):
         """Every control from values(); text fields only when asked (never while you type)."""
-        v = values(self.ctl.cfg, self.ctl.status(), self.setup, self.stats.get(time.time()),
-                   self.ctl.stt.supports_language)
+        now = time.time()
+        v = values(self.ctl.cfg, self.ctl.status(), self.setup, self.stats.get(now), self.ctl.stt.supports_language, now)
         off = v.pop("disabled")
         for kind, key, label, _ in rows():
             if kind in ("buttons", "helper", "plain"):
@@ -527,6 +549,14 @@ class _Window:
                 c.setStringValue_(value)
                 c.superview().setHidden_(not value)  # the row, and the separator above it
                 self.above[key].setHidden_(not value)
+            elif kind == "allowance":
+                (row, bar, used, text), shown = c, value or ("", 0, "", "green")
+                row.setHidden_(value is None)  # never seen: no row, no separator above it
+                self.above[key].setHidden_(value is None)
+                text.setStringValue_(shown[0])
+                bar.setDoubleValue_(shown[1])
+                used.setStringValue_(shown[2])
+                bar.setFillColor_(menubar.COLOURS[shown[3]]())
             elif kind == "bars":
                 for (bar, text), (_, fraction, shown, _) in zip(c, value):
                     bar.setDoubleValue_(fraction)

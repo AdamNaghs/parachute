@@ -93,6 +93,23 @@ def usage_rows(rep: dict) -> list[str]:
     return ["\tCommands\tSaved\tBilled", row("Today", rep["today"]), row("7 days", rep["last 7 days"])]
 
 
+def _ago(seconds: float) -> str:
+    return f"{seconds // 86400:.0f} d" if seconds >= 86400 else f"{seconds // 3600:.0f} h" if seconds >= 3600 \
+        else f"{seconds // 60:.0f} min"
+
+
+def usage_line(usage: dict | None, now: float) -> str | None:
+    """Skydive's own limit as its panel last showed it (status["usage"]); None: never seen, so nothing to show."""
+    if not usage:
+        return None
+    line = f"Skydive: {100 - usage['used_pct']}% of {usage['window']} limit left"
+    if usage.get("resets"):
+        line += f" · resets {usage['resets']}"
+    if now - usage["seen_at"] > 3600:  # loaded from disk at startup: say how old it is
+        line += f" (as of {_ago(now - usage['seen_at'])} ago)"
+    return line
+
+
 def view(status: dict, cfg, rep: dict, now: float, setup=None) -> dict:
     """Menu item key -> its title (str), a (title, right-hand value) pair, or a check mark (bool); None hides it.
     "status" is status_row; "dimmed" greys out the menu bar icon. setup: a parachute.setup.Setup."""
@@ -105,6 +122,7 @@ def view(status: dict, cfg, rep: dict, now: float, setup=None) -> dict:
         "head": None if left else head,
         "today": None if left else today,
         "week": None if left else week,
+        "usage": None if left else usage_line(status.get("usage"), now),
         "paused": status["state"] == "paused",
         "delivery": ("Delivery", DELIVERY[cfg.skydive.delivery][0]),
         **{f"skydive.delivery={v}": cfg.skydive.delivery == v for v in ("voice", "text")},
@@ -412,7 +430,7 @@ def run_menubar(controller, config_path: str, setup) -> None:
     sep = NSMenuItem.separatorItem
     add(menu, "status", "")
     add(menu, "setup", "Finish Setup…", setup.show_window)
-    for key in ("head", "today", "week"):
+    for key in ("head", "today", "week", "usage"):
         add(menu, key, "")
     menu.addItem_(sep())
     add(menu, "paused", "Pause Listening", lambda: change(ctl, "paused", ctl.status()["state"] != "paused"))
