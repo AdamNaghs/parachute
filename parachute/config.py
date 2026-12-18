@@ -29,7 +29,7 @@ STT_MODELS = ("mlx-community/whisper-large-v3-turbo", "mlx-community/parakeet-td
 class Stt:
     model: str = "mlx-community/parakeet-tdt-0.6b-v3"  # or "mlx-community/whisper-large-v3-turbo" (STT_MODELS)
     language: str = "en"  # auto-detect costs a second encoder pass (~0.85 s)
-    initial_prompt: str = "Computah. Skydive, Safari, Brave, Finder, Slack, Gmail."
+    initial_prompt: str = "Skydive, Safari, Brave, Finder, Slack, Gmail."  # the wake word is added by stt.build_prompt
     app_vocab: bool = False  # append installed app names to initial_prompt; off: T8 measured WER 1.5% -> 4.1% with it on
 
 

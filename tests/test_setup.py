@@ -830,3 +830,13 @@ def test_a_menu_install_never_switches_delivery():
     s.sys.helper = True
     s.install()
     assert s.helper is True and not s.switch_typed
+
+
+def test_the_window_says_the_running_wake_word_never_computah(monkeypatch):
+    cfg = config.Config()
+    cfg.wake.word = "jarvis"
+    monkeypatch.setattr(config, "_live", cfg)
+    s = make(login=True)
+    texts = [setup.subtitle(s.word()), *setup.tip(s.word()), *(f"{r.title} {r.text}" for r in s.rows())]
+    assert "“Jarvis”" in texts[0] and "“Jarvis”" in texts[2]
+    assert not [t for t in texts if "computah" in t.casefold()]

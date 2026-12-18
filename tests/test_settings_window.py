@@ -66,9 +66,23 @@ def test_values_for_the_defaults(tmp_path):
         "guard.enabled": True, "log.debug": False, "capture.end_silence_s": 1, "capture.followup_wait_s": 1,
         "skydive.done_grace_s": 1, "skydive.reply_linger_s": 2, "wake.word": "computah"}
     assert v["wake.aliases"] == Config().wake.aliases and v["wake.stop_phrases"] == Config().wake.stop_phrases
-    assert v["stt.initial_prompt"] == ["Computah", "Skydive", "Safari", "Brave", "Finder", "Slack", "Gmail"]
+    assert v["stt.initial_prompt"] == ["Skydive", "Safari", "Brave", "Finder", "Slack", "Gmail"]
     assert v["delivery_note"].startswith("Say “Computah”, wait for the chime, then speak.")
     assert (v["language_note"], v["helper"]) == ("", "Not installed")
+
+
+def test_no_settings_text_names_a_wake_word_but_the_running_one(tmp_path):
+    cfg = Config()
+    cfg.wake.word = "jarvis"
+    v = sw.values(cfg, {"state": "idle"}, fake_setup(), report(tmp_path), supports_language=False)
+    assert v["delivery_note"].startswith("Say “Jarvis”, wait for the chime")
+    texts = [sw.DELIVERY_NOTE, *sw.RESET, *sw.RESET_RESTART, *(label for o in sw.OPTIONS.values() for _, label in o),
+             *(t for tab, _, groups in sw.TABS for title, rows in groups for t in (tab, title) if t),
+             *(t for _, key, label, note in sw.rows() for t in (label, note) if t),
+             *(t for _, key, _, _ in sw.rows() if not isinstance(key, str) for _, t in key),
+             *(str(t) for model in menubar.MODELS.values() for t in model.values() if t),
+             *(t for x in v.values() for t in (x if isinstance(x, list) else [x]) if isinstance(t, str))]
+    assert not [t for t in texts if "computah" in t.casefold()]
 
 
 def test_values_follow_the_settings_and_grey_out_what_doesnt_apply(tmp_path):
