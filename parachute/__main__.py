@@ -65,8 +65,8 @@ class Controller:
         self.busy_seen = False  # Skydive looked busy since the last command
         self.linger_until = None  # reply linger deadline
         self.held = None  # busy_wake "queue": the command to send when Skydive is done (memory only, never logged)
-        self.live_shown = self.live_framed = False  # T1b: the live box is up; Skydive's frame was read this command
-        self.live_anchor = None
+        self.live_shown = False  # T1b: the live box is up
+        self.live_anchor = None  # Skydive's frame for this command; None: not up (yet), the box uses the run's last
         self.last_speech = self.last_guard = self.last_poll = self.mic_on_since = now
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
         self.voice_window = False  # delivery=voice: from our ensure_voice to our mute, Skydive listening is ours
@@ -203,8 +203,8 @@ class Controller:
         rest, tail = parsed[1].strip(), draft.strip()
         shown = (rest[:-len(tail)].rstrip(), " " + tail) if tail and len(rest) > len(tail) and rest.endswith(tail) \
             else (rest, "")
-        if not self.live_framed:  # one passive AX read per command, at the first show
-            self.live_anchor, self.live_framed = self.sky.frame(), True
+        if self.live_anchor is None:  # T1b-3: a passive AX read per preview only until Skydive's frame is known
+            self.live_anchor = self.sky.frame()
         overlay.show(*shown, self.live_anchor)
         self.live_shown = True
 
@@ -214,7 +214,7 @@ class Controller:
             self.live_shown = False
 
     def _on_wake(self) -> None:
-        self.live_shown = self.live_framed = False
+        self.live_shown, self.live_anchor = False, None
         try:
             self._wake_flow()
         finally:
@@ -506,6 +506,9 @@ class Controller:
                         stt_s=round(self.stt_s, 2), **times, **self.sky.last_send,
                         **({"delivery": delivery} if delivery else {}))
         if self.cfg.stt.live_transcript:  # T1b: the typed text stays ~2 s, then fades
+            if self.live_shown and (anchor := self.sky.frame()) not in (None, self.live_anchor):
+                self.live_anchor = anchor  # T1b-3: Skydive opened over the box: move it below (a move, not a flash)
+                overlay.show(cmd, "", anchor)
             overlay.finish(cmd, 2.0)
             self.live_shown = False
         self._read_usage()  # Return pressed: a notice may show now

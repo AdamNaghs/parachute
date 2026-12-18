@@ -2072,12 +2072,32 @@ def test_live_box_shows_the_command_without_the_wake_word_then_the_typed_text(en
     assert FakeLive.made[0].closed
 
 
-def test_live_box_reads_skydives_frame_once_per_command(env, monkeypatch, fake_live):
-    frames = []
-    env.sky.frame = lambda: frames.append(1)  # None: Skydive isn't up yet; the box goes under the menu bar
-    live_env(env, monkeypatch, ("Computah, open", ""), ("Computah, open Finder", ""))
-    env.say("Computah, open Finder")
-    assert frames == [1] and [c[-1] for c in fake_live.calls if c[0] == "show"] == [None, None]
+LAUNCHER_ONLY, BOTH = (601.0, 6.0, 509.0, 116.0), (601.0, 6.0, 509.0, 164.0)  # T1b-3, measured: + the backdrop
+
+
+def test_live_box_rereads_skydives_frame_until_known_then_moves_below_it_at_finish(env, monkeypatch, fake_live):
+    """T1b-3: Skydive isn't up at the first preview (the box goes under the menu bar, or the run's last spot); the
+    frame is read again per preview only while unknown; once Parachute has opened Skydive and typed, one more read,
+    and the box moves below the launcher and composer before finish."""
+    frames = iter([None, LAUNCHER_ONLY, BOTH])
+    reads = []
+    env.sky.frame = lambda: reads.append(1) or next(frames)
+    live_env(env, monkeypatch, ("Computah, open", ""), ("Computah, open Saf", ""), ("Computah, open Safari", ""))
+    env.say("Computah, open Safari")
+    assert len(reads) == 3  # preview 1: None; preview 2: the launcher; preview 3: none; at finish: one
+    assert fake_live.calls == [("show", "open", "", None), ("show", "open Saf", "", LAUNCHER_ONLY),
+                               ("show", "open Safari", "", LAUNCHER_ONLY), ("show", "open Safari", "", BOTH),
+                               ("finish", "open Safari", 2.0)]
+
+
+def test_live_box_stays_put_at_finish_when_skydives_frame_is_unchanged_or_gone(env, monkeypatch, fake_live):
+    for at_finish in (LAUNCHER_ONLY, None):  # None: AX lost Skydive; the box keeps its spot
+        fake_live.calls.clear()
+        frames = iter([LAUNCHER_ONLY, at_finish])
+        env.sky.frame = lambda: next(frames)
+        live_env(env, monkeypatch, ("Computah, open Safari", ""))
+        env.say("Computah, open Safari")
+        assert fake_live.calls == [("show", "open Safari", "", LAUNCHER_ONLY), ("finish", "open Safari", 2.0)]
 
 
 @pytest.mark.parametrize("live", [
@@ -2151,7 +2171,7 @@ def test_live_box_follow_up_after_a_bare_wake(env, monkeypatch, fake_live):
     live_env(env, monkeypatch)
     env.say("Computah", "open Notes")
     assert len(FakeLive.made) == 2 and fake_live.calls == [("finish", "open Notes", 2.0)]  # a worker per capture
-    env.ctl.live_framed = True
+    env.sky.frame = lambda: None
     env.ctl._live_text("open No", "tes", env.cfg.wake, True)  # the follow-up has no wake word: the final's own rule
     env.ctl._live_text("open No", "tes", env.cfg.wake, False)  # but a first capture without one is a false trigger
     assert fake_live.calls[1:] == [("show", "open No", " tes", None)]

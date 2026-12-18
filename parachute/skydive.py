@@ -60,6 +60,7 @@ _CTRL = Quartz.kCGEventFlagMaskControl
 
 # Exact AX labels (Title/Description/Help, or Value of non-text nodes), lowercased, from probe v2 (2026-12-17).
 LAUNCHER = "skydive launcher"  # window title; absent = panel hidden (AX can't see Skydive then)
+BACKDROP = "skydive composer backdrop"  # window title: the composer, hanging below the launcher (T1b-3)
 INSTRUCTIONS = "instructions"  # AXTextArea we put commands into (typing, connecting, listening, muted)
 SPEAK = "speak to skydive"  # typing composer: starts voice
 UNMUTE = "unmute microphone"  # muted voice composer (value "Microphone muted")
@@ -175,16 +176,26 @@ _TEXT_ROLES = ("AXTextArea", "AXTextField")  # their Value is user text ("send m
 
 
 def frame() -> tuple[float, float, float, float] | None:
-    """T1b: the launcher window's AX frame (x, y, w, h; top-left origin), where the live transcript box goes; None
-    while it isn't up. A passive read: nothing pressed, focused or opened."""
+    """T1b: where the live transcript box goes, as an AX frame (x, y, w, h; top-left origin): the launcher window's,
+    stretched down to the composer backdrop's bottom edge when that is lower (T1b-3: both float above the box), so
+    the box sits centred on the launcher, below both. None while the launcher isn't up. A passive read: nothing
+    pressed, focused or opened."""
+    rects = {}
     for w in _ax_roots():
-        if str(_ax_attr(w, "AXTitle") or "").lower() == LAUNCHER:
+        title = str(_ax_attr(w, "AXTitle") or "").lower()
+        if title in (LAUNCHER, BACKDROP) and title not in rects:
             pos, size = _ax_attr(w, "AXPosition"), _ax_attr(w, "AXSize")
             ok_p, p = AXValueGetValue(pos, kAXValueCGPointType, None) if pos else (False, None)
             ok_s, sz = AXValueGetValue(size, kAXValueCGSizeType, None) if size else (False, None)
             if ok_p and ok_s:
-                return float(p.x), float(p.y), float(sz.width), float(sz.height)
-    return None
+                rects[title] = float(p.x), float(p.y), float(sz.width), float(sz.height)
+    if LAUNCHER not in rects:
+        return None
+    x, y, w, h = rects[LAUNCHER]
+    if BACKDROP in rects:
+        _, by, _, bh = rects[BACKDROP]
+        h = max(h, by + bh - y)
+    return x, y, w, h
 
 
 def _ax_attr(el, name: str):
