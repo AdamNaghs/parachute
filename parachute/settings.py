@@ -41,6 +41,7 @@ VALID = {
     "skydive.delivery": lambda v: v in ("voice", "text"),
     "skydive.mic_while_busy": lambda v: v in ("off", "on"),
     "skydive.prewarm": _bool,
+    "skydive.start_while_talking": _bool,  # S1
     "stt.language": lambda v: v in ("en", ""),  # "" = detect automatically
     "stt.model": lambda v: type(v) is str and v in STT_MODELS,  # exact repo ids only: never a path or another repo
     "stt.initial_prompt": lambda v: isinstance(v, str) and len(v) <= 300 and v.isprintable(),  # no newlines

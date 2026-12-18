@@ -19,6 +19,7 @@ def test_tests_never_use_the_real_settings_file(tmp_path):
 EVERY = {
     "wake.word": "hey jarvis", "wake.aliases": ["jarvis", "jarvi"], "wake.stop_phrases": ["that's it"],
     "skydive.busy_wake": "queue", "skydive.mic_while_busy": "on", "skydive.prewarm": True,
+    "skydive.start_while_talking": True,
     "skydive.reply_linger_s": 20, "skydive.done_grace_s": 1, "capture.end_silence_s": 1.6,
     "capture.followup_wait_s": 12, "stt.language": "", "stt.initial_prompt": "Jarvis. Figma, Linear.",
     "stt.app_vocab": True, "stt.live_transcript": False, "guard.enabled": False, "log.debug": True, "paused": True,
@@ -45,7 +46,8 @@ def test_save_load_and_apply_every_section(tmp_path):
     ("wake.stop_phrases", [f"stop {c}" for c in "abcdefghij"]), ("capture.end_silence_s", 0.5),
     ("capture.followup_wait_s", 3.0), ("skydive.done_grace_s", 10), ("stt.language", "en"),
     ("stt.initial_prompt", ""), ("stt.initial_prompt", "x" * 300), ("stt.app_vocab", False),
-    ("guard.enabled", True), ("stt.live_transcript", True), ("stt.live_transcript", False)])
+    ("guard.enabled", True), ("stt.live_transcript", True), ("stt.live_transcript", False),
+    ("skydive.start_while_talking", True), ("skydive.start_while_talking", False)])
 def test_new_keys_accept_good_values(key, value):
     settings.save(key, value)
     assert settings.load() == {key: value}
@@ -60,6 +62,7 @@ def test_new_keys_accept_good_values(key, value):
     ("stt.language", "fr"), ("stt.language", None), ("stt.initial_prompt", "two\nlines"),
     ("stt.initial_prompt", "x" * 301), ("stt.initial_prompt", 5), ("stt.app_vocab", 1), ("guard.enabled", "on"),
     ("stt.live_transcript", 1), ("stt.live_transcript", "on"), ("stt.live_transcript", None),
+    ("skydive.start_while_talking", 1), ("skydive.start_while_talking", "on"),
     ("stt.model", "x"), ("stt.model", "/tmp/evil"), ("stt.model", "mlx-community/whisper-large-v3-turbo-q4"),
     ("stt.model", "MLX-community/parakeet-tdt-0.6b-v3"), ("stt.model", "mlx-community/parakeet-tdt-0.6b-v3 "),
     ("stt.model", ["mlx-community/parakeet-tdt-0.6b-v3"]), ("stt.model", None), ("log.ledger", "/tmp/x"), ("skydive.busy_wake", "loud"), ("skydive.prewarm", 1),

@@ -57,6 +57,10 @@ TABS = (
                       "Parachute ignores the wake word until you turn this off."))),
         ("Delivery", (("segment", "skydive.delivery", "How commands reach Skydive", None),
                       ("note", "delivery_note", None, None),
+                      ("switch", "skydive.start_while_talking", "Let Skydive start while you're talking",
+                       "For commands said in one breath in Voice mode, Skydive starts listening right after the wake "
+                       "word, and Parachute types the first words it missed. Skydive may start on those words before "
+                       "it hears the rest. Needs the keyboard helper and Parakeet."),
                       ("switch", "stt.live_transcript", "Show what you say",
                        "While Parachute transcribes a command, a box below Skydive shows what it hears."))),
         ("This week", (("bars", "week", None, None), ("allowance", "usage", "Skydive allowance", None))),
@@ -195,6 +199,7 @@ def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True, 
             "disabled": {key for key, off in (
                 ("login", setup.login is None), ("stt.language", not supports_language),
                 ("skydive.busy_wake", cfg.skydive.mic_while_busy == "on"),  # mic on: there's no wake word to handle
+                ("skydive.start_while_talking", cfg.skydive.delivery != "voice"),  # Voice mode only
                 ("skydive.delivery=text", not menubar.typed_item(setup)[1])) if off}}
 
 

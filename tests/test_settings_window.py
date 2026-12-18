@@ -120,7 +120,8 @@ def test_values_follow_the_settings_and_grey_out_what_doesnt_apply(tmp_path):
     assert v["capture.end_silence_s"] == -1 and v["login"] is False
     assert v["stt.language"] == 1
     assert v["language_note"] == "Parakeet picks the language by itself (English and 24 European languages)"
-    assert v["disabled"] == {"login", "stt.language", "skydive.busy_wake", "skydive.delivery=text"}
+    assert v["disabled"] == {"login", "stt.language", "skydive.busy_wake", "skydive.delivery=text",
+                             "skydive.start_while_talking"}  # Typed
     assert v["delivery_note"] == TYPED + BUSY_ON and v["helper"] == "Installed"  # Typed, mic on while busy
 
 
@@ -321,3 +322,32 @@ def test_the_allowance_row_says_not_seen_yet_then_shows_the_bar(window):
     window.sync()
     assert not bar.isHidden() and (bar.doubleValue(), used.stringValue()) == (0.92, "92% used")
     assert text.stringValue().startswith("Skydive: 8% of weekly limit left (as of ")
+
+
+START = ("switch", "skydive.start_while_talking", "Let Skydive start while you're talking",
+         "For commands said in one breath in Voice mode, Skydive starts listening right after the wake word, and "
+         "Parachute types the first words it missed. Skydive may start on those words before it hears the rest. "
+         "Needs the keyboard helper and Parakeet.")
+
+
+def test_start_while_talking_is_off_by_default_and_only_for_voice(tmp_path):
+    assert START in sw.rows() and "skydive.start_while_talking" in settings.VALID
+    v = sw.values(Config(), {"state": "idle"}, fake_setup(), report(tmp_path))
+    assert v["skydive.start_while_talking"] is False and "skydive.start_while_talking" not in v["disabled"]
+    cfg = Config()
+    cfg.skydive.delivery = "text"
+    assert "skydive.start_while_talking" in sw.values(cfg, {"state": "idle"}, fake_setup(), report(tmp_path))[
+        "disabled"]
+
+
+def test_the_start_while_talking_switch_writes_the_setting_and_greys_out_live_for_typed(window):
+    window.ctl.apply_settings = lambda: settings.apply_overrides(window.ctl.cfg)
+    show_tab(window, 0)
+    switch = window.controls["skydive.start_while_talking"]
+    assert switch.isEnabled() and not switch.state()
+    window._switch("skydive.start_while_talking", True)
+    assert settings.load()["skydive.start_while_talking"] is True and switch.state()
+    window._choose("skydive.delivery", 1)  # Typed: greyed at once, still on
+    assert not switch.isEnabled() and switch.state() and settings.load()["skydive.start_while_talking"] is True
+    window._choose("skydive.delivery", 0)  # back to Voice
+    assert switch.isEnabled() and switch.state()
