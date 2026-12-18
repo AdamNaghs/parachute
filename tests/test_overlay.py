@@ -170,7 +170,7 @@ def test_an_error_on_the_main_thread_never_escapes_and_logs_no_text(capsys):
 
 # ---- the real panel: built, never shown ----
 
-def test_the_panel_never_takes_focus_and_stays_out_of_screen_sharing():
+def test_the_panel_never_takes_focus_or_the_mouse():
     AppKit.NSApplication.sharedApplication()
     panel, _ = overlay._build()
     f = overlay.FLAGS
@@ -182,7 +182,6 @@ def test_the_panel_never_takes_focus_and_stays_out_of_screen_sharing():
         AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
         | AppKit.NSWindowCollectionBehaviorStationary | AppKit.NSWindowCollectionBehaviorIgnoresCycle)
     assert panel.level() == AppKit.NSStatusWindowLevel > AppKit.NSFloatingWindowLevel
-    assert panel.sharingType() == AppKit.NSWindowSharingNone
     assert not panel.isVisible()
 
 

@@ -1,7 +1,7 @@
 """T1: the live transcript box, just below Skydive, while Parachute transcribes a command it will type.
 show/finish/hide may be called from any thread; the panel itself lives on the main thread. The panel never takes
-focus (typed delivery needs Skydive's text field to stay key), never activates Parachute, ignores the mouse and is
-left out of screen sharing (sharingType none). No text is ever logged here, debug or not: only event names.
+focus (typed delivery needs Skydive's text field to stay key), never activates Parachute and ignores the mouse.
+No text is ever logged here, debug or not: only event names.
 place() and newest() are pure and tested; the panel is built on first use, never in tests."""
 from AppKit import (NSAnimationContext, NSAttributedString, NSBackingStoreBuffered, NSColor, NSFont,
                     NSFontAttributeName, NSForegroundColorAttributeName, NSMakeRect, NSMutableAttributedString,
@@ -9,7 +9,7 @@ from AppKit import (NSAnimationContext, NSAttributedString, NSBackingStoreBuffer
                     NSVisualEffectMaterialHUDWindow, NSVisualEffectStateActive, NSVisualEffectView,
                     NSWindowCollectionBehaviorCanJoinAllSpaces, NSWindowCollectionBehaviorFullScreenAuxiliary,
                     NSWindowCollectionBehaviorIgnoresCycle, NSWindowCollectionBehaviorStationary,
-                    NSWindowSharingNone, NSWindowStyleMaskBorderless, NSWindowStyleMaskNonactivatingPanel)
+                    NSWindowStyleMaskBorderless, NSWindowStyleMaskNonactivatingPanel)
 from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSThread, NSTimer
 
 GAP = 8.0  # points between Skydive's window (or the menu bar) and the box
@@ -24,7 +24,6 @@ FLAGS = {  # every panel setting that keeps it out of the way; tested one by one
                            | NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle),
     # above normal and floating windows (other apps' palettes can't cover it), below menus and alerts
     "level": NSStatusWindowLevel,
-    "sharingType": NSWindowSharingNone,  # left out of screen sharing and other apps' window captures
 }
 
 
@@ -135,7 +134,6 @@ def _build():
     panel.setBecomesKeyOnlyIfNeeded_(FLAGS["becomesKeyOnlyIfNeeded"])
     panel.setCollectionBehavior_(FLAGS["collectionBehavior"])
     panel.setLevel_(FLAGS["level"])
-    panel.setSharingType_(FLAGS["sharingType"])
     panel.setReleasedWhenClosed_(False)
     panel.setOpaque_(False)
     panel.setBackgroundColor_(NSColor.clearColor())
