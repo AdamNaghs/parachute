@@ -6,7 +6,8 @@
 # Briefcase signs the helper like any library: the app's entitlements and no identifier, which setup_keyboard.sh's
 # check refuses. So the helper is re-signed on its own (identifier io.github.adamnaghs.parachute.keyboard, hardened
 # runtime, no entitlements), as is micwatch (skydive.py's replayd check, parachute/bin/micwatch), the app re-sealed
-# over both, and the dmg made here, then verified before anything ships.
+# over both, and the dmg made here, then verified before anything ships. Before notarizing, the signed app's own
+# Python (driven by build/smoke_runner, scripts/smoke_runner.c, which never ships) must import what the app uses.
 # --identity: a Developer ID Application identity. The app is then notarized and stapled (so the copy in
 #   /Applications carries its ticket), the dmg built from it, then the dmg notarized and stapled (notarytool keychain
 #   profile briefcase-macOS-TEAMID). Without it everything is signed ad hoc and nothing is notarized: fine for
@@ -81,6 +82,32 @@ signature() { codesign -dv -- "$1" 2>&1; }
 no_entitlements() { [ -z "$(codesign -d --entitlements - --xml -- "$1" 2>/dev/null)" ]; }
 identifier_is() { signature "$1" | grep -qx "Identifier=$2"; }
 hardened() { signature "$1" | grep -q "^CodeDirectory .*flags=.*runtime"; }
+listing() { # size and path of everything in $1
+  (cd "$1" && find . -exec stat -f '%z %N' {} + | LC_ALL=C sort)
+}
+smoke() { # $1 = the app (absolute). Its own Python imports SMOKE_MODULES (scripts/smoke_runner.c, isolated) with an
+  # empty HOME, no network and 60 s; any failure stops the build, naming the modules. The bundle mustn't change.
+  # shellcheck disable=SC2086 # one line, one space between modules
+  echo "+ smoke: $RUNNER $1" $SMOKE_MODULES
+  [ -z "$PLAN" ] || return 0
+  tmp=$(mktemp -d /tmp/parachute-smoke.XXXXXX)
+  mkdir "$tmp/home"
+  listing "$1" >"$tmp/before"
+  rc=0
+  # shellcheck disable=SC2086 # SMOKE_MODULES: one argument per module
+  out=$(env -i HOME="$tmp/home" PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 perl -e 'alarm shift; exec @ARGV' 60 \
+    sandbox-exec -p '(version 1)(allow default)(deny network*)' "$RUNNER" "$1" $SMOKE_MODULES 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  listing "$1" >"$tmp/after"
+  same=1
+  cmp -s "$tmp/before" "$tmp/after" || same=''
+  rm -rf "$tmp"
+  bad=$(printf '%s\n' "$out" | sed -n 's/^smoke: FAILED: import \([^:]*\):.*/\1/p' | paste -s -d ' ' -)
+  [ -z "$bad" ] || bad="; failed to import: $bad"
+  [ "$rc" -ne 142 ] || bad="; timed out after 60 s" # SIGALRM
+  [ "$rc" -eq 0 ] || die "smoke check: exit $rc$bad (the app's own Python; see above)"
+  [ -n "$same" ] || die "smoke check: the bundle changed while its Python ran"
+}
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n 1)
 NAME=$(sed -n 's/^formal_name = "\(.*\)"$/\1/p' pyproject.toml | head -n 1) # Briefcase's bundle name: Parachute.app
 [ -n "$NAME" ] && [ -n "$VERSION" ] || die "no formal_name or version in pyproject.toml"
@@ -90,6 +117,12 @@ HELPER=$APP/Contents/Resources/app/parachute/bin/parachute-keyboard
 MICWATCH=$APP/Contents/Resources/app/parachute/bin/micwatch
 APP_ID=io.github.adamnaghs.parachute HELPER_ID=io.github.adamnaghs.parachute.keyboard
 MICWATCH_ID=io.github.adamnaghs.parachute.micwatch
+RUNNER=build/smoke_runner # scripts/smoke_runner.c; build/ only, never in the app
+PYHEADERS=build/parachute/macos/app/support/Python.xcframework/macos-arm64_x86_64/Python.framework/Headers
+# What the app imports at startup or on a command: stt first (its numba/scipy stub), then what cleanup_paths trims around
+SMOKE_MODULES="parachute.stt mlx_whisper.transcribe parakeet_mlx parakeet_mlx.audio sherpa_onnx AppKit huggingface_hub
+parachute.__main__ parachute.audio parachute.clipboard parachute.config parachute.keyboard parachute.ledger
+parachute.menubar parachute.settings parachute.settings_window parachute.setup parachute.skydive parachute.wake"
 DMG=dist/$NAME-$VERSION.dmg
 SIGN=${IDENTITY:--}
 # setup_keyboard.sh's and the helper's requirements, minus "and notarized" (that holds only after notarizing)
@@ -143,6 +176,13 @@ if [ -n "$IDENTITY" ]; then
   check "the app meets the helper's peer requirement" \
     codesign --verify --strict --test-requirement="=$(requirement "$APP_ID")" -- "$APP"
 fi
+
+# The signed app's own Python imports what the app uses (cleanup_paths must not have cut any of it), then the
+# signature is checked again: the check may not leave anything behind in the bundle.
+step cc -arch arm64 -O2 -Wall -I"$PYHEADERS" -F"$APP/Contents/Frameworks" -framework Python \
+  -Wl,-rpath,"$PWD/$APP/Contents/Frameworks" -o "$RUNNER" scripts/smoke_runner.c
+smoke "$PWD/$APP"
+check "the app still verifies after the smoke check (deep, strict)" codesign --verify --deep --strict -- "$APP"
 
 # Notarize and staple the app itself: setup's requirement for the helper ends in "and notarized", and with the
 # ticket stapled neither it nor Gatekeeper depends on an online lookup.

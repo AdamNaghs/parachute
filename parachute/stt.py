@@ -1,10 +1,33 @@
 """Local speech-to-text: Whisper large-v3-turbo (mlx-whisper) or Parakeet TDT 0.6B v3 (parakeet-mlx), chosen by
 stt.model. OWNER: task T2."""
 import re
+import sys
 import time
+import types
 from pathlib import Path
 
-import mlx_whisper
+
+def _stub_timestamp_deps() -> None:
+    """The app doesn't ship numba (with llvmlite) or scipy (~210 MB): only mlx_whisper/timing.py uses them, for word
+    timestamps Parachute never asks for, but mlx_whisper/transcribe.py imports it at load. So stand-ins, if missing:
+    numba.jit as a no-op decorator and an empty scipy.signal.
+    shortcut: word timestamps would run in pure Python (or fail on scipy.signal.medfilt) if ever enabled; drop the
+    stub if Parachute starts using word_timestamps."""
+    try:
+        import numba  # noqa: F401
+    except ImportError:
+        numba = sys.modules["numba"] = types.ModuleType("numba")
+        numba.jit = lambda *args, **kwargs: args[0] if args and callable(args[0]) else (lambda fn: fn)
+    try:
+        import scipy.signal  # noqa: F401
+    except ImportError:
+        scipy = sys.modules["scipy"] = types.ModuleType("scipy")
+        scipy.signal = sys.modules["scipy.signal"] = types.ModuleType("scipy.signal")
+
+
+_stub_timestamp_deps()
+
+import mlx_whisper  # noqa: E402 (after the stub)
 import numpy as np
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError

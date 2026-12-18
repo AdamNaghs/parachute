@@ -1,4 +1,7 @@
+import importlib
 import subprocess
+import sys
+import types
 import wave
 from pathlib import Path
 
@@ -230,3 +233,21 @@ def test_parakeet_warns_once_about_a_language_it_lacks(language, warned, capsys)
     out = capsys.readouterr().out
     assert out == (f"stt: Parakeet doesn't support language {language[:10]!r}; choose Whisper in Speech Model "
                    "for it\n" if warned else "")
+
+
+def test_without_numba_and_scipy_mlx_whisper_imports_with_a_no_op_jit(monkeypatch):
+    """The app ships neither (B1): the stub stands in, so mlx_whisper.transcribe still imports."""
+    import parachute.stt as stt
+
+    for name in [n for n in sys.modules if n.split(".")[0] in ("numba", "llvmlite", "scipy", "mlx_whisper")]:
+        monkeypatch.delitem(sys.modules, name)
+    for name in ("numba", "scipy", "scipy.signal"):
+        monkeypatch.setitem(sys.modules, name, None)  # None: importing it raises ImportError, as in the app
+    stt._stub_timestamp_deps()
+    transcribe = importlib.import_module("mlx_whisper.transcribe")
+
+    def f():
+        return 1
+    jit = sys.modules["numba"].jit
+    assert jit(f) is f and jit(nopython=True, parallel=True)(f) is f  # both @jit and @jit(...)
+    assert type(sys.modules["mlx_whisper.timing"].dtw_cpu) is types.FunctionType and callable(transcribe.transcribe)
