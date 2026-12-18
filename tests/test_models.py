@@ -61,7 +61,7 @@ def test_a_wrong_size_hash_or_missing_file_is_never_loaded(cache, capsys, tamper
     assert models.check(snap, PINS[WHISPER]["files"]) == ["weights.safetensors"]
     with pytest.raises(models.ModelMismatch) as e:
         models.model_dir(WHISPER, str(hub))
-    assert e.value.menu == "Speech model files don't match; choose Restart Parachute to download them again"
+    assert e.value.menu == "Speech model files don't match: restart to download again"
     assert capsys.readouterr().out == "stt: model check failed (weights.safetensors)\n"  # the name only, no path
     assert models.marked(WHISPER) == ["weights.safetensors"]
 

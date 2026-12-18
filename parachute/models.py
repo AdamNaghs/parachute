@@ -40,7 +40,7 @@ PINS = {
 }
 
 CHUNK = 8 << 20  # sha256 reads 8 MB at a time
-MISMATCH = "Speech model files don't match; choose Restart Parachute to download them again"
+MISMATCH = "Speech model files don't match: restart to download again"
 MARKER = "~/.parachute/model-mismatch.json"  # {model: {"revision": sha, "files": [names]}}: re-download on next start
 
 
