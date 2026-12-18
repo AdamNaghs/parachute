@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date
 from pathlib import Path
 
@@ -21,6 +21,9 @@ from parachute.ledger import Ledger, report
 from parachute.wake import LOOP_RUN, WakeSpotter, loop_counts, parse_command, stop_prefix
 
 POLL_S = 1.0
+HIDE_RETRY_EVERY_S = 1.0  # P5: a panel end_session left on screen is hidden again this often (start to start)...
+HIDE_RETRY_FOR_S = 6.0  # ...this long (live: Skydive ignored a hide right after a stop, not 8 s later); then its icon
+HIDE_CANCEL_WAIT_S = 2.0  # a cancelled try ends in ~0.1 s (its waits watch the cancel); one AX call may take 1 s
 REWAKE_MAX = 2  # L1b: re-chimes in a row for a follow-up that is only the wake word, then no_followup
 AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessibility, "
            "for the app Parachute runs in (e.g. Terminal).")
@@ -29,6 +32,17 @@ AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessib
 def _chime() -> None:
     """Blocks until playback ends, so the follow-up never hears it (its frames are drained after)."""
     subprocess.run(["afplay", "/System/Library/Sounds/Tink.aiff"], check=False)
+
+
+class _Hiding:
+    """P5: a session ended with Skydive's panel still on screen. Each try (hide_again) runs on Controller.hider, a
+    worker thread, which makes every Skydive call; the poll (the audio loop's POLL_S timer) only schedules tries and
+    reads their results. The session_end event (end) is logged once it settles: the panel's gone, the tries are
+    over, or they were cancelled (a wake word, Skydive busy, Parachute quitting)."""
+
+    def __init__(self, end: dict, now: float):
+        self.end, self.started, self.next_at = end, now, now + HIDE_RETRY_EVERY_S
+        self.cancel, self.job, self.last = threading.Event(), None, False  # last: the menu bar icon's try
 
 
 class Controller:
@@ -77,6 +91,8 @@ class Controller:
         self.bad_mode_logged = False
         self.mic_s_session = self.mic_s_outside = 0.0
         self.pool = ThreadPoolExecutor(1)  # prewarm: opens Skydive while Whisper transcribes
+        self.hiding = None  # P5: the tries at a panel left on screen (_Hiding), else None
+        self.hider = ThreadPoolExecutor(1, thread_name_prefix="hide")  # P5: runs those tries off the audio loop
 
     def on_block(self, block) -> None:
         if self.vad.is_speech(block):
@@ -115,6 +131,7 @@ class Controller:
         if self.thread and self.thread is not threading.current_thread():
             # shortcut: if the loop is stuck past 10 s (e.g. mid-transcription) we end the session alongside it
             self.thread.join(10)
+        self._cancel_hide("exit")
         if self.active:
             self._end("exit")
         self._flush_mic()
@@ -214,6 +231,7 @@ class Controller:
             self.live_shown = None
 
     def _on_wake(self) -> None:
+        self._cancel_hide("wake")  # P5: never hide the panel the new session is opening
         self.live_shown, self.live_anchor = None, None
         try:
             self._wake_flow()
@@ -289,7 +307,7 @@ class Controller:
         if kind == "stop" and warm:  # nothing was open before the prewarm: no task to stop
             return self._waste(warm_at)
         if kind == "stop":
-            if not self.active and not self.sky.is_visible():  # nothing to stop
+            if not self.active and not (self.sky.is_visible() or self.sky.launcher_on_screen()):  # nothing to stop
                 self.ledger.log("stop_ignored")
                 return
             try:
@@ -599,11 +617,67 @@ class Controller:
             except (RuntimeError, PermissionError) as e:
                 self._error("failsafe", e)
         open_s = self.clock() - self.session_start if self.active else 0.0
-        self.ledger.log("session_end", open_s=round(open_s, 1), billed_s=round(min(self.billed_s, open_s), 1),
-                        skydive_mic_s=round(self.mic_s_session, 1), end_reason=reason, end_step=step)
+        h = self.sky.last_hide
+        end = dict(open_s=round(open_s, 1), billed_s=round(min(self.billed_s, open_s), 1),
+                   skydive_mic_s=round(self.mic_s_session, 1), end_reason=reason, end_step=step,
+                   keyboard=h["keyboard"], hide_steps=list(h["hide_steps"]), hide_retries=0,
+                   on_screen_after=h["on_screen_after"], ax_hidden_after=h["ax_hidden_after"])
+        if step == "visible_idle" and reason != "exit":  # P5: try again off the audio loop; logged once it settles
+            self.hiding = _Hiding(end, self.clock())
+        else:
+            self.ledger.log("session_end", **end)
         self.active, self.mic_s_session, self.voiced, self.billed_s = False, 0.0, False, 0.0
         self.usage_read_at = None  # the next session starts its own 30 s timer: its first poll reads
         self.linger_until = None
+
+    def _hide_tick(self, now: float) -> None:
+        """P5, on the poll: read the last try's result, then schedule the next (every HIDE_RETRY_EVERY_S for
+        HIDE_RETRY_FOR_S, then Skydive's menu bar icon once) on the worker. No Skydive call here."""
+        h = self.hiding
+        if h.job is not None:
+            if not h.job.done():
+                return
+            left, h.job = self._hide_left(h.job), None
+            h.end.update(on_screen_after=left["on_screen"], ax_hidden_after=left["ax_hidden"])
+            if left["busy"] or not left["on_screen"] or h.last:
+                return self._hide_settled("busy" if left["busy"] else None)
+        if now - h.started >= HIDE_RETRY_FOR_S:
+            h.last = True
+            h.end["hide_steps"].append("status_item")
+            h.job = self.hider.submit(self.sky.hide_again, h.cancel, True)
+        elif now >= h.next_at:
+            h.end["hide_steps"].append("retry")
+            h.end["hide_retries"] += 1
+            h.next_at = now + HIDE_RETRY_EVERY_S
+            h.job = self.hider.submit(self.sky.hide_again, h.cancel)
+
+    def _hide_left(self, job) -> dict:
+        try:
+            left = job.result()
+        except Exception as e:  # a try that failed (AX, permission) leaves the panel up as far as we know
+            print(f"parachute: hiding Skydive again failed ({type(e).__name__})", file=sys.stderr, flush=True)
+            left = None
+        return left if isinstance(left, dict) else {"busy": False, "on_screen": True, "ax_hidden": False}
+
+    def _cancel_hide(self, why: str) -> None:
+        """P5: stop the tries now (a wake word, Parachute quitting) and log the session's end as it stands. Once this
+        returns nothing more is pressed: the try in flight is waited for (its waits end on the cancel)."""
+        h = self.hiding
+        if h is None:
+            return
+        h.cancel.set()
+        if h.job is not None and wait([h.job], HIDE_CANCEL_WAIT_S).done:
+            left = self._hide_left(h.job)
+            h.end.update(on_screen_after=left["on_screen"], ax_hidden_after=left["ax_hidden"])
+        self._hide_settled(why)
+
+    def _hide_settled(self, stopped: str | None) -> None:
+        h, self.hiding = self.hiding, None
+        if not h.end["on_screen_after"]:
+            h.end["end_step"] = "minimize"  # gone after all
+        if stopped:
+            h.end["hide_stopped"] = stopped
+        self.ledger.log("session_end", **h.end)
 
     def _flush_mic(self) -> None:
         """Log Skydive listening that happened outside our sessions (e.g. opened by hand)."""
@@ -614,6 +688,8 @@ class Controller:
     def _poll(self, now: float) -> None:
         # shortcut: mic seconds are sampled once per poll (±1 s per span), fine for minute-level reports
         dt, self.last_poll = now - self.last_poll, now
+        if self.hiding is not None:
+            self._hide_tick(now)
         on = self.sky.mic_active()
         if on:
             if not self.mic_on:
@@ -656,7 +732,9 @@ class Controller:
         # Listening while Skydive works costs nothing extra and keeps voice redirects, so never mute then.
         # max(.., last_guard): wait a full silent period between presses so the guard can't flip-flop.
         # Never mute a mic we turned on in this session (mic_while_busy / busy_wake listen): _end turns it off.
+        # P5: not while the panel is being hidden again: its ensure_typing may open the panel the worker hides
         if (on and not busy and not (self.active and self.voiced) and not self.voice_window and g.enabled
+                and self.hiding is None
                 and now - max(self.last_speech, self.last_guard) >= g.silent_listen_s):
             try:
                 ok = self.sky.ensure_typing()
@@ -685,7 +763,8 @@ def _prewarm_wasted(path: str, now: float | None = None) -> dict[str, int]:
 class DryRun:
     """Wraps the skydive module: reads pass through, actions are printed instead of performed."""
 
-    READS = {"is_running", "is_visible", "mic_active", "busy", "state", "reply_on_screen", "last_send", "usage"}
+    READS = {"is_running", "is_visible", "mic_active", "busy", "state", "reply_on_screen", "last_send", "usage",
+             "launcher_on_screen", "last_hide"}
     RESULTS = {"ensure_typing": True, "ensure_voice": True, "ensure_composer": True, "end_session": "dry-run",
                "clear_draft": 0}
 

@@ -49,6 +49,8 @@ BUNDLE_IDS = (APP_BUNDLE_ID, APP_BUNDLE_ID + ".agent")  # the app and its Shared
 # CGWindow layers of Skydive's on-screen windows (live runs 1-3, 2026-12-17). No AX or Screen Recording needed.
 AGENT_LAYERS = (105, 106)  # agent cursor (28x40) and full-screen overlay: on screen exactly while Skydive acts
 REPLY_LAYER = 102  # full-screen text overlay with answers/questions ("2+2=4"); hiding the panel removes it
+PANEL_LAYER = 104  # the launcher and composer backdrop (the planner's window recorder, 2026-12-18)
+HIDE_WAIT_S = 1.5  # after a hide: how long the panel gets to leave the screen
 
 _PKG = Path(__file__).resolve().parent
 _ROOT = _PKG.parent
@@ -83,6 +85,9 @@ REPLAYD = "com.apple.replayd"
 on_press = None  # optional callback(label) for every label this module presses; the probe logs with it
 last_send = {"regrab_failed": False, "focus_retry": False, "paste_fallback": False,
              "clipboard_restore_failed": False}  # the last send_command; no text
+last_hide = {"keyboard": "unknown", "hide_steps": [], "on_screen_after": False,
+             "ax_hidden_after": False}  # P5: the last end_session's hide; fixed labels and booleans only
+_status_label_logged = False
 
 
 def _wait(pred, timeout_s: float, step_s: float = 0.1) -> bool:
@@ -122,6 +127,20 @@ def reply_on_screen() -> bool:
     return _on_screen((REPLY_LAYER,))
 
 
+def launcher_on_screen() -> bool:
+    """P5: Skydive's panel is on screen, by the window server. AX can't tell: an app-hidden Skydive (AXHidden, so
+    is_visible() is False) can keep its panel up. A Skydive window named "Skydive Launcher" when the window list
+    gives names (other apps' window names need Screen Recording permission), else any Skydive window at
+    PANEL_LAYER; a transparent one (alpha 0: the end of a fade) doesn't count. Passive: nothing pressed or focused."""
+    for w in _windows():
+        if not w.get(Quartz.kCGWindowAlpha, 1.0):
+            continue
+        name = w.get(Quartz.kCGWindowName)
+        if str(name).lower() == LAUNCHER if name is not None else w.get(Quartz.kCGWindowLayer) == PANEL_LAYER:
+            return True
+    return False
+
+
 def is_visible() -> bool:
     """True while AX shows the "Skydive Launcher" window (the panel). Other on-screen windows (overlays, the hide
     animation) don't count: they outlive the panel, and counting them made a second Control+Space re-open it.
@@ -149,11 +168,16 @@ def _keyboard_pid() -> int | None:
     return None
 
 
+def keyboard_owner() -> str:
+    """Who gets the user's next keystroke: "skydive", "other" or "unknown" (AX can't tell). T2's passive read."""
+    pid = _keyboard_pid()
+    return "unknown" if pid is None else "skydive" if pid in {a.processIdentifier() for a in _apps()} else "other"
+
+
 def has_keyboard() -> bool:
     """True if Skydive gets the user's next keystroke. False when another app does, or AX can't tell (T2: then
     Control+Space would first take the keyboard from the user's app)."""
-    pid = _keyboard_pid()
-    return pid is not None and pid in {a.processIdentifier() for a in _apps()}
+    return keyboard_owner() == "skydive"
 
 
 def _hide_app() -> None:
@@ -163,6 +187,37 @@ def _hide_app() -> None:
         app.hide()
     if on_press:
         on_press("hide app")
+
+
+def _status_item():
+    """Skydive's menu bar icon: the first AXMenuBarItem in its app's AXExtrasMenuBar (the app's, then its
+    helper's). None if AX shows none."""
+    for app in (a for b in BUNDLE_IDS for a in _apps(b)):
+        el = AXUIElementCreateApplication(app.processIdentifier())
+        AXUIElementSetMessagingTimeout(el, 1.0)
+        bar = _ax_attr(el, "AXExtrasMenuBar")
+        for item in (_ax_attr(bar, "AXChildren") or []) if bar is not None else []:
+            if _ax_attr(item, "AXRole") == "AXMenuBarItem":
+                return item
+    return None
+
+
+def _press_status_item() -> bool:
+    """P5's last resort for a panel left on screen: AXPress Skydive's menu bar icon (the user's click on it
+    minimizes the panel). An AX action: no mouse event, no key event. Its label (Skydive's own UI, never text) goes
+    to stderr once per run. False if AX shows no such item or the press failed."""
+    global _status_label_logged
+    item = _status_item()
+    if not _status_label_logged:
+        _status_label_logged = True
+        label = "none" if item is None else _ax_label({k: _ax_attr(item, "AX" + k) for k in ("Title", "Description",
+                                                                                          "Help")})
+        print(f"skydive: status_item label={label[:60]!r}", file=sys.stderr, flush=True)
+    if item is None or _ax_press(item) != 0:
+        return False
+    if on_press:
+        on_press("status item")
+    return True
 
 
 def _parse_micwatch(text: str, prefix: str = BUNDLE_PREFIX) -> bool:
@@ -682,43 +737,79 @@ def state() -> str:
     return _state(_ax_rows())
 
 
-def _hide() -> bool:
+def _hide(report: dict | None = None, cancel=None) -> bool:
     """Make the launcher go away without taking the user's keyboard. Control+Space only while Skydive has the
     keyboard, at most twice (the 2nd for a panel the 1st only focused). When another app has it, a press would
     FOCUS the panel first and the user's typing would land in Skydive (T2), so hide the app instead (no key
     event); if that doesn't hide it, it stays up rather than take the keyboard (end_session checks what's left).
-    Never presses while the launcher is gone (that re-opens it) or while Skydive is busy (it ignores Control+Space
-    then). False if Skydive is busy (nothing pressed then); never waits for that, so the caller's poll loop and
-    wake word keep running."""
+    Gone means off screen (P5: launcher_on_screen(), not AX: an app-hidden panel can stay up). Never presses while
+    the launcher is gone (that re-opens it), while AX can't see it, or while Skydive is busy (it ignores
+    Control+Space then). False if Skydive is busy (nothing pressed then); never waits for that, so the caller's poll
+    loop and wake word keep running. report (P5): gets the keyboard owner and each step ("ctrl_space", "app_hide").
+    cancel (P5's retries, an Event): nothing is pressed once it's set, and the waits end."""
+    stopped = cancel.is_set if cancel is not None else (lambda: False)
+
+    def gone():
+        return stopped() or not launcher_on_screen()
+
+    def note(step):
+        if report is not None:
+            report["hide_steps"].append(step)
     for _ in range(2):
-        if not is_visible():
+        if not launcher_on_screen():
             return True
         if busy():
             return False
-        if not has_keyboard():
+        if stopped():
+            return True
+        owner = keyboard_owner()
+        if report is not None and not report["hide_steps"]:
+            report["keyboard"] = owner
+        if owner != "skydive":
             _hide_app()
-            _wait(lambda: not is_visible(), 1.5)
+            note("app_hide")
+            _wait(gone, HIDE_WAIT_S)
+            return True
+        if not is_visible():  # on screen, but AX doesn't see the panel: a press could re-open it, not hide it
             return True
         _press(_SPACE, _CTRL)
-        _wait(lambda: not is_visible(), 1.5)  # live: one press hides it in ~0.75 s
+        note("ctrl_space")
+        _wait(gone, HIDE_WAIT_S)  # live: one press hides it in ~0.75 s
     return True
 
 
-def end_session(end_action: str) -> str:
-    """Stop Skydive from billing. Returns the step that ended it.
+def hide_again(cancel=None, status_item: bool = False) -> dict:
+    """P5: one more try at a panel end_session left on screen, on the controller's worker thread: _hide() again
+    (the same keyboard rules), or (status_item, the last resort) AXPress Skydive's menu bar icon. Nothing is pressed
+    once cancel is set or while Skydive is busy, and it never quits Skydive. Returns what's left:
+    {"busy", "on_screen", "ax_hidden"}."""
+    stopped = cancel.is_set if cancel is not None else (lambda: False)
+    is_busy = not stopped() and busy()
+    if not (stopped() or is_busy):
+        if not status_item:
+            is_busy = not _hide(cancel=cancel)
+        elif _press_status_item():
+            _wait(lambda: stopped() or not launcher_on_screen(), HIDE_WAIT_S)
+    return {"busy": is_busy, "on_screen": launcher_on_screen(), "ax_hidden": _app_hidden()}
 
-    minimize: _hide() if visible -> "minimize".
+
+def end_session(end_action: str) -> str:
+    """Stop Skydive from billing. Returns the step that ended it; last_hide says how the hide went (P5).
+
+    minimize: _hide() -> "minimize", or "visible_idle" if the panel is still on screen.
     minimize_verified: stop listening (AX needs the panel visible; a hidden one is never opened while another app
-        has the keyboard), then _hide(). Hidden: "minimize" once AX/replayd show it not listening, else quit ->
+        has the keyboard), then _hide(). Off screen: "minimize" once AX/replayd show it not listening, else quit ->
         "quit".
     _hide() presses Control+Space only while Skydive has the keyboard; otherwise it hides the app with no key event,
     so the app the user is typing in keeps every keystroke (T2).
-        Still visible: quit -> "quit" if the voice session is open (replayd), else "visible_idle" (an idle
-        Typing composer; usage starts only when you type or it listens).
+        Still on screen (P5: by the window server; an app-hidden panel can stay up): quit -> "quit" if the voice
+        session is open (replayd), else "visible_idle" (an idle Typing composer; usage starts only when you type
+        or it listens). The controller then tries again (hide_again); it never quits for this.
         Without Accessibility permission nothing can be pressed -> "no_accessibility".
     Both minimize actions: Skydive busy -> "busy" at once, nothing pressed; call again once it's done.
     quit: terminate com.openai.sky.dive -> "quit".
     """
+    last_hide.update(keyboard="unknown", hide_steps=[], on_screen_after=False, ax_hidden_after=False)
     if end_action == "quit":
         quit()
         return "quit"
@@ -728,11 +819,13 @@ def end_session(end_action: str) -> str:
         return "no_accessibility"
     if end_action == "minimize_verified":
         ensure_typing()
-    if not _hide():
+    if not _hide(last_hide):
         return "busy"
+    up = launcher_on_screen()
+    last_hide.update(on_screen_after=up, ax_hidden_after=_app_hidden())
     if end_action == "minimize":
-        return "minimize"
-    if not is_visible():
+        return "visible_idle" if up else "minimize"
+    if not up:
         if _wait(lambda: not mic_active(), 1.5):
             return "minimize"
     elif not _replayd_input():
