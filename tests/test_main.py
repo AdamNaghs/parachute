@@ -2293,7 +2293,8 @@ class ClockStop(threading.Event):
         self.clock = clock
 
     def wait(self, timeout=None):
-        self.clock.t += timeout
+        if not self.is_set():  # a set Event returns at once
+            self.clock.t += timeout
         return self.is_set()
 
 
@@ -2325,7 +2326,9 @@ def early(voice, monkeypatch):
     from block `ready` (the open takes time); ensure_voice reports listening `late` s after the newest block.
     early.words: what the prefix decode hears (seconds into the capture); early.cuts: how much audio it got.
     S1b: Skydive's capture starts early.lag s after ensure_voice (None: never; early.micwatch False: no signal);
-    early.reads counts the poll's reads. early.e: the wake's _Early."""
+    early.reads counts the poll's reads. early.e: the wake's _Early. early.stop_at: s after the mic when the
+    utterance ends while the poll runs (e.stop, as _early_finish sets it on the audio loop); early.chimes: when
+    each chime played, in s after the mic came on."""
     from parachute.wake import parse_command
     monkeypatch.setattr(m, "parse_command", parse_command)
     monkeypatch.setattr(m, "Live", EarlyLive)
@@ -2333,6 +2336,12 @@ def early(voice, monkeypatch):
     voice.ctl.pool = LazyPool()
     voice.words, voice.cuts, voice.late, voice.listens = list(S1_WORDS), [], 0.05, True
     voice.lag, voice.micwatch, voice.reads, voice.mic_on_t = 0.0, True, 0, None
+    voice.stop_at, voice.chimes = None, []
+
+    def chime():
+        voice.sky.calls.append(("chime",))
+        voice.chimes.append(round(voice.clock.t - voice.mic_on_t, 2))
+    voice.ctl.chime = chime
     EarlyLive.heard, EarlyLive.made = {}, []
     made = m._Early
 
@@ -2344,6 +2353,8 @@ def early(voice, monkeypatch):
 
     def capturing():  # a read, like busy(): not in calls
         voice.reads += 1
+        if voice.stop_at is not None and voice.clock.t >= voice.mic_on_t + voice.stop_at - 1e-6:
+            voice.e.stop.set()
         if not voice.micwatch:
             return None
         return voice.lag is not None and voice.clock.t >= voice.mic_on_t + voice.lag - 1e-6
@@ -2526,7 +2537,7 @@ def test_s1b_a_slow_capture_types_the_words_said_before_it_started(early):
     early.go(ONE_BREATH + " now", n=40)
     assert prefixes(early) == ["open Safari and go to apple.com"] and early.cuts == [52000]  # 2.85 + 0.4 s
     assert names(early.sky) == ["open", "ensure_composer", "clear_draft", "ensure_voice", "chime", "send_prefix"]
-    assert early.reads == 25  # every 50 ms from t_mic_on until seen
+    assert early.reads == 25 and early.chimes == [1.2]  # every 50 ms from t_mic_on until seen; the chime then
     ev = early.events()[1]
     assert {k: ev[k] for k in LAG_FIELDS} == {"capture_lag_s": 1.2, "cutoff_s": 2.35, "mute_delay_s": 1.2}
 
@@ -2540,6 +2551,7 @@ def test_s1b_no_capture_signal_falls_back_to_1_5_s_after_the_mic(early, micwatch
     early.go(ONE_BREATH + " now please", n=45)
     assert prefixes(early) == ["open Safari and go to apple.com now"] and early.cuts == [56800]
     assert early.reads >= 60 if micwatch else early.reads == 1
+    assert early.chimes == [1.5]  # the cutoff's fallback; the poll goes on to 3 s for the cutoff
     ev = early.events()[1]
     assert {k: ev[k] for k in LAG_FIELDS} == {"capture_lag_s": None, "cutoff_s": 2.65, "mute_delay_s": 1.5}
 
@@ -2622,3 +2634,30 @@ def test_s1b_one_short_word_is_typed_only_with_a_word_after_it(early, words, tex
     early.go(text, after=[0] * 60)
     assert prefixes(early) == typed
     assert early.events()[1]["prefix_words"] == len(typed)
+
+
+# S1b chime: at the capture (else the cutoff's 1.5 s fallback), or when the utterance ends first; once.
+@pytest.mark.parametrize("ends, said, chimes", [
+    ("command", "Computah, open Safari", [0.8]),  # the session goes on: the chime when the utterance ended
+    ("bare_wake", "Computah", [0.8]),  # before _voice_listen: it never hears the chime
+    ("stop", "Computah, stop", []), ("false_trigger", "Hello there", []),  # the session ends: never
+    ("error", "Computah, open Safari", []), ("quit", "Computah, open Safari", [])])
+def test_s1b_the_chime_comes_when_the_utterance_ends_first_unless_the_session_ends(early, ends, said, chimes):
+    early.lag, early.stop_at = None, 0.8  # no capture seen; the utterance over 0.8 s after the mic came on
+    if ends == "bare_wake":
+        early.words = [("Computah,", 0.1, 0.6)]
+    if ends == "error":
+        early.sky.send_prefix = helper_fails
+    if ends == "quit":  # Parachute quitting mid-utterance (the menu's Quit, from another thread)
+        early.sky.capturing, real = lambda: setattr(early.ctl, "_down", True) or real(), early.sky.capturing
+    early.go(said, n=12, after=[0] * 60)  # the capture ends at the poll's 0.8 s
+    assert early.chimes == chimes and early.reads == 17  # read every 50 ms until the utterance ended
+    if ends == "bare_wake":
+        assert names(early.sky).index("chime") < names(early.sky).index("ensure_typing")
+
+
+def test_s1b_the_voice_chime_is_unchanged(voice):
+    """delivery=voice (no S1): the chime right after ensure_voice, before any speech is read; no capture poll."""
+    voice.sky.capturing = lambda: pytest.fail("the Voice path read the capture signal")
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
+    assert names(voice.sky)[:5] == LISTENED and names(voice.sky)[5] == "ensure_typing"
