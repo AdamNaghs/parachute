@@ -2,7 +2,7 @@
 # Builds Parachute.app (build/parachute/macos/app/) and dist/Parachute-<version>.dmg: the keyboard helper for team
 # TEAMID first, then Briefcase, which bundles everything in parachute/ (helper in bin/, setup and uninstall scripts
 # in scripts/, the models) and signs every Mach-O in it.
-#   scripts/build_app.sh --team TEAMID [--identity ID] [--print-plan]
+#   scripts/build_app.sh --team TEAMID [--identity ID [--quick]] [--clean] [--print-plan]
 # Briefcase signs the helper like any library: the app's entitlements and no identifier, which setup_keyboard.sh's
 # check refuses. So the helper is re-signed on its own (identifier io.github.adamnaghs.parachute.keyboard, hardened
 # runtime, no entitlements), as is micwatch (skydive.py's replayd check, parachute/bin/micwatch), the app re-sealed
@@ -13,20 +13,32 @@
 #   profile briefcase-macOS-TEAMID). Without it everything is signed ad hoc and nothing is notarized: fine for
 #   checking the bundle's layout and signatures, but it doesn't launch, because library validation (on: see
 #   pyproject's entitlements) refuses ad hoc libraries, which carry no Team ID.
+# --quick (needs --identity): a signed test build, never notarized: everything above but notarytool, stapler and the
+#   Gatekeeper checks that need a ticket, into dist/Parachute-<version>-quick.dmg. Not for release: the keyboard
+#   helper refuses an app that isn't notarized.
+# Briefcase's create (support package, stub, dependencies) is reused when build/create-stamp still matches what
+#   decides it (create_inputs) and the last build wasn't stapled; then `briefcase update` only replaces the app code.
+# --clean: create from scratch anyway.
 # --print-plan: print the commands instead of running them.
 # Needs Xcode command line tools and uv (Briefcase runs through uvx, it isn't a project dependency).
 set -eu
-TEAM='' IDENTITY='' PLAN=''
-usage() { echo "usage: $0 --team TEAMID [--identity ID] [--print-plan]" >&2 && exit 1; }
+TEAM='' IDENTITY='' PLAN='' QUICK='' CLEAN=''
+usage() { echo "usage: $0 --team TEAMID [--identity ID [--quick]] [--clean] [--print-plan]" >&2 && exit 1; }
 while [ $# -gt 0 ]; do
   case $1 in
   --team) [ $# -ge 2 ] || usage; TEAM=$2 && shift ;;
   --identity) [ $# -ge 2 ] || usage; IDENTITY=$2 && shift ;;
   --print-plan) PLAN=1 ;;
+  --quick) QUICK=1 ;;
+  --clean) CLEAN=1 ;;
   *) usage ;;
   esac
   shift
 done
+[ -z "$QUICK" ] || [ -n "$IDENTITY" ] || {
+  echo "build_app: --quick needs --identity: it's a signed test build (an ad hoc build is never notarized anyway)" >&2
+  exit 1
+}
 cd "$(dirname "$0")/.."
 PROFILE=briefcase-macOS-$TEAM # the notarytool keychain profile `briefcase package --identity` stores
 
@@ -124,6 +136,25 @@ guard() { # $1 = the app. Its launcher, told to run `this` in place of parachute
   [ "$rc" -ne 142 ] || die "guard check: timed out after 10 s" # SIGALRM
   [ "$rc" -eq 78 ] || die "guard check: exit $rc, not 78 (sitecustomize.py's refusal)"
 }
+create_inputs() { # what decides `briefcase create`'s output beyond the app code, which `briefcase update` replaces:
+  # the app's config and dependencies, its icon (create-only), and Briefcase and its Python (template, support, stub)
+  shasum -a 256 pyproject.toml uv.lock "$ICON"
+  uvx --python 3.12 --from briefcase python -c \
+    'import briefcase, platform; print("briefcase", briefcase.__version__, "python", platform.python_version())'
+}
+create_why() { # $1 = create_inputs' output now. Nothing if the last create can be reused, else why not
+  if [ -n "$CLEAN" ]; then
+    echo "--clean"
+  elif [ ! -d "$APP" ]; then
+    echo "no bundle"
+  elif [ -e "$APP/Contents/CodeResources" ]; then
+    echo "the last build was stapled" # the app's ticket; re-signing invalidates it (man stapler), it would stay
+  elif [ ! -f "$STAMP" ]; then
+    echo "no stamp"
+  elif [ "$(cat "$STAMP")" != "$1" ]; then
+    echo "changed: $(printf '%s\n' "$1" | grep -vxF -f "$STAMP" | sed 's/^[0-9a-f]\{64\}  //' | paste -s -d ' ' -)"
+  fi
+}
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n 1)
 NAME=$(sed -n 's/^formal_name = "\(.*\)"$/\1/p' pyproject.toml | head -n 1) # Briefcase's bundle name: Parachute.app
 [ -n "$NAME" ] && [ -n "$VERSION" ] || die "no formal_name or version in pyproject.toml"
@@ -139,7 +170,12 @@ PYHEADERS=build/parachute/macos/app/support/Python.xcframework/macos-arm64_x86_6
 SMOKE_MODULES="parachute.stt mlx_whisper.transcribe parakeet_mlx parakeet_mlx.audio sherpa_onnx AppKit huggingface_hub
 parachute.__main__ parachute.audio parachute.clipboard parachute.config parachute.keyboard parachute.ledger
 parachute.menubar parachute.settings parachute.settings_window parachute.setup parachute.skydive parachute.wake"
-DMG=dist/$NAME-$VERSION.dmg
+ICON=parachute/assets/parachute.icns # pyproject's icon; create puts it in Contents/Resources, update doesn't
+STAMP=build/create-stamp
+RELEASE_DMG=dist/$NAME-$VERSION.dmg
+DMG=$RELEASE_DMG
+[ -z "$QUICK" ] || DMG=dist/$NAME-$VERSION-quick.dmg
+[ -z "$QUICK" ] || [ "$DMG" != "$RELEASE_DMG" ] || die "a quick build must never write $RELEASE_DMG"
 SIGN=${IDENTITY:--}
 # setup_keyboard.sh's and the helper's requirements, minus "and notarized" (that holds only after notarizing)
 requirement() {
@@ -162,8 +198,27 @@ step mkdir -p parachute/scripts
 step install -m 755 scripts/setup_keyboard.sh scripts/uninstall_keyboard.sh parachute/scripts/
 step scripts/fetch_models.sh # skips what's already there
 
-step rm -rf build/parachute # create would ask before replacing an old bundle
-step uvx --python 3.12 briefcase create macOS --no-input
+# Reuse the last create (update: the app code only, then cleanup_paths again), or create from scratch.
+INPUTS='' WHY=${CLEAN:+--clean}
+if [ -z "$PLAN" ]; then
+  INPUTS=$(create_inputs) || die "can't read Briefcase's version (uvx)"
+  WHY=$(create_why "$INPUTS")
+fi
+if [ -n "$PLAN" ] && [ -z "$CLEAN" ]; then
+  echo "create: reuse if $STAMP matches, else clean (decided when it runs). Reuse:"
+  step uvx --python 3.12 briefcase update macOS --no-input
+  echo "Clean:"
+elif [ -z "$WHY" ]; then
+  echo "create: reuse (stamp match)"
+  step uvx --python 3.12 briefcase update macOS --no-input
+else
+  echo "create: clean ($WHY)"
+fi
+if [ -n "$WHY" ] || [ -n "$PLAN" ]; then
+  step rm -rf "$STAMP" build/parachute # create would ask before replacing an old bundle
+  step uvx --python 3.12 briefcase create macOS --no-input
+  [ -n "$PLAN" ] || printf '%s\n' "$INPUTS" >"$STAMP"
+fi
 step uvx --python 3.12 briefcase build macOS --no-input
 if [ -n "$IDENTITY" ]; then # Briefcase signs every Mach-O and the app; its dmg is replaced below
   step uvx --python 3.12 briefcase package macOS --no-input --identity "$IDENTITY" --no-notarize
@@ -202,16 +257,20 @@ guard "$PWD/$APP"
 check "the app still verifies after the smoke and guard checks (deep, strict)" codesign --verify --deep --strict -- "$APP"
 
 # Notarize and staple the app itself: setup's requirement for the helper ends in "and notarized", and with the
-# ticket stapled neither it nor Gatekeeper depends on an online lookup.
-adhoc_shows "notarizing the app"
-step rm -f build/parachute-app.zip
-step ditto -c -k --keepParent "$APP" build/parachute-app.zip
-notarize build/parachute-app.zip
-step xcrun stapler staple "$APP"
-step xcrun stapler validate "$APP"
-gatekeeper "$APP" || die "Gatekeeper doesn't accept $APP as notarized"
-step rm -f build/parachute-app.zip
-adhoc_done
+# ticket stapled neither it nor Gatekeeper depends on an online lookup. Never in a quick build.
+if [ -n "$QUICK" ]; then
+  echo "Quick, skipped: notarizing and stapling the app"
+else
+  adhoc_shows "notarizing the app"
+  step rm -f build/parachute-app.zip
+  step ditto -c -k --keepParent "$APP" build/parachute-app.zip
+  notarize build/parachute-app.zip
+  step xcrun stapler staple "$APP"
+  step xcrun stapler validate "$APP"
+  gatekeeper "$APP" || die "Gatekeeper doesn't accept $APP as notarized"
+  step rm -f build/parachute-app.zip
+  adhoc_done
+fi
 
 # Our own dmg, from the re-signed (and with --identity, stapled) app; Briefcase's has the app as it signed it.
 step rm -rf build/dmg build/parachute-rw.dmg "$DMG"
@@ -224,6 +283,12 @@ step hdiutil convert build/parachute-rw.dmg -format ULMO -o "$DMG"
 sign "$DMG"
 step rm -rf build/dmg build/parachute-rw.dmg
 
+if [ -n "$QUICK" ]; then
+  echo "Quick, skipped: notarizing, stapling and Gatekeeper-checking the dmg"
+  check "the dmg's signature verifies" codesign --verify --strict -- "$DMG"
+  echo "quick build: NOT notarized, not for release; the keyboard helper refuses it"
+  exit 0
+fi
 adhoc_shows "notarizing the dmg"
 notarize "$DMG"
 step xcrun stapler staple "$DMG"
