@@ -165,13 +165,16 @@ def test_this_week_bars_come_from_the_ledger_on_one_scale(tmp_path):
 
 def test_skydive_allowance_bar_turns_orange_then_red_as_it_runs_out(tmp_path):
     usage = {"window": "daily", "used_pct": 85, "resets": None, "seen_at": NOW}
-    assert sw.allowance(None, NOW) is None
+    assert sw.allowance(None, NOW) == (
+        "Parachute reads this when Skydive shows its usage notice during a command. It never opens Skydive just to "
+        "check.", None, "Not seen yet", None)  # no reading yet: the row shows anyway, without a bar
+    assert menubar.usage_line(None, NOW) is None  # the menu row stays hidden
     assert sw.allowance(usage, NOW) == ("Skydive: 15% of daily limit left", 0.85, "85% used", "orange")
     assert [sw.allowance({**usage, "used_pct": p}, NOW)[3] for p in (0, 74, 75, 89, 90, 95, 100)] == [
         "green", "green", "orange", "orange", "red", "red", "red"]
     v = sw.values(Config(), {"state": "idle", "usage": usage}, fake_setup(), report(tmp_path), now=NOW)
     assert v["usage"][0] == "Skydive: 15% of daily limit left"  # the menu's text
-    assert sw.values(Config(), {"state": "idle"}, fake_setup(), report(tmp_path), now=NOW)["usage"] is None
+    assert sw.values(Config(), {"state": "idle"}, fake_setup(), report(tmp_path), now=NOW)["usage"] == sw.NOT_SEEN
 
 
 def test_words_to_recognize_round_trip():
@@ -304,12 +307,14 @@ def test_typing_tokens_grows_the_window_down_and_keeps_its_top(window):
     assert type_(nine * 4) == (top, height + 64, sw.token_height(5))  # five lines at most
 
 
-def test_the_allowance_row_hides_until_skydives_usage_is_seen(window):
+def test_the_allowance_row_says_not_seen_yet_then_shows_the_bar(window):
     show_tab(window, 0)
     row, bar, used, text = window.controls["usage"]
-    assert row.isHidden() and window.above["usage"].isHidden()
+    assert not row.isHidden() and not window.above["usage"].isHidden() and bar.isHidden()
+    assert (used.stringValue(), text.stringValue()) == ("Not seen yet", sw.NOT_SEEN[0])
+    assert row.subviews()[0].arrangedSubviews()[0].arrangedSubviews()[0].stringValue() == "Skydive allowance"
     window.ctl.status = lambda: {"state": "idle", "usage": {"window": "weekly", "used_pct": 92, "resets": None,
                                                               "seen_at": 0.0}}
     window.sync()
-    assert not row.isHidden() and (bar.doubleValue(), used.stringValue()) == (0.92, "92% used")
+    assert not bar.isHidden() and (bar.doubleValue(), used.stringValue()) == (0.92, "92% used")
     assert text.stringValue().startswith("Skydive: 8% of weekly limit left (as of ")

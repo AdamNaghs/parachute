@@ -43,6 +43,8 @@ DELIVERY_NOTE = {  # General's Delivery note: the selected mode's text, then one
 RESET = ("Reset all settings?", "Parachute forgets every change made in Settings and its menu and goes back to "
          "config.toml, which stays as it is.", "Reset")
 RESET_RESTART = ("Restart Parachute?", "The wake word and speech model from config.toml take effect after a restart.")
+NOT_SEEN = ("Parachute reads this when Skydive shows its usage notice during a command. It never opens Skydive just "
+            "to check.", None, "Not seen yet", None)  # the allowance row before Skydive's first reading
 BARS = (("Saved", "saved_min", "green"), ("Billed", "billed_min", "orange"), ("Commands", "commands", "blue"))
 
 # (tab, SF Symbol or None for Parachute's icon, groups); a group is (title or None, rows); a row is (kind, key, label,
@@ -158,10 +160,10 @@ def regrow(field, refit) -> None:
 
 
 def allowance(usage: dict | None, now: float):
-    """This week's Skydive allowance row: (text, used fraction, used text, colour), or None (never seen: hidden)."""
+    """This week's Skydive allowance row: (text, used fraction or None for no bar, used text, colour)."""
     line = menubar.usage_line(usage, now)
     if line is None:
-        return None
+        return NOT_SEEN  # shown anyway: a hidden row reads as a missing feature
     used = usage["used_pct"]
     return line, used / 100, f"{used}% used", "red" if used >= 90 else "orange" if used >= 75 else "green"
 
@@ -408,7 +410,9 @@ class _Window:
         if kind == "bars":
             return _line([self._bars(key)])
         if kind == "allowance":
-            bar, used, text = _level(), _width(_label("", 12), 60), _label("", 11, NSColor.secondaryLabelColor, GROUP - 24)
+            bar, used, text = _level(), _label("", 12), _label("", 11, NSColor.secondaryLabelColor, GROUP - 24)
+            used.widthAnchor().constraintGreaterThanOrEqualToConstant_(60).setActive_(True)  # the week bars' column
+            used.setContentHuggingPriority_forOrientation_(751, 0)  # the bar takes the width
             row = _line([_stack([_width(_stack([_width(_label(label, 12), BAR_LABEL), bar, used], False), GROUP - 24),
                                  text], True, 4, NSLayoutAttributeLeading)])
             self.controls[key] = row, bar, used, text
@@ -566,13 +570,13 @@ class _Window:
                 c.superview().setHidden_(not value)  # the row, and the separator above it
                 self.above[key].setHidden_(not value)
             elif kind == "allowance":
-                (row, bar, used, text), shown = c, value or ("", 0, "", "green")
-                row.setHidden_(value is None)  # never seen: no row, no separator above it
-                self.above[key].setHidden_(value is None)
-                text.setStringValue_(shown[0])
-                bar.setDoubleValue_(shown[1])
-                used.setStringValue_(shown[2])
-                bar.setFillColor_(menubar.COLOURS[shown[3]]())
+                (_, bar, used, text), (line, fraction, shown, colour) = c, value
+                text.setStringValue_(line)
+                used.setStringValue_(shown)
+                bar.setHidden_(fraction is None)  # not seen yet: no bar
+                if fraction is not None:
+                    bar.setDoubleValue_(fraction)
+                    bar.setFillColor_(menubar.COLOURS[colour]())
             elif kind == "bars":
                 for (bar, text), (_, fraction, shown, _) in zip(c, value):
                     bar.setDoubleValue_(fraction)
