@@ -43,7 +43,7 @@ bundle = "io.github.adamnaghs"
 [tool.briefcase.app.parachute]
 # formal_name names the bundle (Parachute.app) and its executable; build/parachute and the module stay lowercase
 formal_name = "Parachute"
-sources = ["parachute"]
+sources = ["parachute", "bundle/sitecustomize.py"]  # the guard: Resources/app/sitecustomize.py
 universal_build = false                  # arm64 only: MLX needs Apple Silicon
 min_os_version = "14.2"                  # micwatch (process objects) needs 14.2
 icon = "parachute/assets/parachute"     # .icns made by scripts/make_icon.py

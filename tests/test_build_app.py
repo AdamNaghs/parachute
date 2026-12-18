@@ -142,8 +142,9 @@ def test_micwatch_is_built_into_the_package_then_re_signed_before_the_app_and_ch
 def test_the_smoke_check_runs_on_the_signed_app_then_its_signature_is_verified_again_before_notarizing(identity):
     lines = plan(*identity)
     order = ["+ check: the app verifies (deep, strict)", "+ cc -arch arm64 ", "-o build/smoke_runner "
-             "scripts/smoke_runner.c", "+ smoke: build/smoke_runner /", "+ check: the app still verifies after the "
-             "smoke check (deep, strict)", "+ ditto -c -k --keepParent"]
+             "scripts/smoke_runner.c", "+ smoke: build/smoke_runner /", "+ guard: env -i HOME=<tmp> BRIEFCASE_MAIN_MODULE=this /",
+             "+ check: the app still verifies after the smoke and guard checks (deep, strict)",
+             "+ ditto -c -k --keepParent"]
     at = [next(i for i, line in enumerate(lines) if step in line) for step in order]
     assert at == sorted(at)
     smoke = next(line for line in lines if line.startswith("+ smoke: "))
@@ -184,5 +185,49 @@ def test_smoke_passes_with_an_empty_temp_home_that_is_removed_after(tmp_path):
 ])
 def test_smoke_stops_the_build_when_an_import_fails_or_the_bundle_changes(tmp_path, runner, why):
     r = smoke(tmp_path, runner)
+    assert r.returncode == 1 and "CONTINUED" not in r.stdout
+    assert f"build_app: FAILED: {why}" in r.stderr
+
+
+GUARD_STUB = """#!/bin/sh
+touch "$(dirname "$0")/ran"
+if read -r line; then stdin=data; else stdin=eof; fi
+echo "args=$# mm=$BRIEFCASE_MAIN_MODULE home=$HOME stdin=$stdin stub_out=${STUB_OUT-unset}"
+"""
+
+
+def guard(tmp_path, launcher: str, identity: str) -> tuple[subprocess.CompletedProcess, Path]:
+    """guard() on a fake app whose launcher is a stub (GUARD_STUB, then the given lines): never the real one."""
+    macos = tmp_path / "Parachute.app" / "Contents" / "MacOS"
+    macos.mkdir(parents=True)
+    (macos / "Parachute").write_text(GUARD_STUB + launcher + "\n")
+    (macos / "Parachute").chmod(0o755)
+    return run(tmp_path, f"NAME=Parachute\nguard {tmp_path}/Parachute.app", "", 0, "guard", identity=identity), macos
+
+
+def test_guard_is_skipped_unsigned_and_never_runs_the_launcher(tmp_path):
+    r, macos = guard(tmp_path, "exit 0", "")
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "CONTINUED", r.stderr
+    assert "guard check: SKIPPED (unsigned build). With --identity this runs:" in r.stdout
+    assert not (macos / "ran").exists()
+
+
+def test_guard_passes_signed_on_exit_78_with_only_the_variable_and_no_stdin(tmp_path):
+    r, macos = guard(tmp_path, 'echo "Parachute: refusing to start" >&2\nexit 78', "Developer ID Application: T")
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "CONTINUED", r.stderr
+    assert "SKIPPED" not in r.stdout and (macos / "ran").exists()
+    line = re.search(r"^args=0 mm=this home=(\S+) stdin=eof stub_out=unset$", r.stdout, re.M)
+    assert line and line.group(1).startswith("/tmp/parachute-guard.") and not Path(line.group(1)).exists()
+
+
+@pytest.mark.parametrize("launcher, why", [
+    ('echo "Beautiful is better than ugly."\nexit 0', "guard check: the app ran BRIEFCASE_MAIN_MODULE=this"),
+    ('echo "Beautiful is better than ugly." >&2\nexit 78', "guard check: the app ran BRIEFCASE_MAIN_MODULE=this"),
+    ("exit 0", "guard check: exit 0, not 78 (sitecustomize.py's refusal)"),
+    ("exit 1", "guard check: exit 1, not 78 (sitecustomize.py's refusal)"),
+    ("kill -9 $$", "guard check: exit 137, not 78"),
+])
+def test_guard_stops_the_signed_build_unless_the_launcher_refused(tmp_path, launcher, why):
+    r, _ = guard(tmp_path, launcher, "Developer ID Application: T")
     assert r.returncode == 1 and "CONTINUED" not in r.stdout
     assert f"build_app: FAILED: {why}" in r.stderr

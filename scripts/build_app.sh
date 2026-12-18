@@ -108,6 +108,22 @@ smoke() { # $1 = the app (absolute). Its own Python imports SMOKE_MODULES (scrip
   [ "$rc" -eq 0 ] || die "smoke check: exit $rc$bad (the app's own Python; see above)"
   [ -n "$same" ] || die "smoke check: the bundle changed while its Python ran"
 }
+guard() { # $1 = the app. Its launcher, told to run `this` in place of parachute, must stop in sitecustomize.py
+  # (bundle/sitecustomize.py) with exit 78 before the Zen of Python prints. Never run it without that variable.
+  # Ad hoc it can't load its ad hoc libraries (library validation), so only the signed build runs it.
+  [ -n "$IDENTITY" ] || echo "guard check: SKIPPED (unsigned build). With --identity this runs:"
+  echo "+ guard: env -i HOME=<tmp> BRIEFCASE_MAIN_MODULE=this $1/Contents/MacOS/$NAME </dev/null (10 s, expect exit 78)"
+  [ -z "$PLAN" ] && [ -n "$IDENTITY" ] || return 0
+  tmp=$(mktemp -d /tmp/parachute-guard.XXXXXX)
+  rc=0
+  out=$(perl -e 'alarm shift; exec @ARGV' 10 env -i HOME="$tmp" BRIEFCASE_MAIN_MODULE=this \
+    "$1/Contents/MacOS/$NAME" </dev/null 2>&1) || rc=$?
+  rm -rf "$tmp"
+  printf '%s\n' "$out"
+  case $out in *"Beautiful is better than ugly"*) die "guard check: the app ran BRIEFCASE_MAIN_MODULE=this" ;; esac
+  [ "$rc" -ne 142 ] || die "guard check: timed out after 10 s" # SIGALRM
+  [ "$rc" -eq 78 ] || die "guard check: exit $rc, not 78 (sitecustomize.py's refusal)"
+}
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n 1)
 NAME=$(sed -n 's/^formal_name = "\(.*\)"$/\1/p' pyproject.toml | head -n 1) # Briefcase's bundle name: Parachute.app
 [ -n "$NAME" ] && [ -n "$VERSION" ] || die "no formal_name or version in pyproject.toml"
@@ -177,12 +193,13 @@ if [ -n "$IDENTITY" ]; then
     codesign --verify --strict --test-requirement="=$(requirement "$APP_ID")" -- "$APP"
 fi
 
-# The signed app's own Python imports what the app uses (cleanup_paths must not have cut any of it), then the
-# signature is checked again: the check may not leave anything behind in the bundle.
+# The signed app's own Python imports what the app uses (cleanup_paths must not have cut any of it), its launcher
+# refuses another main module, then the signature is checked again: the checks may not leave anything behind.
 step cc -arch arm64 -O2 -Wall -I"$PYHEADERS" -F"$APP/Contents/Frameworks" -framework Python \
   -Wl,-rpath,"$PWD/$APP/Contents/Frameworks" -o "$RUNNER" scripts/smoke_runner.c
 smoke "$PWD/$APP"
-check "the app still verifies after the smoke check (deep, strict)" codesign --verify --deep --strict -- "$APP"
+guard "$PWD/$APP"
+check "the app still verifies after the smoke and guard checks (deep, strict)" codesign --verify --deep --strict -- "$APP"
 
 # Notarize and staple the app itself: setup's requirement for the helper ends in "and notarized", and with the
 # ticket stapled neither it nor Gatekeeper depends on an online lookup.
