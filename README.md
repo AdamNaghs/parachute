@@ -45,13 +45,21 @@ Say **"Computah"**, wait for the chime, then say your command: "open Safari and 
 
 ### Voice or Typed
 
-**Settings → General → Delivery** chooses how your command reaches Skydive:
+**Settings → General → Delivery** decides who listens to your command: Skydive itself (Voice) or Parachute (Typed).
 
 | | Voice (default) | Typed |
 |---|---|---|
-| How | Skydive hears you after the chime | Parachute transcribes your command and types it into Skydive |
-| Needs | nothing extra | the keyboard helper |
-| Billing | a few seconds of listening per command | a few seconds less |
+| "Computah", chime, then your command | Skydive's microphone turns on and **Skydive hears you**. Parachute mutes it the moment you stop. | **Parachute hears you**, transcribes it on your Mac and types it into Skydive. Skydive never listens. |
+| "Computah, open Safari" in one breath | Parachute types it, as in Typed (needs the keyboard helper; without it, Parachute asks you to say it again after the chime) | Parachute types it |
+| Who understands your words | Skydive's own speech recognition | Parachute's speech model (Parakeet or Whisper) |
+| Keyboard helper | optional (only for one-breath commands) | required |
+| Billing | Skydive listens for a few seconds per command | a few seconds less: no listening |
+| What reaches Skydive | exactly what you said | one line of plain text: accents and emoji removed, up to about 15 seconds of speech |
+| You can see what was sent | no (Skydive heard it) | yes, in Skydive's text box |
+
+In both modes, saying "Computah" again while Skydive works turns its microphone back on so you can add to the task (**Settings → Skydive** can change this).
+
+**Pick Voice** if you don't want to install the keyboard helper, or Skydive understands you better than Parachute's speech model does. **Pick Typed** for the smallest bill and to see exactly what was sent.
 
 ### Speech model
 
