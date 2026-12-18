@@ -524,9 +524,10 @@ class Controller:
         self._read_usage()  # the last look before the panel goes
         try:
             # minimize_verified mutes inside end_session; plain minimize doesn't, so mute the mic we turned on
-            if self.voiced and sd.end_action == "minimize" and not self.sky.busy():
-                self.sky.ensure_typing()
-            return self.sky.end_session(sd.end_action)
+            action = sd.end_action
+            if self.voiced and action == "minimize" and not self.sky.busy() and not self.sky.ensure_typing():
+                action = "minimize_verified"  # T2: not muted (it won't take the keyboard to): quit if it still listens
+            return self.sky.end_session(action)
         except (RuntimeError, PermissionError) as e:
             self._error("end_session", e)
             return "error"

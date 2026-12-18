@@ -51,15 +51,18 @@ VOICE_ONLY = {"Speak to Skydive", "Unmute microphone"}  # only ensure_voice may 
 class FakeSkydive:
     """A panel state machine. `panel` is the current state, or "hidden" with `last` the state Control+Space
     restores (Skydive resumes its last mode). `replayd` models micwatch's com.apple.replayd line. `layers` are
-    the CGWindow layers of Skydive's other on-screen windows (105/106 agent, 102 reply overlay)."""
+    the CGWindow layers of Skydive's other on-screen windows (105/106 agent, 102 reply overlay). `front`: who gets
+    the user's keystrokes, "skydive" or another app ("TextEdit"); `hidden_app`: hidden with _hide_app (Cmd-H)."""
 
     def __init__(self, monkeypatch, panel, expand_to="listening", minimize_stops_listening=True, set_value_err=0,
-                 sticky=False, focus=True, mangle=False, unfocused=False, layers=(), regrab_works=True):
+                 sticky=False, focus=True, mangle=False, unfocused=False, layers=(), regrab_works=True,
+                 front="skydive", app_hide_works=True):
         self.sticky = sticky  # Control+Space never hides the panel
         self.unfocused, self.layers = unfocused, list(layers)  # unfocused: the 1st Control+Space only focuses it
         self.focus, self.mangle, self.on_return = focus, mangle, None  # fake virtual keyboard
         self.regrab_works = regrab_works  # AXFocused on the field really moves keyboard focus there
         self.panel, self.last, self.running, self.replayd = panel, panel, True, False
+        self.front, self.app_hide_works, self.hidden_app = front, app_hide_works, False
         self.moves = {("pill", "Expand voice input"): expand_to, ("listening", "Mute microphone"): "muted",
                       ("connecting", "Cancel voice connection"): "typing",
                       ("muted", "Unmute microphone"): "listening", ("typing", "Speak to Skydive"): "listening"}
@@ -69,8 +72,10 @@ class FakeSkydive:
             self.last = "typing"
         monkeypatch.setattr(skydive, "is_visible", lambda: self.panel != "hidden")
         monkeypatch.setattr(skydive, "is_running", lambda: self.running)
-        monkeypatch.setattr(skydive, "_apps", lambda *a: [SimpleNamespace(processIdentifier=lambda: 4242)]
+        monkeypatch.setattr(skydive, "_apps", lambda *a: [SimpleNamespace(processIdentifier=lambda: 4242,
+                                                                          hide=self.hide_app, unhide=self.unhide)]
                             if self.running else [])
+        monkeypatch.setattr(skydive, "_keyboard_pid", lambda: 4242 if self.front == "skydive" else 77)  # never AX
         monkeypatch.setattr(skydive, "AXUIElementCreateApplication", lambda pid: "app")
         monkeypatch.setattr(skydive, "AXUIElementSetAttributeValue", self.ax_set)  # focus_composer's AX writes
         monkeypatch.setattr(skydive, "_windows", lambda: [{skydive.Quartz.kCGWindowLayer: n} for n in self.layers])
@@ -83,7 +88,8 @@ class FakeSkydive:
         monkeypatch.setattr(skydive, "_ax_press", self.ax_press)
         monkeypatch.setattr(skydive, "_ax_set_value", self.set_value)
         monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: self.value if (el, name) == ("Instructions",
-                                                                                                "AXValue") else None)
+                                                                                                "AXValue")
+                            else self.hidden_app if (el, name) == ("app", "AXHidden") else None)
         monkeypatch.setattr(skydive.keyboard, "type_text", self.type_text)
         monkeypatch.setattr(skydive.keyboard, "key", self.key)
         self.pb = skydive.clipboard._pasteboard()  # conftest's fake: never the user's clipboard
@@ -109,10 +115,10 @@ class FakeSkydive:
         if self.sticky or self.panel.startswith("working") or {105, 106} & set(self.layers):
             return  # live: Skydive ignores Control+Space while busy
         if self.unfocused and self.panel != "hidden":
-            self.unfocused, self.focus = False, True
+            self.unfocused, self.focus, self.front = False, True, "skydive"  # the press focuses the panel
             return
         if self.panel == "hidden":
-            self.panel, self.replayd, self.focus = self.last, False, True  # opening takes keyboard focus
+            self.panel, self.replayd, self.focus, self.front = self.last, False, True, "skydive"  # opening takes it
         else:
             listening = self.panel in ("listening", "pill", "connecting", "working_listening")
             self.last, self.panel = self.panel, "hidden"
@@ -129,8 +135,22 @@ class FakeSkydive:
         self.value = value
         return self.set_value_err
 
+    def hide_app(self):
+        self.keys.append("hide app")
+        if self.app_hide_works and self.panel != "hidden":
+            self.last, self.panel, self.hidden_app = self.panel, "hidden", True  # the keyboard stays where it is
+        return True
+
+    def unhide(self):
+        self.keys.append("unhide")
+        if self.hidden_app:
+            self.panel, self.hidden_app = self.last, False  # back as it was; unhiding doesn't activate it
+        return True
+
     def ax_set(self, el, attr, value):
         self.keys.append(("ax", attr))
+        if attr == "AXFrontmost":
+            self.front = "skydive"
         if attr == "AXFocused" and self.regrab_works and self.panel != "hidden":
             self.focus = True
         return 0
@@ -558,9 +578,14 @@ def test_is_visible_only_from_the_launcher_window(monkeypatch):
     titles = {"panel": "Skydive Launcher", "overlay": None, "anim": ""}
     monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: titles[el] if name == "AXTitle" else None)
     monkeypatch.setattr(skydive, "_windows", lambda: pytest.fail("on-screen windows don't make it visible"))
+    hidden = [False]
+    monkeypatch.setattr(skydive, "_app_hidden", lambda: hidden[0])
     roots = ["overlay", "anim", "panel"]
     monkeypatch.setattr(skydive, "_ax_roots", lambda: roots)
     assert skydive.is_visible()
+    hidden[0] = True  # T2: hidden as an app (Cmd-H), AX may still list its window
+    assert not skydive.is_visible()
+    hidden[0] = False
     roots.remove("panel")  # live: the hide animation (L104) outlives the launcher by ~0.7 s
     assert not skydive.is_visible()
     roots.clear()  # hidden, or no Accessibility permission (AX shows nothing)
@@ -619,6 +644,72 @@ def test_end_session_second_press_only_for_an_unfocused_idle_panel(monkeypatch, 
         f.layers = [105]  # Skydive started acting again: still up, but busy
     monkeypatch.setattr(skydive, "_press", press)
     assert skydive.end_session("minimize_verified") == "busy" and f.keys == [MIN]
+
+
+# --- T2: ending a session never takes the keyboard from the app the user is typing in
+
+@pytest.mark.parametrize("action", ["minimize", "minimize_verified"])
+def test_end_session_never_takes_the_keyboard_from_another_app(monkeypatch, fast_clock, action):
+    f = FakeSkydive(monkeypatch, "typing", front="TextEdit")  # the user clicked into TextEdit and types
+    assert skydive.end_session(action) == "minimize"
+    assert f.keys == ["hide app"] and f.panel == "hidden" and f.front == "TextEdit"  # no Control+Space
+
+
+def test_end_session_mutes_by_ax_then_hides_the_app(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "listening", front="TextEdit")
+    assert skydive.end_session("minimize_verified") == "minimize"
+    assert f.keys == ["Mute microphone", "hide app"] and f.front == "TextEdit"  # muted while visible, then hidden
+
+
+def test_hide_presses_control_space_only_while_skydive_has_the_keyboard(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    assert skydive._hide() and f.keys == [MIN]
+    f = FakeSkydive(monkeypatch, "typing", unfocused=True, front="TextEdit")  # a press would FOCUS it first
+    assert skydive._hide() and f.keys == ["hide app"] and f.front == "TextEdit"
+    f = FakeSkydive(monkeypatch, "typing", front="TextEdit")
+    monkeypatch.setattr(skydive, "_keyboard_pid", lambda: None)  # AX can't tell who has it: never press
+    assert skydive._hide() and f.keys == ["hide app"]
+
+
+def test_hide_app_that_doesnt_hide_is_left_up_never_pressed(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "muted", front="TextEdit", app_hide_works=False)
+    assert skydive.end_session("minimize_verified") == "visible_idle" and f.keys == ["hide app"]
+    f.keys, f.replayd = [], True  # its voice session still open: quit (terminating never activates it)
+    assert skydive.end_session("minimize_verified") == "quit" and f.keys == ["hide app", "quit"]
+
+
+def test_ensure_typing_never_opens_a_hidden_skydive_while_another_app_has_the_keyboard(monkeypatch, fast_clock,
+                                                                                       capsys):
+    f = FakeSkydive(monkeypatch, "hidden", front="TextEdit")
+    f.last, f.replayd = "listening", True  # hidden while listening
+    assert not skydive.ensure_typing()
+    assert f.keys == [] and f.front == "TextEdit"
+    assert "mic_left_on reason=keyboard_elsewhere" in capsys.readouterr().err
+    assert skydive.end_session("minimize_verified") == "quit" and f.keys == ["quit"]  # still muted: quit
+
+
+def test_failsafe_quits_rather_than_take_the_keyboard(monkeypatch, fast_clock):
+    f = failsafe_env(monkeypatch, "hidden", replayd=True)
+    f.front = "TextEdit"
+    assert skydive.failsafe() == "quit" and f.keys == ["quit"] and f.front == "TextEdit"
+
+
+def test_open_unhides_an_app_hidden_skydive_before_any_press(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing", front="TextEdit")
+    skydive._hide()
+    assert f.hidden_app and f.panel == "hidden"
+    f.keys = []
+    skydive.open()  # the next wake word
+    assert f.keys == ["unhide"] and f.panel == "typing"
+
+
+def test_has_keyboard_is_skydives_pid_only(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "typing")
+    assert skydive.has_keyboard()
+    f.front = "TextEdit"
+    assert not skydive.has_keyboard()
+    monkeypatch.setattr(skydive, "_keyboard_pid", lambda: None)
+    assert not skydive.has_keyboard()
 
 
 def test_no_accessibility_never_presses_control_space(monkeypatch, fast_clock):
@@ -802,7 +893,7 @@ def test_probe_interactive_prompts_and_skips(probe, monkeypatch, fast_clock, tmp
     asked = []
     monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "s")
     assert probe.run([]) == 0
-    assert len(asked) == len(probe.COST) - 1 and f.keys == [MIN]  # every default step (not p) offered and skipped
+    assert len(asked) == len(probe.COST) - len(probe.EXTRA) and f.keys == [MIN]  # every default step (not p)
 
 
 def test_probe_finishes_log_on_ctrl_c(probe, monkeypatch, tmp_path):
@@ -996,6 +1087,7 @@ def test_open_failure_logs_one_diagnostic_line(monkeypatch, fast_clock, capsys):
     win = SimpleNamespace(role="AXWindow", title="Voice")
     monkeypatch.setattr(skydive, "AXUIElementCopyAttributeValue", lambda el, name, _: (0, [win]))
     monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: getattr(el, name[2:].lower()))
+    monkeypatch.setattr(skydive, "_app_hidden", lambda: False)
     monkeypatch.setattr(skydive, "_ax_roots", lambda: [win])
     with pytest.raises(RuntimeError, match="did not appear"):
         skydive.open()
