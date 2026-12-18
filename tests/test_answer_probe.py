@@ -95,6 +95,20 @@ def test_answer_probe_stops_before_touching_skydive(monkeypatch, tmp_path, why):
     assert lines[-1] == "ANSWER PROBE DONE exit=2"
 
 
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("at", range(4))
+def test_answer_probe_frame_of_is_none_unless_every_value_is_finite(monkeypatch, tmp_path, answer_ax, bad, at):
+    """The first live run crashed here: round() of an infinite AX coordinate (OverflowError)."""
+    from types import SimpleNamespace as NS
+    mod = _answer_probe(monkeypatch, tmp_path)
+    values = [600.4, 200.6, 300.0, 40.0]
+    el = {"AXPosition": NS(x=values[0], y=values[1]), "AXSize": NS(width=values[2], height=values[3])}
+    assert mod.frame_of(el) == (600, 201, 300, 40)  # all finite: as before
+    values[at] = bad
+    el = {"AXPosition": NS(x=values[0], y=values[1]), "AXSize": NS(width=values[2], height=values[3])}
+    assert mod.frame_of(el) is None
+
+
 @pytest.fixture
 def manual_run(monkeypatch, tmp_path, answer_ax):
     """A step-2 run on fakes: Skydive's AX tree and windows, input(), and a fake clock (sleep moves it; no real

@@ -23,6 +23,7 @@ are the only attributes this file reads), and AX hit-tests below the launcher (r
 element there). No AXValue, AXTitle, AXDescription, AXHelp or window name is read or written. The log goes to
 ~/.parachute/answer-probe-<timestamp>.txt; its last line is "ANSWER PROBE DONE exit=<code>" (2 = no Accessibility).
 """
+import math
 import sys
 import time
 import traceback
@@ -44,7 +45,10 @@ def frame_of(el) -> tuple | None:
     pos, size = skydive._ax_attr(el, "AXPosition"), skydive._ax_attr(el, "AXSize")
     ok_p, p = skydive.AXValueGetValue(pos, skydive.kAXValueCGPointType, None) if pos else (False, None)
     ok_s, s = skydive.AXValueGetValue(size, skydive.kAXValueCGSizeType, None) if size else (False, None)
-    return (round(p.x), round(p.y), round(s.width), round(s.height)) if ok_p and ok_s else None
+    if not (ok_p and ok_s):
+        return None
+    values = (p.x, p.y, s.width, s.height)
+    return tuple(map(round, values)) if all(map(math.isfinite, values)) else None  # AX may report inf: no frame
 
 
 def role(el) -> str:
