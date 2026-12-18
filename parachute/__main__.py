@@ -21,6 +21,7 @@ from parachute.ledger import Ledger, report
 from parachute.wake import LOOP_RUN, WakeSpotter, loop_counts, parse_command
 
 POLL_S = 1.0
+REWAKE_MAX = 2  # L1b: re-chimes in a row for a follow-up that is only the wake word, then no_followup
 AX_HINT = ("Grant Accessibility: System Settings > Privacy & Security > Accessibility, "
            "for the app Parachute runs in (e.g. Terminal).")
 
@@ -218,8 +219,18 @@ class Controller:
                 self.sky.focus_composer()  # AX only; never raises. send_command regrabs again before typing
             if busy != "listen":  # listen already chimed (or Skydive was already listening)
                 self.chime()
-            text = self._listen(followup=True)
-            parsed = None if text is None else parse_command(text, w) or parse_command(f"{w.word}, {text}", w)
+            for rechimes in range(REWAKE_MAX + 1):
+                text = self._listen(followup=True)
+                again = text is not None and parse_command(text, w)
+                if not (again and again[0] == "wake"):
+                    break
+                if rechimes == REWAKE_MAX:  # still only the wake word: give up quietly, like silence
+                    text = None
+                    break
+                self.ledger.log("rechime")  # L1b: "Computah" said again after the chime; chime and wait again
+                if busy != "listen":
+                    self.chime()
+            parsed = None if text is None else again or parse_command(f"{w.word}, {text}", w)
         times = {"open_s": 0.0, "ensure_typing_s": 0.0, "type_s": 0.0}  # where latency_s went (no text)
         if warm:
             try:

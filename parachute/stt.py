@@ -39,9 +39,12 @@ APP_DIRS = ("/Applications", "~/Applications")
 # silently drop the configured words at its start (about 740 chars on the dev Mac).
 # shortcut: names are cut alphabetically past the cap; rank by launch count if late-alphabet apps matter.
 PROMPT_CAP_TOKENS = 223
-BOOST = 4.0  # Parakeet: log-prob bonus per boosted word (parakeet-mlx's own example uses 4.0), once per hypothesis
-# The wake word and its aliases: one bonus between them, and a smaller one. L1 measured "Computah" + noise: at 4.0
-# (each alias once) it decoded "Compute ah, computer brave.com", a command; at 2.0 nothing but bare wakes.
+# Parakeet: log-prob bonus per boosted word, once per hypothesis. L1b: at 4.0 (parakeet-mlx's example) app names beat
+# the wake word's 2.0 and were bought from speech-like noise before it ("Slack brave computer.": 33 of 36 babble
+# clips); at 2.0 none were, with WER 1.4% (was 1.6%) on the accent set.
+BOOST = 2.0
+# The wake word and its aliases: one bonus between them. L1 measured "Computah" + noise: at 4.0 (each alias once) it
+# decoded "Compute ah, computer brave.com", a command; at 2.0 nothing but bare wakes.
 WAKE_BOOST = 2.0
 SIZES = {"parakeet": "about 2.5 GB", "whisper": "about 1.6 GB"}  # what the first run downloads
 NAMES = {"parakeet": "Parakeet v3", "whisper": "Whisper"}  # as the Speech Model menu says them
