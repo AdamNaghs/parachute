@@ -74,6 +74,22 @@ def social_preview(icon: bytes) -> bytes:
     return png(1280, 640, draw)
 
 
+def banner(icon: bytes, color: str) -> bytes:
+    """The README's header, 220 px tall on transparent: the icon, then "Parachute" in color, cap height ~78% of the
+    icon's square, both centered on the same line."""
+    h, font = 220, NSFont.boldSystemFontOfSize_(190)
+    text = NSAttributedString.alloc().initWithString_attributes_(
+        "Parachute", {NSFontAttributeName: font, NSForegroundColorAttributeName: rgb(color)})
+    margin = h * 100 / 1024  # the icon's transparent edge, trimmed off the left
+    x = h - 2 * margin + 44  # text starts 44 px right of the icon's square
+    w = int(x + text.size().width) + 8
+
+    def draw():
+        NSImage.alloc().initWithData_(icon).drawInRect_(NSMakeRect(-margin, 0, h, h))
+        text.drawAtPoint_((x, (h - font.capHeight()) / 2 + font.descender()))  # point = baseline + descender
+    return png(w, h, draw)
+
+
 def main() -> None:
     glyph = white_glyph()
     with tempfile.TemporaryDirectory() as tmp:
@@ -86,7 +102,10 @@ def main() -> None:
     DOCS.mkdir(parents=True, exist_ok=True)
     (DOCS / "icon.png").write_bytes(render(glyph, 512))
     (DOCS / "social-preview.png").write_bytes(social_preview(render(glyph, 1024)))
-    for path in (ASSETS / "parachute.icns", DOCS / "icon.png", DOCS / "social-preview.png"):
+    for theme, color in (("light", "#1d1d1f"), ("dark", "#f5f5f7")):
+        (DOCS / f"banner-{theme}.png").write_bytes(banner(render(glyph, 1024), color))
+    for path in (ASSETS / "parachute.icns", DOCS / "icon.png", DOCS / "social-preview.png", DOCS / "banner-light.png",
+                 DOCS / "banner-dark.png"):
         print(path)
 
 
