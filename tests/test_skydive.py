@@ -46,7 +46,7 @@ PANELS = {
                           text("Working")],
 }
 FORBIDDEN = {"Stop Skydive", "Dismiss usage notice", "Stop and hide composer"}
-VOICE_ONLY = {"Speak to Skydive", "Unmute microphone"}  # only ensure_voice may press these
+VOICE_ONLY = {"Speak to Skydive", "Unmute microphone"}  # only ensure_voice (and S1c's unmute) may press these
 
 
 class FakeSkydive:
@@ -301,6 +301,33 @@ def test_ensure_voice(monkeypatch, fast_clock, panel, pressed):
     f = FakeSkydive(monkeypatch, panel)
     assert skydive.ensure_voice() and f.keys == [pressed]
     assert skydive.ensure_voice() and f.keys == [pressed]  # already listening: nothing more
+
+
+def test_mute_waits_through_connecting_presses_mute_at_once_and_never_cancels(monkeypatch, fast_clock):
+    """S1c: ensure_voice returns while Skydive still connects ("Cancel voice connection" only: it would end the
+    session); Mute is pressed the moment it shows."""
+    f = FakeSkydive(monkeypatch, "connecting")
+    rows = f.rows
+
+    def connects():
+        if f.rows_calls == 3:
+            f.panel = "listening"
+        return rows()
+    monkeypatch.setattr(skydive, "_ax_rows", connects)
+    assert skydive.mute() is True and f.keys == ["Mute microphone"] and f.panel == "muted"
+
+
+def test_mute_is_false_when_mute_never_shows(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "connecting")
+    assert skydive.mute() is False and f.keys == [] and f.panel == "connecting"
+
+
+@pytest.mark.parametrize("panel, ok, pressed", [("muted", True, ["Unmute microphone"]),
+                                                ("working", False, [])])  # only "Speak to Skydive": never pressed
+def test_unmute_presses_only_unmute(monkeypatch, fast_clock, panel, ok, pressed):
+    f = FakeSkydive(monkeypatch, panel)
+    assert skydive.unmute() is ok and f.keys == pressed
+    assert f.panel == ("listening" if ok else panel)
 
 
 @pytest.mark.parametrize("panel, expected", [

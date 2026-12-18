@@ -2329,11 +2329,12 @@ def early(voice, monkeypatch):
     """start_while_talking on, Parakeet, the helper answering. early.go(texts) says texts[0] in one breath: a 0.1 s
     lookback, then n 0.1 s blocks of speech; the stream hears `heard` ({blocks fed: partial}); the pool's jobs run
     from block `ready` (the open takes time); ensure_voice reports listening `late` s after the newest block.
-    early.words: what the prefix decode hears (seconds into the capture); early.cuts: how much audio it got.
-    S1b: Skydive's capture starts early.lag s after ensure_voice (None: never; early.micwatch False: no signal);
-    early.reads counts the poll's reads. early.e: the wake's _Early. early.stop_at: s after the mic when the
-    utterance ends while the poll runs (e.stop, as _early_finish sets it on the audio loop); early.chimes: when
-    each chime played, in s after the mic came on."""
+    early.words: what a decode hears (seconds into the capture); early.cuts: how much audio each decode got (S1c: the
+    prefix's, then the whole utterance's for gap_words). S1c: early.mutes / early.unmutes: whether those presses
+    work. Skydive's capture starts early.lag s after ensure_voice (None: never; early.micwatch False: no signal);
+    early.reads counts the reads (the ready wait's; S1b's poll). early.e: the wake's _Early. early.stop_at: s after
+    the mic when the utterance ends while a wait runs (e.stop, as _listen sets it). early.chimes: when each chime
+    played, in s after the mic came on."""
     from parachute.wake import parse_command
     monkeypatch.setattr(m, "parse_command", parse_command)
     monkeypatch.setattr(m, "Live", EarlyLive)
@@ -2341,7 +2342,7 @@ def early(voice, monkeypatch):
     voice.ctl.pool = LazyPool()
     voice.words, voice.cuts, voice.late, voice.listens = list(S1_WORDS), [], 0.05, True
     voice.lag, voice.micwatch, voice.reads, voice.mic_on_t = 0.0, True, 0, None
-    voice.stop_at, voice.chimes = None, []
+    voice.stop_at, voice.chimes, voice.mutes, voice.unmutes = None, [], True, True
 
     def chime():
         voice.sky.calls.append(("chime",))
@@ -2377,6 +2378,17 @@ def early(voice, monkeypatch):
         return voice.listens and ensure_voice()
     voice.sky.ensure_voice = slow_voice
 
+    def mute():
+        voice.sky.calls.append(("mute",))
+        voice.sky.mic = voice.sky.mic and not voice.mutes
+        return voice.mutes
+
+    def unmute():
+        voice.sky.calls.append(("unmute",))
+        voice.sky.mic = voice.sky.mic or voice.unmutes
+        return voice.unmutes
+    voice.sky.mute, voice.sky.unmute = mute, unmute
+
     def go(*texts, heard=None, ready=12, n=30, after=()):
         EarlyLive.heard = heard or {5: "Computah,"}
 
@@ -2395,23 +2407,47 @@ def early(voice, monkeypatch):
     return voice
 
 
+@pytest.fixture
+def s1b(early):
+    """S1c's Mute press fails: that command runs as S1b (0.4a) did, Skydive listening on, the prefix cut at its
+    capture."""
+    early.mutes = False
+    return early
+
+
 def prefixes(env):
     return [c[1] for c in env.sky.calls if c[0] == "send_prefix"]
 
 
-def test_s1_opens_on_the_confirmed_wake_types_what_skydive_missed_and_delivers_nothing_more(early, fake_live):
+def early_fields(env, *keys):
+    ev = next(e for e in env.events() if e["event"] == "early_voice")
+    return {k: ev[k] for k in keys}
+
+
+OPENED = ["open", "ensure_composer", "clear_draft", "ensure_voice", "mute"]  # S1c step 1
+
+
+def test_s1c_mutes_at_once_types_the_start_with_return_then_unmutes_and_chimes(early, fake_live):
     early.go(ONE_BREATH, heard={2: "Comp", 3: "Hello", 5: "Computah,"})  # the 5th block confirms the wake word
-    assert early.sky.calls == [("open",), ("ensure_composer",), ("clear_draft",), ("ensure_voice",), ("chime",),
-                               ("send_prefix", "open Safari and"), ("ensure_typing", 0)]  # never muted before the end
-    assert early.cuts == [32800]  # the prefix decode: up to the cutoff (t_mic_on 1.35 s + 0.3 s) + EARLY_MARGIN_S
+    assert early.sky.calls == [("open",), ("ensure_composer",), ("clear_draft",), ("ensure_voice",), ("mute",),
+                               ("send_prefix", "open Safari"), ("unmute",), ("chime",)]  # send_prefix: + Return
+    assert early.cuts == [13 * 1600, 31 * 1600]  # step 3: all the audio up to then; gap_words: the whole utterance
     ev = early.events()
     assert [e["event"] for e in ev] == ["wake", "early_voice", "command"]
-    assert ev[1] == {"ts": ev[1]["ts"], "event": "early_voice", "mic_on_s": 0.85, "prefix_words": 3,
-                     "prefix_typed": True, "return_ok": True, "capture_lag_s": 0.0, "cutoff_s": 1.15,
-                     "mute_delay_s": 0.0}  # counts, booleans and seconds: never the words
-    assert (ev[2]["text"], ev[2]["delivery"], ev[2]["voice_listen_s"]) == (ONE_BREATH[10:], "early_voice", 1.8)
+    assert ev[1] == {"ts": ev[1]["ts"], "event": "early_voice", "mic_on_s": 0.85, "ready_wait_s": 0.0,
+                     "captured_while_muted": True, "prefix_words": 2, "typed_all": False, "unmuted": True,
+                     "gap_words": 0, "return_ok": True, "mute_failed": False}  # counts and booleans: never the words
+    assert (ev[2]["text"], ev[2]["delivery"], ev[2]["voice_listen_s"]) == (ONE_BREATH[10:], "early_voice", 2.1)
     assert early.pings == [m.HELPER_PING_S] and fake_live.calls == []  # the gate's ping; no live box in this mode
-    assert early.ctl.active and not early.sky.mic and not early.ctl.voice_window  # a voice session from here
+    ctl = early.ctl
+    assert ctl.active and early.sky.mic and ctl.voice_window  # Skydive hears the end of the command...
+    assert ctl.mute_at == pytest.approx(ctl.heard_at + m.END_MUTE_S)  # ...muted 0.3 s after the voice mute's time
+    early.clock.t += 0.29
+    ctl.on_block(BLOCK)
+    assert names(early.sky)[-1] == "chime"
+    early.clock.t += 0.02
+    ctl.on_block(BLOCK)
+    assert names(early.sky)[-1] == "ensure_typing" and not early.sky.mic and not ctl.voice_window
 
 
 def test_s1_never_opens_on_the_kws_alone(early):
@@ -2420,93 +2456,173 @@ def test_s1_never_opens_on_the_kws_alone(early):
     assert [e["event"] for e in early.events()] == ["wake", "false_trigger"]
 
 
-@pytest.mark.parametrize("lag", [0.0, 1.2])
-@pytest.mark.parametrize("mid, typed", [(-0.025, "open Safari"),  # its midpoint just before the cutoff: typed
-                                        (0.025, "open")])  # just after: Skydive heard it
-def test_s1b_a_word_straddling_the_cutoff_is_typed_only_if_its_midpoint_is_before_it(early, lag, mid, typed):
-    """The cutoff: capture seen (t_mic_on 1.35 s + lag) + CAPTURE_OVERLAP_S, in seconds of the capture."""
-    cut = 1.35 + lag + m.CAPTURE_OVERLAP_S
-    early.lag, early.words = lag, [("Computah,", 0.1, 0.6), ("open", 0.7, 0.9),
-                                   ("Safari", cut + mid - 0.3, cut + mid + 0.3), ("and", cut + 0.4, cut + 0.5)]
+@pytest.mark.parametrize("lag, micwatch, waited, seen", [(0.4, True, 0.4, True),  # capturing() read true
+                                                         (None, True, 2.5, False),  # never: the cap
+                                                         (None, False, 2.5, False)])  # no micwatch: one read
+def test_s1c_the_ready_wait_ends_on_capturing_or_its_cap(early, lag, micwatch, waited, seen):
+    early.lag, early.micwatch = lag, micwatch
     early.go(ONE_BREATH, n=50)
-    assert prefixes(early) == [typed]
+    assert early_fields(early, "ready_wait_s", "captured_while_muted") == {"ready_wait_s": waited,
+                                                                           "captured_while_muted": seen}
+    assert early.reads == 9 if lag else early.reads >= 50 if micwatch else early.reads == 1  # every 50 ms
+    assert names(early.sky)[:8] == OPENED + ["send_prefix", "unmute", "chime"] and early.chimes == [waited]
 
 
-@pytest.mark.parametrize("late, cut, typed", [(0.0, 32000, "open"), (0.05, 32800, "open Safari")])
-def test_s1_maps_the_cutoff_through_the_captures_sample_counter(early, late, cut, typed):
-    """The mic came on (and capture was seen) `late` s after the capture's newest block (block 12: 1.3 s of audio,
-    the lookback first): the audio at the cutoff ends that much later. Safari's midpoint is 1.625 s."""
-    early.late, early.words = late, [("Computah,", 0.1, 0.6), ("open", 0.7, 0.9), ("Safari", 1.25, 2.0)]
+def test_s1c_the_ready_wait_stops_mid_wait_when_the_utterance_ends(env):
+    """_listen sets e.stop: the wait on the pool's thread ends at its 50 ms wait. Real threads and waits; the fake
+    clock never moves, so only e.stop can end it."""
+    third, reads = threading.Event(), []
+
+    def capturing():
+        reads.append(1)
+        if len(reads) == 3:
+            third.set()
+        return False
+    env.sky.capturing = capturing
+    e = m._Early()
+    e.t_mic_on = env.clock()
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(env.ctl._ready_wait, e)
+        assert third.wait(2)
+        e.stop.set()
+        assert job.result(timeout=1) is None
+    assert len(reads) < 10 and e.ready_wait_s == 0.0 and not e.captured_while_muted
+
+
+def test_s1c_a_command_over_before_skydive_is_ready_is_typed_whole_and_never_unmuted(early):
+    early.lag = None  # its capture never seen: the wait would run to the cap
+    early.go("Computah, open Safari", ready=99, n=10)  # over before the pool ran: e.stop came first
+    assert names(early.sky) == OPENED + ["send_prefix", "ensure_typing"] and prefixes(early) == ["open Safari"]
+    assert early.reads == 0 and early.cuts == [] and early.chimes == [] and not early.sky.mic  # muted all along
+    assert early_fields(early, "prefix_words", "typed_all", "unmuted", "gap_words", "return_ok", "ready_wait_s") == {
+        "prefix_words": 2, "typed_all": True, "unmuted": False, "gap_words": None, "return_ok": True,
+        "ready_wait_s": 0.0}
+    ev = early.events()[-1]
+    assert (ev["event"], ev["delivery"]) == ("command", "early_voice") and early.ctl.active  # the done rule ends it
+    assert "send_command" not in names(early.sky)
+
+
+def test_s1c_counts_the_words_skydive_got_neither_typed_nor_heard(early):
+    """The prefix's audio ends at 1.3 s (block 12); the unmute, mapped onto the capture: 1.3 + 0.05 (ensure_voice) +
+    0.4 s (the ready wait) = 1.75 s. "and" (midpoint 1.5 s) and "go" (1.725 s) are lost; "to" (1.9 s) is heard."""
+    early.lag = 0.4
     early.go(ONE_BREATH)
-    assert early.cuts == [cut] and prefixes(early) == [typed]
+    assert prefixes(early) == ["open Safari"] and early_fields(early, "gap_words") == {"gap_words": 2}
+    assert early.cuts[-1] == 31 * 1600  # the final utterance, decoded again for the count
+
+
+def test_s1c_an_utterance_over_while_the_start_is_typed_is_never_unmuted_and_counts_the_rest(early):
+    def send_prefix(text):
+        early.sky.calls.append(("send_prefix", text))
+        early.e.stop.set()  # the end of speech while it typed: Skydive would hear nothing more
+        return True
+    early.sky.send_prefix = send_prefix
+    early.go(ONE_BREATH)
+    assert names(early.sky) == OPENED + ["send_prefix", "ensure_typing"] and early.chimes == []
+    assert early_fields(early, "unmuted", "typed_all", "gap_words") == {"unmuted": False, "typed_all": False,
+                                                                        "gap_words": 4}  # and go to apple.com
+    assert early.ctl.mute_at is None and not early.sky.mic
 
 
 def test_s1_a_pause_after_the_wake_word_types_nothing(early):
-    early.words = [("Computah,", 0.1, 0.6), ("open", 1.8, 2.0), ("Safari", 2.05, 2.5)]  # after 1.65 s: heard
+    """Step 3 hears only the wake word so far: nothing to type, Skydive is unmuted and hears the command."""
+    early.words = [("Computah,", 0.1, 0.6), ("open", 1.8, 2.0), ("Safari", 2.05, 2.5)]
     early.go("Computah, open Safari")
-    assert prefixes(early) == [] and names(early.sky)[-1] == "ensure_typing"
-    ev = early.events()
-    assert {k: ev[1][k] for k in ("event", "prefix_words", "prefix_typed", "return_ok")} == {
-        "event": "early_voice", "prefix_words": 0, "prefix_typed": False, "return_ok": False}
-    assert ev[2]["event"] == "command" and ev[2]["delivery"] == "early_voice"
+    assert prefixes(early) == [] and names(early.sky) == OPENED + ["unmute", "chime"]
+    assert early_fields(early, "prefix_words", "typed_all", "unmuted", "gap_words", "return_ok") == {
+        "prefix_words": 0, "typed_all": False, "unmuted": True, "gap_words": 0, "return_ok": False}
+    ev = early.events()[-1]
+    assert ev["event"] == "command" and ev["delivery"] == "early_voice"
 
 
-def test_s1_skydive_still_opening_when_the_capture_ends_gets_it_all_typed(early):
-    early.lag = None  # S1b: and its capture never seen: _early_finish stopped the poll before its first read
-    early.go("Computah, open Safari", ready=99, n=10)  # 1.1 s of speech, over before the mic came on
-    assert prefixes(early) == ["open Safari"] and early.cuts == [11 * 1600]  # all of the audio
-    assert early.reads == 0 and early.events()[1]["capture_lag_s"] is None
-    assert "send_command" not in names(early.sky) and early.events()[-1]["delivery"] == "early_voice"
-
-
-def test_s1_a_stop_phrase_before_the_mic_is_never_typed_and_stops(early):
+@pytest.mark.parametrize("ready", [12, 99])  # the stop phrase heard at step 3, or over before it
+def test_s1_a_stop_phrase_before_the_unmute_is_never_typed_and_stops(early, ready):
     early.words = [("Computah,", 0.1, 0.6), ("stop", 0.7, 1.0)]
-    early.go("Computah, stop")
-    assert prefixes(early) == [] and names(early.sky)[-3:] == ["ensure_typing", "stop_task", "end_session"]
+    early.go("Computah, stop", ready=ready)
+    assert prefixes(early) == [] and "unmute" not in names(early.sky) and early.chimes == []
+    assert names(early.sky)[-3:] == ["ensure_typing", "stop_task", "end_session"]
     assert ended(early)[-1]["end_reason"] == "stop" and not early.sky.mic
 
 
-def test_s1_a_final_false_trigger_mutes_and_ends_with_nothing_more_typed(early):
-    early.go("Hello there")  # the batch transcription disagrees with the stream's confirmation
-    assert prefixes(early) == ["open Safari and"] and names(early.sky)[-2:] == ["ensure_typing", "end_session"]
+@pytest.mark.parametrize("ready, typed", [(12, ["open Safari"]),  # the stream confirmed, step 3 typed the start
+                                          (99, [])])  # over before step 3: nothing typed
+def test_s1_a_final_false_trigger_mutes_and_ends_with_nothing_more_typed(early, ready, typed):
+    early.go("Hello there", ready=ready)  # the batch transcription disagrees with the stream's confirmation
+    assert prefixes(early) == typed and names(early.sky)[-2:] == ["ensure_typing", "end_session"]
     assert [e["event"] for e in early.events()][-2:] == ["false_trigger", "session_end"]
     assert ended(early)[-1]["end_reason"] == "false_trigger" and not early.sky.mic
 
 
+@pytest.mark.parametrize("says", ["stop", "false_trigger", "quit"])
+def test_s1c_the_utterance_ending_or_a_quit_mid_wait_types_nothing_and_ends_muted(early, says):
+    """Mid ready-wait (Skydive muted, 0.3 s after the mic): the end of speech (e.stop), with a stop phrase or a
+    false trigger; or Parachute quitting (the menu's Quit, from another thread). Nothing is typed or unmuted."""
+    early.lag = None
+    if says == "quit":
+        early.stop_at = None
+        early.sky.capturing, real = lambda: setattr(early.ctl, "_down", True) or real(), early.sky.capturing
+    else:
+        early.stop_at = 0.3
+    early.go({"stop": "Computah, stop", "false_trigger": "Hello there", "quit": ONE_BREATH}[says])
+    assert prefixes(early) == [] and early.chimes == [] and not {"unmute", "send_command"} & set(names(early.sky))
+    assert "ensure_typing" in names(early.sky) and not early.sky.mic and early.ctl.mute_at is None
+    assert early.reads == (7 if says != "quit" else 1)  # every 50 ms to the end of speech; a quit ends it at once
+    if says == "quit":
+        assert "command" not in [e["event"] for e in early.events()] and ended(early) == [] and early.ctl.active
+        early.ctl._end("exit")  # what shutdown() does once the loop has returned (the test set _down itself)
+        assert ended(early)[-1]["end_reason"] == "exit"
+    else:
+        assert ended(early)[-1]["end_reason"] == says
+
+
 @pytest.mark.parametrize("speech, last", [([0] * 3 + [1] * 10 + [0] * 10, "command"), ([0] * 60, "session_end")])
 def test_s1_a_bare_wake_listens_on_until_the_end_of_speech(early, speech, last):
-    """A pause after the wake word longer than the capture waits: Skydive heard the chime and listens for the
-    command, as after voice mode's chime; muted at the end of speech, or ended if none comes."""
+    """A pause after the wake word longer than the capture waits: Skydive, unmuted at step 3, heard the chime and
+    listens for the command, as after voice mode's chime; muted at the end of speech, or ended if none comes."""
     early.words = [("Computah,", 0.1, 0.6)]
     early.go("Computah", "open Safari", after=speech)
-    assert prefixes(early) == [] and "ensure_typing" in names(early.sky) and not early.sky.mic
+    assert prefixes(early) == [] and names(early.sky)[5:8] == ["unmute", "chime", "ensure_typing"]
+    assert not early.sky.mic
     ev = early.events()
     assert ev[-1]["event"] == last and (last != "command" or ev[-1]["delivery"] == "early_voice")
+
+
+def test_s1c_a_bare_wake_over_before_step_3_unmutes_chimes_and_listens(early):
+    early.go("Computah", "open Safari", ready=99, n=10, after=[0] * 3 + [1] * 10 + [0] * 10)
+    assert prefixes(early) == [] and names(early.sky) == OPENED + ["unmute", "chime", "ensure_typing"]
+    assert early.events()[-1]["event"] == "command" and not early.sky.mic
 
 
 def helper_fails(*a):
     raise RuntimeError("keyboard helper: ERR unsupported_char 0x7f")
 
 
+def ax_fails(*a):
+    raise RuntimeError("AX error -25204")
+
+
 @pytest.mark.parametrize("fail, step", [("no_composer", "ensure_composer"), ("not_listening", "ensure_voice"),
-                                        ("not_typed", "send_prefix"), ("no_return", "return"),
-                                        ("unexpected", "prefix")])
+                                        ("mute_error", "mute"), ("not_typed", "send_prefix"),
+                                        ("no_return", "return"), ("unexpected", "prefix"), ("no_unmute", "unmute")])
 def test_s1_every_failure_mutes_and_ends(early, fail, step):
     if fail == "no_composer":
         early.sky.ensure_composer = lambda: False
     early.listens = fail != "not_listening"
+    if fail == "mute_error":  # an AX error, not a Mute that isn't there (that's S1b)
+        early.sky.mute = ax_fails
     if fail in ("not_typed", "no_return"):
         early.sky.send_prefix = helper_fails if fail == "not_typed" else lambda text: False
     if fail == "unexpected":
         early.stt.timed_words = lambda audio: 1 / 0
+    early.unmutes = fail != "no_unmute"
     early.go(ONE_BREATH)
     assert names(early.sky)[-3:] == ["ensure_typing", "end_session", "failsafe"] and not early.sky.mic
     errors = [e for e in early.events() if e["event"] == "skydive_error"]
     assert [e["step"] for e in errors] == [step] and ended(early)[-1]["end_reason"] == "error"
     assert "send_command" not in names(early.sky) and early.stt.texts == []  # no second delivery
+    assert early.chimes == [] and (fail == "no_unmute" or "unmute" not in names(early.sky))
     if fail == "no_return":
-        assert {k: early.events()[1][k] for k in ("prefix_typed", "return_ok")} == {
-            "prefix_typed": True, "return_ok": False}
+        assert early_fields(early, "prefix_words", "return_ok") == {"prefix_words": 2, "return_ok": False}
 
 
 @pytest.mark.parametrize("gate", ["off", "whisper", "no_helper", "busy"])
@@ -2527,70 +2643,14 @@ def test_s1_is_ignored_unless_every_gate_passes(early, monkeypatch, gate):
         assert names(early.sky)[:5] == LISTENED and early.pings == [m.HELPER_PING_S] * 2
     if gate == "busy":  # today's busy path: Skydive (hidden) couldn't listen, the spoken command is dropped
         assert events == ["wake", "busy_listen", "busy_dropped"] and early.pings == []
-    assert "early_voice" not in events and "send_prefix" not in names(early.sky)
-
-
-# --- S1b: the cutoff is when Skydive's capture really starts (sky.capturing(), polled after ensure_voice)
-
-LAG_FIELDS = ("capture_lag_s", "cutoff_s", "mute_delay_s")
-
-
-def test_s1b_a_slow_capture_types_the_words_said_before_it_started(early):
-    """The incident: AX showed Skydive listening at t_mic_on (1.35 s into the capture), its capture started 1.2 s
-    later: the words said in that gap are typed too (S1 typed only "open Safari"). The chime waits for the poll."""
-    early.lag, early.words = 1.2, S1_WORDS + [("now", 2.9, 3.2)]  # the cutoff: 1.35 + 1.2 + 0.3 = 2.85 s
-    early.go(ONE_BREATH + " now", n=40)
-    assert prefixes(early) == ["open Safari and go to apple.com"] and early.cuts == [52000]  # 2.85 + 0.4 s
-    assert names(early.sky) == ["open", "ensure_composer", "clear_draft", "ensure_voice", "chime", "send_prefix"]
-    assert early.reads == 25 and early.chimes == [1.2]  # every 50 ms from t_mic_on until seen; the chime then
-    ev = early.events()[1]
-    assert {k: ev[k] for k in LAG_FIELDS} == {"capture_lag_s": 1.2, "cutoff_s": 2.35, "mute_delay_s": 1.2}
-
-
-@pytest.mark.parametrize("micwatch", [True, False])
-def test_s1b_no_capture_signal_falls_back_to_1_5_s_after_the_mic(early, micwatch):
-    """Capture never seen in CAPTURE_WAIT_S, or no micwatch to read (one read, no wait): the cutoff is
-    t_mic_on + 1.5 s + 0.3 s, 3.15 s into the capture."""
-    early.lag, early.micwatch = None, micwatch
-    early.words = S1_WORDS + [("now", 3.0, 3.25), ("please", 3.3, 3.6)]  # midpoints 3.125 s (typed), 3.45 s
-    early.go(ONE_BREATH + " now please", n=45)
-    assert prefixes(early) == ["open Safari and go to apple.com now"] and early.cuts == [56800]
-    assert early.reads >= 60 if micwatch else early.reads == 1
-    assert early.chimes == [1.5]  # the cutoff's fallback; the poll goes on to 3 s for the cutoff
-    ev = early.events()[1]
-    assert {k: ev[k] for k in LAG_FIELDS} == {"capture_lag_s": None, "cutoff_s": 2.65, "mute_delay_s": 1.5}
-
-
-def test_s1b_the_early_voice_mute_waits_for_the_capture_lag_on_the_audio_loop(early):
-    early.lag = 1.2
-    early.go(ONE_BREATH, n=40)
-    ctl = early.ctl
-    assert "ensure_typing" not in names(early.sky) and early.sky.mic and ctl.voice_window  # not muted yet
-    assert ctl.mute_at == pytest.approx(early.clock.t + 1.2)
-    assert early.events()[-1]["voice_listen_s"] == pytest.approx(round(ctl.mute_at - early.mic_on_t, 2))
-    for _ in range(11):  # 1.1 s of the audio loop's blocks
-        early.clock.t += 0.1
-        ctl.on_block(BLOCK)
-    assert "ensure_typing" not in names(early.sky)
-    early.clock.t += 0.15
-    ctl.on_block(BLOCK)
-    assert names(early.sky)[-1] == "ensure_typing" and not early.sky.mic
-    assert ctl.mute_at is None and not ctl.voice_window
-
-
-def test_s1b_the_voice_mute_is_never_put_off(voice):
-    """delivery=voice (no S1): muted the moment the VAD hears the end of speech, as before."""
-    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
-    end = 5 + 10 + int(voice.cfg.capture.end_silence_s * 10)
-    assert voice.sky.calls[-1] == ("ensure_typing", len(QUIET) + end) and voice.ctl.mute_at is None
+    assert "early_voice" not in events and not {"send_prefix", "mute", "unmute"} & set(names(early.sky))
 
 
 @pytest.mark.parametrize("comes", ["wake", "session_end"])
-def test_s1b_a_new_wake_or_the_sessions_end_mutes_at_once_mid_delay(early, comes):
-    early.lag = 1.2
-    early.go(ONE_BREATH, n=40)
+def test_s1c_a_new_wake_or_the_sessions_end_mutes_at_once_mid_delay(early, comes):
+    early.go(ONE_BREATH)
     seen = len(early.sky.calls)
-    early.clock.t += 0.5  # 0.7 s of the delay left
+    early.clock.t += 0.1  # 0.2 s of END_MUTE_S left
     if comes == "wake":
         EarlyLive.heard = {}
         early.say("Hello there")
@@ -2602,8 +2662,101 @@ def test_s1b_a_new_wake_or_the_sessions_end_mutes_at_once_mid_delay(early, comes
         assert names(early.sky)[seen:] == ["ensure_typing", "end_session"]
 
 
+# S1c's short word: a lone word of up to 2 letters after the wake word is never typed at step 3 (nothing after it
+# can be heard yet); the final parse decides
+@pytest.mark.parametrize("words, text, typed", [
+    ([W := ("Computah,", 0.1, 0.6), ("go", 1.0, 1.2), ("to", 1.5, 1.6), ("reddit", 1.7, 2.0)],
+     "Computah, go to reddit", ["go to reddit"]),  # step 3 heard "go" alone: muted on, then all typed
+    ([W, ("a", 1.0, 1.1)], "Computah, a", []),  # the whole command: S1c's short command, a bare wake
+])
+def test_s1c_a_lone_short_word_waits_for_the_final_parse(early, words, text, typed):
+    early.words = words
+    early.go(text, after=[0] * 60)
+    assert prefixes(early) == typed
+    if typed:
+        assert early_fields(early, "typed_all", "unmuted") == {"typed_all": True, "unmuted": False}
+    else:  # a bare wake: unmuted, then nobody spoke
+        assert names(early.sky)[5:7] == ["unmute", "chime"] and ended(early)[-1]["end_reason"] == "no_speech"
+
+
+# --- S1b, only when S1c's Mute press fails (mute_failed): the cutoff is when Skydive's capture starts
+# (sky.capturing(), polled after ensure_voice)
+
+@pytest.mark.parametrize("lag", [0.0, 1.2])
+@pytest.mark.parametrize("mid, typed", [(-0.025, "open Safari"),  # its midpoint just before the cutoff: typed
+                                        (0.025, "open")])  # just after: Skydive heard it
+def test_s1b_a_word_straddling_the_cutoff_is_typed_only_if_its_midpoint_is_before_it(s1b, lag, mid, typed):
+    """The cutoff: capture seen (t_mic_on 1.35 s + lag) + CAPTURE_OVERLAP_S, in seconds of the capture."""
+    cut = 1.35 + lag + m.CAPTURE_OVERLAP_S
+    s1b.lag, s1b.words = lag, [("Computah,", 0.1, 0.6), ("open", 0.7, 0.9),
+                               ("Safari", cut + mid - 0.3, cut + mid + 0.3), ("and", cut + 0.4, cut + 0.5)]
+    s1b.go(ONE_BREATH, n=50)
+    assert prefixes(s1b) == [typed]
+
+
+@pytest.mark.parametrize("late, cut, typed", [(0.0, 32000, "open"), (0.05, 32800, "open Safari")])
+def test_s1_maps_the_cutoff_through_the_captures_sample_counter(s1b, late, cut, typed):
+    """The mic came on (and capture was seen) `late` s after the capture's newest block (block 12: 1.3 s of audio,
+    the lookback first): the audio at the cutoff ends that much later. Safari's midpoint is 1.625 s."""
+    s1b.late, s1b.words = late, [("Computah,", 0.1, 0.6), ("open", 0.7, 0.9), ("Safari", 1.25, 2.0)]
+    s1b.go(ONE_BREATH)
+    assert s1b.cuts == [cut] and prefixes(s1b) == [typed]
+
+
+def test_s1b_a_mute_that_fails_runs_that_command_as_before(s1b):
+    """The incident S1b fixed, now only after a failed Mute: AX showed Skydive listening at t_mic_on (1.35 s into
+    the capture), its capture started 1.2 s later: the words said in that gap are typed too. The chime waits for
+    the poll; the mute for the capture lag."""
+    s1b.lag, s1b.words = 1.2, S1_WORDS + [("now", 2.9, 3.2)]  # the cutoff: 1.35 + 1.2 + 0.3 = 2.85 s
+    s1b.go(ONE_BREATH + " now", n=40)
+    assert prefixes(s1b) == ["open Safari and go to apple.com"] and s1b.cuts == [52000]  # 2.85 + 0.4 s
+    assert names(s1b.sky) == OPENED + ["chime", "send_prefix"]
+    assert s1b.reads == 25 and s1b.chimes == [1.2]  # every 50 ms from t_mic_on until seen; the chime then
+    assert early_fields(s1b, "mute_failed", "unmuted", "typed_all", "gap_words", "ready_wait_s", "prefix_words") == {
+        "mute_failed": True, "unmuted": False, "typed_all": False, "gap_words": None, "ready_wait_s": None,
+        "prefix_words": 6}
+    assert s1b.ctl.mute_at == pytest.approx(s1b.clock.t + 1.2)
+
+
+@pytest.mark.parametrize("micwatch", [True, False])
+def test_s1b_no_capture_signal_falls_back_to_1_5_s_after_the_mic(s1b, micwatch):
+    """Capture never seen in CAPTURE_WAIT_S, or no micwatch to read (one read, no wait): the cutoff is
+    t_mic_on + 1.5 s + 0.3 s, 3.15 s into the capture."""
+    s1b.lag, s1b.micwatch = None, micwatch
+    s1b.words = S1_WORDS + [("now", 3.0, 3.25), ("please", 3.3, 3.6)]  # midpoints 3.125 s (typed), 3.45 s
+    s1b.go(ONE_BREATH + " now please", n=45)
+    assert prefixes(s1b) == ["open Safari and go to apple.com now"] and s1b.cuts == [56800]
+    assert s1b.reads >= 60 if micwatch else s1b.reads == 1
+    assert s1b.chimes == [1.5]  # the cutoff's fallback; the poll goes on to 3 s for the cutoff
+    assert s1b.ctl.mute_at == pytest.approx(s1b.clock.t + 1.5)  # the mute waits that long too
+
+
+def test_s1b_the_early_voice_mute_waits_for_the_capture_lag_on_the_audio_loop(s1b):
+    s1b.lag = 1.2
+    s1b.go(ONE_BREATH, n=40)
+    ctl = s1b.ctl
+    assert "ensure_typing" not in names(s1b.sky) and s1b.sky.mic and ctl.voice_window  # not muted yet
+    assert ctl.mute_at == pytest.approx(s1b.clock.t + 1.2)
+    assert s1b.events()[-1]["voice_listen_s"] == pytest.approx(round(ctl.mute_at - s1b.mic_on_t, 2))
+    for _ in range(11):  # 1.1 s of the audio loop's blocks
+        s1b.clock.t += 0.1
+        ctl.on_block(BLOCK)
+    assert "ensure_typing" not in names(s1b.sky)
+    s1b.clock.t += 0.15
+    ctl.on_block(BLOCK)
+    assert names(s1b.sky)[-1] == "ensure_typing" and not s1b.sky.mic
+    assert ctl.mute_at is None and not ctl.voice_window
+
+
+def test_s1b_the_voice_mute_is_never_put_off(voice):
+    """delivery=voice (no S1): muted the moment the VAD hears the end of speech, as before."""
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
+    end = 5 + 10 + int(voice.cfg.capture.end_silence_s * 10)
+    assert voice.sky.calls[-1] == ("ensure_typing", len(QUIET) + end) and voice.ctl.mute_at is None
+
+
 def test_s1b_the_capture_poll_stops_mid_poll_when_the_utterance_ends(env):
-    """_early_finish sets e.stop: the poll on the pool's thread ends at its 50 ms wait, with no capture seen. Real
+    """_listen sets e.stop: the poll on the pool's thread ends at its 50 ms wait, with no capture seen. Real
     threads and waits; the fake clock never moves, so only e.stop can end it."""
     third, reads = threading.Event(), []
 
@@ -2624,9 +2777,6 @@ def test_s1b_the_capture_poll_stops_mid_poll_when_the_utterance_ends(env):
 
 
 # S1b short word: a one-word prefix of up to 2 letters is typed only once a word after the cutoff (1.65 s) is heard
-W = ("Computah,", 0.1, 0.6)
-
-
 @pytest.mark.parametrize("words, text, typed", [
     ([W, ("go", 1.3, 1.5), ("to", 1.7, 1.8), ("reddit", 1.85, 2.0)], "Computah, go to reddit", ["go"]),
     ([W, ("a", 1.3, 1.4)], "Computah, a", []),  # nothing after it: S1c's short command, a bare wake
@@ -2634,11 +2784,11 @@ W = ("Computah,", 0.1, 0.6)
     ([W, ("stop", 1.3, 1.5), ("now", 1.7, 1.9)], "Computah, stop", []),  # a stop phrase: never typed
     ([W, ("the", 1.3, 1.5), ("news", 1.7, 2.0)], "Computah, the news", []),  # 3 letters: not the rule's
 ])
-def test_s1b_one_short_word_is_typed_only_with_a_word_after_it(early, words, text, typed):
-    early.words = words
-    early.go(text, after=[0] * 60)
-    assert prefixes(early) == typed
-    assert early.events()[1]["prefix_words"] == len(typed)
+def test_s1b_one_short_word_is_typed_only_with_a_word_after_it(s1b, words, text, typed):
+    s1b.words = words
+    s1b.go(text, after=[0] * 60)
+    assert prefixes(s1b) == typed
+    assert early_fields(s1b, "prefix_words") == {"prefix_words": len(typed)}
 
 
 # S1b chime: at the capture (else the cutoff's 1.5 s fallback), or when the utterance ends first; once.
@@ -2647,18 +2797,18 @@ def test_s1b_one_short_word_is_typed_only_with_a_word_after_it(early, words, tex
     ("bare_wake", "Computah", [0.8]),  # before _voice_listen: it never hears the chime
     ("stop", "Computah, stop", []), ("false_trigger", "Hello there", []),  # the session ends: never
     ("error", "Computah, open Safari", []), ("quit", "Computah, open Safari", [])])
-def test_s1b_the_chime_comes_when_the_utterance_ends_first_unless_the_session_ends(early, ends, said, chimes):
-    early.lag, early.stop_at = None, 0.8  # no capture seen; the utterance over 0.8 s after the mic came on
+def test_s1b_the_chime_comes_when_the_utterance_ends_first_unless_the_session_ends(s1b, ends, said, chimes):
+    s1b.lag, s1b.stop_at = None, 0.8  # no capture seen; the utterance over 0.8 s after the mic came on
     if ends == "bare_wake":
-        early.words = [("Computah,", 0.1, 0.6)]
+        s1b.words = [("Computah,", 0.1, 0.6)]
     if ends == "error":
-        early.sky.send_prefix = helper_fails
+        s1b.sky.send_prefix = helper_fails
     if ends == "quit":  # Parachute quitting mid-utterance (the menu's Quit, from another thread)
-        early.sky.capturing, real = lambda: setattr(early.ctl, "_down", True) or real(), early.sky.capturing
-    early.go(said, n=12, after=[0] * 60)  # the capture ends at the poll's 0.8 s
-    assert early.chimes == chimes and early.reads == 17  # read every 50 ms until the utterance ended
+        s1b.sky.capturing, real = lambda: setattr(s1b.ctl, "_down", True) or real(), s1b.sky.capturing
+    s1b.go(said, n=12, after=[0] * 60)  # the capture ends at the poll's 0.8 s
+    assert s1b.chimes == chimes and s1b.reads == 17  # read every 50 ms until the utterance ended
     if ends == "bare_wake":
-        assert names(early.sky).index("chime") < names(early.sky).index("ensure_typing")
+        assert names(s1b.sky).index("chime") < names(s1b.sky).index("ensure_typing")
 
 
 def test_s1b_the_voice_chime_is_unchanged(voice):

@@ -70,6 +70,7 @@ LAUNCHER = "skydive launcher"  # window title; absent = panel hidden (AX can't s
 BACKDROP = "skydive composer backdrop"  # window title: the composer, hanging below the launcher (T1b-3)
 INSTRUCTIONS = "instructions"  # AXTextArea we put commands into (typing, connecting, listening, muted)
 SPEAK = "speak to skydive"  # typing composer: starts voice
+MUTE = "mute microphone"  # listening voice composer (value "Listening"); absent while connecting
 UNMUTE = "unmute microphone"  # muted voice composer (value "Microphone muted")
 MUTED = "microphone muted"
 EXPAND = "expand voice input"  # voice pill (value "Listening"); may expand or stop listening (probe v3)
@@ -80,7 +81,7 @@ STOP_SKYDIVE = "stop skydive"  # always present; effect unknown
 DISMISS = "dismiss usage notice"
 USAGE = "usage"  # the AXStaticText "Weekly usage · 10%" (help "Resets Tue 9:03 AM"), seen in Voice states
 # Pressed in this order until AX stops showing "listening": pill -> Expand, then composer -> Mute.
-STOP_LISTENING = ("mute microphone", CANCEL, EXPAND)
+STOP_LISTENING = (MUTE, CANCEL, EXPAND)
 LISTENING_VALUES = ("listening", "starting voice")  # prefix of a non-text node's Value; the ellipsis varies
 NEVER_PRESS = (STOP_SKYDIVE, DISMISS, STOP_AND_HIDE)  # _press_named refuses these (the probe may press Stop and hide)
 assert not any("unmute" in x or x in NEVER_PRESS + (SPEAK, UNMUTE) for x in STOP_LISTENING)
@@ -588,6 +589,21 @@ def ensure_voice(timeout_s: float = 1.5) -> bool:
     if not (_press_named(rows, UNMUTE) or _press_named(rows, SPEAK)):
         return False
     return _wait(lambda: _ax_listening(_ax_rows()), timeout_s)
+
+
+def mute(timeout_s: float = 3.0) -> bool:
+    """S1c: AXPress "Mute microphone" (exact label) the moment it's there, then wait for AX to show the mic muted.
+    True if muted. While the voice session connects only "Cancel voice connection" shows, which ends the session:
+    never pressed here (ensure_typing would). No keys, no Control+Space."""
+    return (_wait(lambda: _press_named(_ax_rows(), MUTE), timeout_s, 0.05)
+            and _wait(lambda: _ax_named(_ax_rows(), UNMUTE) is not None, 1.0))
+
+
+def unmute(timeout_s: float = 1.0) -> bool:
+    """S1c: AXPress "Unmute microphone" (exact label; never "Speak to Skydive", which starts a new voice session) the
+    moment it's there, then wait for AX to show it listening. True if listening."""
+    return (_wait(lambda: _press_named(_ax_rows(), UNMUTE), timeout_s, 0.05)
+            and _wait(lambda: _ax_listening(_ax_rows()), timeout_s))
 
 
 class NoComposer(RuntimeError):
