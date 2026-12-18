@@ -1,6 +1,7 @@
 """parachute.setup with a fake System: never real osascript, admin prompts, TCC, SMAppService or the helper socket."""
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -341,10 +342,14 @@ class FakeWindow:
     """Stands in for setup.SetupWindow, never AppKit. Closing it tells Setup, as windowWillClose_ does."""
 
     def __init__(self, s):
-        self.s, self.shown, self.open = s, 0, True
+        self.s, self.shown, self.open, self.relaunched, self.updates = s, 0, True, [], 0
 
-    def show(self):
+    def show(self, relaunched=False):
         self.shown += 1
+        self.relaunched.append(relaunched)
+
+    def update(self):
+        self.updates += 1
 
     def close(self):
         self.open = False
@@ -357,6 +362,14 @@ def tick(s):
     if action:
         s.do(action)
     return action
+
+
+def notice(s):
+    """Accessibility was just granted: a tick that only says RESTARTING, then the one RESTART_NOTICE_S later."""
+    s.clock = lambda: 100.0
+    assert s.step() is None and {r.key: r.status for r in s.rows()}["ax"] == setup.RESTARTING
+    s.clock = lambda: 100.0 + setup.RESTART_NOTICE_S
+    return tick(s)
 
 
 def set_logins(s):
@@ -653,7 +666,7 @@ def test_gaining_accessibility_relaunches_once_and_never_again_in_this_process(c
     s.later()  # the menu's Allow Accessibility… counts the same
     s.sys.is_trusted = True
     s.poll(3)
-    assert tick(s) == "relaunch" and s.relaunch_now() and s.sys.calls.count("relaunch") == 1
+    assert notice(s) == "relaunch" and s.relaunch_now() and s.sys.calls.count("relaunch") == 1
     assert "setup: relaunching to apply Accessibility" in capsys.readouterr().out
     for now in (6, 9):
         s.poll(now)
@@ -672,7 +685,7 @@ def test_the_window_sees_accessibility_first_and_the_relaunch_reopens_it():
     s.press("ax")
     s.sys.is_trusted = True
     s.tick()  # the window's timer, before the next poll
-    assert tick(s) == "relaunch" and s.relaunch_now() and float(s.guide_marker.read_text()) > 0
+    assert notice(s) == "relaunch" and s.relaunch_now() and float(s.guide_marker.read_text()) > 0
     s.win.close()  # the window closing as the app quits keeps the marker for the new process
     assert s.guide_marker.exists()
     new = app(helper=False)  # the new process: same HOME, trusted from the start
@@ -709,7 +722,7 @@ def test_relaunch_waits_for_a_running_install():
     s.poll(3)
     assert s.step() is None
     s.job = None
-    assert s.step() == "relaunch"
+    assert notice(s) == "relaunch"
 
 
 def test_a_relaunch_with_the_window_closed_leaves_no_marker():
@@ -719,7 +732,7 @@ def test_a_relaunch_with_the_window_closed_leaves_no_marker():
     s.later()
     s.sys.is_trusted = True
     s.poll(3)
-    assert tick(s) == "relaunch" and s.relaunch_now() and not s.guide_marker.exists()
+    assert notice(s) == "relaunch" and s.relaunch_now() and not s.guide_marker.exists()
     new = app()  # nothing missing now
     new.poll(0)
     assert new.step() is None
@@ -751,7 +764,7 @@ def test_when_the_relaunch_cant_start_the_status_line_asks_for_a_restart():
     tick(s)
     s.sys.is_trusted = True
     s.tick()
-    assert tick(s) == "relaunch"
+    assert notice(s) == "relaunch"
     s.sys.spawns = False
     assert not s.relaunch_now() and s.restart_hint and not s.guide_marker.exists()
     assert s.win.open and s.step() is None  # the window stays; still at most one relaunch per process
@@ -840,3 +853,147 @@ def test_the_window_says_the_running_wake_word_never_computah(monkeypatch):
     texts = [setup.subtitle(s.word()), *setup.tip(s.word()), *(f"{r.title} {r.text}" for r in s.rows())]
     assert "“Jarvis”" in texts[0] and "“Jarvis”" in texts[2]
     assert not [t for t in texts if "computah" in t.casefold()]
+
+
+# G3c: the Accessibility relaunch, said before and after, and a reopened window that shows over System Settings
+
+
+def granted(s):
+    """The window is open and Accessibility was just granted (the window's own 1 s timer saw it first)."""
+    s.poll(0)
+    assert tick(s) == "window"
+    s.sys.is_trusted = True
+    s.tick()
+
+
+def test_the_accessibility_row_says_restarting_for_about_a_second_before_the_relaunch():
+    s = app(trusted=False)
+    granted(s)
+    assert marks(s)[1] == ("ax", "✓", "Allowed", None)  # not before the menu's tick starts the notice
+    s.clock = lambda: 100.0
+    assert s.step() is None and marks(s)[1] == ("ax", "✓", setup.RESTARTING, None) and s.win.updates == 1
+    s.clock = lambda: 100.5
+    assert s.step() is None and s.sys.calls.count("relaunch") == 0 and s.win.updates == 1
+    s.clock = lambda: 100.0 + setup.RESTART_NOTICE_S
+    assert tick(s) == "relaunch" and s.relaunch_now() and s.guide_marker.exists()
+
+
+def test_closing_the_window_during_the_notice_still_relaunches():
+    s = app(trusted=False)
+    granted(s)
+    s.clock = lambda: 100.0
+    assert s.step() is None
+    s.later()
+    s.clock = lambda: 101.0
+    assert tick(s) == "relaunch" and s.relaunch_now() and not s.guide_marker.exists()
+
+
+def test_a_relaunch_that_cant_start_says_allowed_again():
+    s = app(trusted=False)
+    granted(s)
+    assert notice(s) == "relaunch"
+    s.sys.spawns = False
+    assert not s.relaunch_now() and marks(s)[1] == ("ax", "✓", "Allowed", None)
+
+
+def test_the_reopened_window_says_parachute_restarted_only_after_a_relaunch(capsys):
+    first = app(trusted=False)
+    first.poll(0)
+    assert tick(first) == "window" and first.note() is None and first.win.relaunched == [False]
+    first.sys.is_trusted = True
+    first.tick()
+    assert notice(first) == "relaunch" and first.relaunch_now()
+    first.win.close()
+    new = app()  # the relaunched process: the marker reopens the window
+    new.poll(0)
+    assert tick(new) == "window" and new.note() == setup.RELAUNCHED
+    assert new.win.relaunched == [True]  # floats over System Settings
+    new.show_window()  # Finish Setup… while it's open: just to the front
+    assert new.win.relaunched == [True, False] and new.note() == setup.RELAUNCHED
+    new.later()
+    assert new.note() is None
+    new.show_window()  # reopened from the menu: an ordinary window
+    assert new.win.relaunched == [False] and new.note() is None
+    assert "setup: reopening the setup window after the relaunch" in capsys.readouterr().out
+
+
+class FakeNSWindow:
+    def __init__(self, calls):
+        self.calls, self.level = calls, setup.NSNormalWindowLevel
+
+    def setLevel_(self, level):
+        self.level = level
+        self.calls.append(("level", level))
+
+    def makeKeyAndOrderFront_(self, sender):
+        self.calls.append("makeKeyAndOrderFront")
+
+    def orderFrontRegardless(self):
+        self.calls.append("orderFrontRegardless")
+
+
+class FakeApp:
+    """NSApp. Activation is only requested: macOS 14 may refuse it, and nothing here comes to the front."""
+
+    def __init__(self, calls, modern):
+        self.calls, self.modern = calls, modern
+
+    def respondsToSelector_(self, selector):
+        return self.modern and selector == "activate"
+
+    def activate(self):
+        self.calls.append("activate")
+
+    def activateIgnoringOtherApps_(self, flag):
+        self.calls.append(("activateIgnoringOtherApps", flag))
+
+
+class FakeWorkspace:
+    def __init__(self, front):
+        self.front = front
+
+    def frontmostApplication(self):
+        return None if self.front is None else SimpleNamespace(bundleIdentifier=lambda: self.front,
+                                                               localizedName=lambda: "System Settings")
+
+
+def present(relaunched, modern=True, front="com.apple.systempreferences"):
+    calls, timers = [], []
+    win = FakeNSWindow(calls)
+
+    def after(seconds, fn):  # the fake timer: the test fires them
+        timers.append((seconds, fn))
+    setup.present(win, FakeApp(calls, modern), FakeWorkspace(front), relaunched, after)
+    return win, calls, timers
+
+
+@pytest.mark.parametrize("modern, activation", [(True, "activate"), (False, ("activateIgnoringOtherApps", True))])
+def test_the_window_is_ordered_front_regardless_even_if_activation_is_refused(modern, activation, capsys):
+    win, calls, timers = present(False, modern)
+    assert calls == [activation, "makeKeyAndOrderFront", "orderFrontRegardless"] and timers == []
+    assert win.level == setup.NSNormalWindowLevel and capsys.readouterr().out == ""
+
+
+def test_after_a_relaunch_it_floats_for_a_few_seconds_then_logs_the_frontmost_bundle_id(capsys):
+    win, calls, timers = present(True)
+    assert calls == [("level", setup.NSFloatingWindowLevel), "activate", "makeKeyAndOrderFront",
+                     "orderFrontRegardless"]
+    assert [s for s, _ in timers] == [setup.FLOAT_S, 0.5] and setup.FLOAT_S == 3.0
+    for _, fire in sorted(timers, key=lambda t: t[0]):  # the fake clock runs out
+        fire()
+    assert win.level == setup.NSNormalWindowLevel
+    assert capsys.readouterr().out == "setup: window shown after relaunch (frontmost: com.apple.systempreferences)\n"
+
+
+def test_the_frontmost_log_line_survives_no_frontmost_app(capsys):
+    _, _, timers = present(True, front=None)
+    timers[1][1]()
+    assert capsys.readouterr().out == "setup: window shown after relaunch (frontmost: None)\n"
+
+
+def test_the_window_stops_floating_as_soon_as_it_is_key():
+    win, _, timers = present(True)
+    w = setup.SetupWindow.alloc().init()  # no build(): no AppKit window, only its delegate method
+    w.win = win
+    w.windowDidBecomeKey_(None)  # clicked into, or activated after all
+    assert win.level == setup.NSNormalWindowLevel and len(timers) == 2  # the timer's revert is then a no-op
