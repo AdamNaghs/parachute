@@ -45,6 +45,7 @@ class Sky:
     def __init__(self):
         self.calls, self.mic, self.visible, self.working, self.busy_reads = [], False, False, False, 0
         self.reply, self.end_step = False, "minimize"  # reply: Skydive's answer overlay is on screen
+        self.usage_reads, self.usage_shown = 0, None  # usage(): how often it was read, what the panel shows
         self.last_send = {"focus_retry": False, "paste_fallback": False, "clipboard_restore_failed": False}
 
     def mic_active(self):
@@ -59,6 +60,10 @@ class Sky:
 
     def reply_on_screen(self):
         return self.reply
+
+    def usage(self):  # a read, like busy(): not in calls
+        self.usage_reads += 1
+        return self.usage_shown
 
     def end_session(self, action):
         self.calls.append(("end_session", action))
@@ -967,7 +972,7 @@ def test_session_end_turns_off_the_mic_we_turned_on(env, action):
 def test_status_is_cached_and_never_asks_skydive(env):
     st = env.ctl.status
     assert st() == {"state": "idle", "last_error": None, "last_error_ts": None, "wake_word": "computah", "loading": None,
-                    "notice": None}
+                    "notice": None, "usage": None}
     env.say("Computah, uninstall Ollama")
     assert st()["state"] == "session"
     env.sky.working = True
@@ -1859,3 +1864,48 @@ m.main(["run"])
     out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr[-2000:]
     assert json.loads(out.stdout.strip().splitlines()[-1]) == []
+
+
+WEEKLY = {"window": "weekly", "used_pct": 10, "resets": "Tue 9:03 AM"}
+
+
+def test_usage_is_read_every_30_s_in_our_session_and_logged_only_when_it_changes(env):
+    env.sky.usage_shown = WEEKLY
+    env.say("Computah, uninstall Ollama")
+    env.sky.working = True
+    poll(env)
+    assert env.sky.usage_reads == 1 and {k: v for k, v in env.ctl.status()["usage"].items() if k != "seen_at"} == WEEKLY
+    seen = env.ctl.status()["usage"]["seen_at"]
+    assert isinstance(seen, float) and abs(seen - time.time()) < 5
+    poll(env, 29)
+    assert env.sky.usage_reads == 1  # at most once per 30 s
+    poll(env, 1)
+    assert env.sky.usage_reads == 2
+    env.sky.usage_shown = {**WEEKLY, "used_pct": 12}
+    poll(env, 30)
+    assert [(e["used_pct"]) for e in env.events() if e["event"] == "usage"] == [10, 12]  # only on change
+    assert json.loads((env.path.parent / "usage.json").read_text())["used_pct"] == 12
+
+
+def test_usage_is_read_once_more_just_before_hiding_and_never_outside_a_session(env):
+    poll(env, 60)
+    assert env.sky.usage_reads == 0  # no session of ours: never read
+    env.say("Computah, open Safari")
+    order = []
+    env.sky.usage = lambda: order.append("usage") or WEEKLY
+    end = env.sky.end_session
+    env.sky.end_session = lambda action: order.append("end_session") or end(action)
+    env.ctl._end("done")
+    assert order == ["usage", "end_session"]
+    assert env.events()[-2]["event"] == "usage" and env.ctl.status()["usage"]["used_pct"] == 10
+
+
+def test_usage_none_or_a_failing_read_keeps_the_last_reading(env):
+    env.ctl.usage = {**WEEKLY, "seen_at": 1.0}  # loaded from usage.json at startup
+    env.say("Computah, open Safari")
+    env.sky.working = True  # keep the session open
+    poll(env)
+    assert env.ctl.status()["usage"] == {**WEEKLY, "seen_at": 1.0}  # hidden notice: nothing new
+    env.sky.usage = lambda: (_ for _ in ()).throw(RuntimeError("AX timeout"))
+    poll(env, 30)
+    assert env.ctl.status()["usage"] == {**WEEKLY, "seen_at": 1.0} and env.ctl.active

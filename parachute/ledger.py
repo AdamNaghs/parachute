@@ -1,5 +1,7 @@
 """Append-only usage ledger (JSON lines) and the `parachute report` sums. OWNER: task T4."""
 import json
+import os
+import tempfile
 import time
 from datetime import date
 from pathlib import Path
@@ -10,12 +12,34 @@ class Ledger:
         self.path = Path(path).expanduser()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.now = now
+        self.usage_path = self.path.parent / "usage.json"  # Skydive's last usage reading, kept across restarts
 
     def log(self, event: str, **fields) -> None:
         line = json.dumps({"ts": round(self.now(), 3), "event": event, **fields})
         with self.path.open("a") as f:
             f.write(line + "\n")
         print(line, flush=True)
+
+    def load_usage(self) -> dict | None:
+        """The last usage reading, or None if there is none or the file is bad (never raises)."""
+        try:
+            u = json.loads(self.usage_path.read_text())
+            ok = (type(u) is dict and isinstance(u.get("window"), str) and type(u.get("used_pct")) is int
+                  and 0 <= u["used_pct"] <= 100 and isinstance(u.get("resets"), (str, type(None)))
+                  and type(u.get("seen_at")) in (int, float))
+        except (OSError, ValueError):
+            return None
+        return {k: u[k] for k in ("window", "used_pct", "resets", "seen_at")} if ok else None
+
+    def save_usage(self, usage: dict) -> None:
+        """Atomic (temp file + rename), owner-only. A failed write loses nothing but this reading."""
+        try:
+            fd, tmp = tempfile.mkstemp(dir=self.usage_path.parent, prefix=".usage-")  # 0600
+            with os.fdopen(fd, "w") as f:
+                json.dump(usage, f)
+            os.replace(tmp, self.usage_path)
+        except OSError as e:
+            print(f"ledger: couldn't save usage.json ({type(e).__name__})", flush=True)
 
 
 def report(path: str, now: float | None = None) -> dict[str, dict[str, float]]:

@@ -1029,3 +1029,40 @@ def test_clear_draft_empties_the_field_and_returns_only_its_length(monkeypatch, 
     FakeSkydive(monkeypatch, "pill")
     with pytest.raises(RuntimeError, match="not found"):
         skydive.clear_draft()
+
+
+@pytest.mark.parametrize("value,help,expected", [
+    ("Weekly usage · 10%", "Resets Tue 9:03 AM", {"window": "weekly", "used_pct": 10, "resets": "Tue 9:03 AM"}),
+    ("Daily usage · 85%", None, {"window": "daily", "used_pct": 85, "resets": None}),
+    ("Weekly usage·10 %", "", {"window": "weekly", "used_pct": 10, "resets": None}),
+    ("5-hour usage - 40%", "resets in 2 hours", {"window": "5-hour", "used_pct": 40, "resets": "in 2 hours"}),
+    ("Monthly usage · 140%", "Resets Jan 1", {"window": "monthly", "used_pct": 100, "resets": "Jan 1"}),  # clamped
+    ("Usage", "Resets Tue", None), ("Weekly usage", None, None), ("ten percent", None, None), (None, None, None),
+])
+def test_parse_usage(value, help, expected):
+    assert skydive.parse_usage(value, help) == expected
+
+
+def test_parse_usage_logs_an_unknown_shape_once_and_only_under_debug(capsys, debug_on):
+    skydive.parse_usage("Weekly quota left: 3 hours")
+    skydive.parse_usage("Weekly quota left: 3 hours")
+    assert capsys.readouterr().out == "debug: skydive: usage text in an unknown shape: 'Weekly quota left: 3 hours'\n"
+    debug_on.log.debug = False
+    skydive.parse_usage("Another shape")
+    assert capsys.readouterr().out == ""
+
+
+def test_usage_reads_the_notice_with_attribute_reads_only(monkeypatch):
+    tree = {"panel": {"AXTitle": "Skydive Launcher", "AXRole": "AXWindow", "AXChildren": ["usage", "dismiss"]},
+            "usage": {"AXRole": "AXStaticText", "AXDescription": "Usage", "AXValue": "Weekly usage · 10%",
+                      "AXHelp": "Resets Tue 9:03 AM"},
+            "dismiss": {"AXRole": "AXButton", "AXDescription": "Dismiss usage notice"}}
+    monkeypatch.setattr(skydive, "_ax_roots", lambda: ["panel"])
+    monkeypatch.setattr(skydive, "_ax_attr", lambda el, name: tree[el].get(name))
+    monkeypatch.setattr(skydive, "_ax_actions", lambda el: ["AXPress"] if el == "dismiss" else [])  # a read
+    for name in ("_ax_press", "_ax_set_value", "_press", "AXUIElementPerformAction", "AXUIElementSetAttributeValue",
+                 "open", "ensure_voice", "ensure_typing"):
+        monkeypatch.setattr(skydive, name, lambda *a, name=name: pytest.fail(f"usage() called {name}"))
+    assert skydive.usage() == {"window": "weekly", "used_pct": 10, "resets": "Tue 9:03 AM"}
+    del tree["panel"]["AXChildren"][0]  # no notice on the panel (or hidden): nothing
+    assert skydive.usage() is None

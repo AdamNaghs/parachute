@@ -17,6 +17,7 @@ Skydive facts (verified 2026-12-16 on this Mac, Skydive 26.1214.1002552):
   105/106 are up. Control+Space is ignored while busy; after a task ONE press hides the panel (~0.75 s).
 NEVER post mouse events: any mouse movement hands control back from Skydive to the user.
 """
+import re
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ from ApplicationServices import (
 )
 
 from parachute import clipboard, keyboard
+from parachute.config import debug
 
 BUNDLE_PREFIX = "com.openai.sky."
 APP_BUNDLE_ID = "com.openai.sky.dive"
@@ -65,6 +67,7 @@ STOP_AND_HIDE = "stop and hide composer"  # present while a task runs
 WORKING = "working"  # brief AXStaticText during a task
 STOP_SKYDIVE = "stop skydive"  # always present; effect unknown
 DISMISS = "dismiss usage notice"
+USAGE = "usage"  # the AXStaticText "Weekly usage · 10%" (help "Resets Tue 9:03 AM"), seen in Voice states
 # Pressed in this order until AX stops showing "listening": pill -> Expand, then composer -> Mute.
 STOP_LISTENING = ("mute microphone", CANCEL, EXPAND)
 LISTENING_VALUES = ("listening", "starting voice")  # prefix of a non-text node's Value; the ellipsis varies
@@ -530,6 +533,31 @@ def stop_task() -> None:
     row = _ax_named(rows, STOP_SKYDIVE) if _busy(rows) else None
     if row is not None:
         _ax_press(row[2])  # the only press of "Stop Skydive"; _press_named still refuses it
+
+
+_USAGE_TEXT = re.compile(r"\s*([\w-]+)\s+usage\s*\W*\s*(\d{1,3})\s*%\s*", re.IGNORECASE)
+_usage_unknown: set[str] = set()  # raw texts already logged (debug): one line per unknown shape
+
+
+def parse_usage(value, help=None) -> dict | None:
+    """Skydive's "<Window> usage · N%" (+ help "Resets <when>") -> {"window", "used_pct", "resets"}; None for any
+    other shape. N% is read as used (an assumption from probe v2: 10% early in the week)."""
+    m = _USAGE_TEXT.fullmatch(str(value or ""))
+    if not m:
+        raw = str(value or "")[:80]  # Skydive's UI text, never the user's speech
+        if raw not in _usage_unknown:
+            _usage_unknown.add(raw)
+            debug(lambda: f"skydive: usage text in an unknown shape: {raw!r}")
+        return None
+    resets = re.sub(r"^\s*resets\s+", "", str(help or ""), flags=re.IGNORECASE).strip() or None
+    return {"window": m[1].lower(), "used_pct": min(int(m[2]), 100), "resets": resets}
+
+
+def usage() -> dict | None:
+    """Skydive's usage notice, if its panel shows one: attribute reads only. Never opens Skydive, switches modes or
+    presses anything (that would bill), and never presses "Dismiss usage notice" (NEVER_PRESS)."""
+    row = _ax_named(_ax_rows(), USAGE)
+    return None if row is None else parse_usage(row[1].get("Value"), row[1].get("Help"))
 
 
 def busy() -> bool:

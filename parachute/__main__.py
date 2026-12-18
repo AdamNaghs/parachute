@@ -69,6 +69,8 @@ class Controller:
         self.voice_window = False  # delivery=voice: from our ensure_voice to our mute, Skydive listening is ours
         self.voiced = False  # we turned Skydive's mic on in this session: the guard leaves it, _end turns it off
         self.notice = None  # fixed text for the menu's status line while it applies (VOICE_REPEAT), else None
+        self.usage = None  # Skydive's last usage reading (status["usage"]); main() loads the saved one
+        self.usage_read_at = None  # clock() of the last read: at most one per USAGE_EVERY_S
         self.bad_mode_logged = False
         self.mic_s_session = self.mic_s_outside = 0.0
         self.pool = ThreadPoolExecutor(1)  # prewarm: opens Skydive while Whisper transcribes
@@ -150,7 +152,7 @@ class Controller:
         state = ("stopped" if stopped else "loading" if self.loading else "paused" if self.paused else
                  "busy" if self.active and self.busy_now else "session" if self.active else "idle")
         return {"state": state, "last_error": self.last_error, "last_error_ts": self.last_error_ts,
-                "wake_word": self.wake.word, "loading": self.loading, "notice": self.notice}
+                "wake_word": self.wake.word, "loading": self.loading, "notice": self.notice, "usage": self.usage}
 
     def _listen(self, followup: bool = False) -> str | None:
         """Record and transcribe one utterance. followup (after the bare wake word's chime): only audio from after
@@ -476,8 +478,24 @@ class Controller:
         self.voiced = self.voiced or listening
         self.ledger.log("busy_mic", listening=listening)
 
+    def _read_usage(self) -> None:
+        """Skydive's usage notice, read passively off its panel (sky.usage(): AX reads only). Kept with seen_at;
+        a ledger event only when the numbers change."""
+        self.usage_read_at = self.clock()
+        try:
+            u = self.sky.usage()
+        except Exception:  # a reading is a nicety: never let it disturb the session
+            return
+        if not isinstance(u, dict):  # None: no notice on the panel (or it's hidden): keep the last reading
+            return
+        if self.usage is None or {k: self.usage[k] for k in u} != u:
+            self.ledger.log("usage", **u)
+        self.usage = {**u, "seen_at": round(time.time(), 1)}
+        self.ledger.save_usage(self.usage)
+
     def _end_session(self) -> str:
         sd = self.cfg.skydive
+        self._read_usage()  # the last look before the panel goes
         try:
             # minimize_verified mutes inside end_session; plain minimize doesn't, so mute the mic we turned on
             if self.voiced and sd.end_action == "minimize" and not self.sky.busy():
@@ -530,6 +548,8 @@ class Controller:
                 self.ledger.log("self_mute")
         self.mic_on, self.we_muted = on, False
         busy = (self.active or on) and self.sky.busy()  # skip the AX walk when nothing can be happening
+        if self.active and (self.usage_read_at is None or now - self.usage_read_at >= USAGE_EVERY_S):
+            self._read_usage()  # our session has the panel up: at most once per 30 s
         self.busy_now = busy
         if self.active and (on or busy):  # billed: Skydive working or listening (adopted sessions too)
             self.billed_s += dt
@@ -585,7 +605,7 @@ def _prewarm_wasted(path: str, now: float | None = None) -> dict[str, int]:
 class DryRun:
     """Wraps the skydive module: reads pass through, actions are printed instead of performed."""
 
-    READS = {"is_running", "is_visible", "mic_active", "busy", "state", "reply_on_screen", "last_send"}
+    READS = {"is_running", "is_visible", "mic_active", "busy", "state", "reply_on_screen", "last_send", "usage"}
     RESULTS = {"ensure_typing": True, "ensure_voice": True, "ensure_composer": True, "end_session": "dry-run",
                "clear_draft": 0}
 
@@ -603,6 +623,7 @@ BUSY_DROPPED = "Skydive was busy and couldn't listen; say it again when it's don
 VOICE_REPEAT = "Say your command again after the chime"  # one breath, no keyboard helper: Skydive missed it
 HELPER_PING_S = 0.3  # the delivery-time helper check: short, the user is waiting
 QUIET_BEFORE_SPEAK_S = 0.3  # silence the local VAD must hear before voice mode presses Speak
+USAGE_EVERY_S = 30.0  # read Skydive's usage notice at most this often during our session (plus once at hiding)
 SPEAK_WAIT_CAP_S = 3.0  # ...but never wait longer than this for it (TV, noisy room): Speak anyway
 SOURCE_ONLY = "Typing needs the signed Parachute.app (see README); use --dry-run from source."
 LOCK_WAIT_S = 5.0  # the app: a relaunched Parachute may start before the old one has quit and freed the lock
@@ -714,6 +735,7 @@ def main(argv: list[str] | None = None) -> None:
     ctl = Controller(cfg, mic, spotter, vad, stt, DryRun() if args.dry_run else skydive,
                      Ledger(cfg.log.ledger))
     ctl.paused = overrides.get("paused", False)  # a pause survives a restart
+    ctl.usage = ctl.ledger.load_usage()  # the last reading, with its old seen_at, until Skydive shows a new one
     if cfg.log.debug:
         print("parachute: debug logging on (the log now records what you say)", flush=True)  # as the menu says it
     banner = f"parachute listening for '{cfg.wake.word}'" + (" (dry run)" if args.dry_run else "")
