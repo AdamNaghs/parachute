@@ -61,7 +61,7 @@ def test_a_wrong_size_hash_or_missing_file_is_never_loaded(cache, capsys, tamper
     assert models.check(snap, PINS[WHISPER]["files"]) == ["weights.safetensors"]
     with pytest.raises(models.ModelMismatch) as e:
         models.model_dir(WHISPER, str(hub))
-    assert e.value.menu == "Speech model files don't match; choose Restart Parachute to download them again"
+    assert e.value.menu == "Speech model files don't match: restart to download again"
     assert capsys.readouterr().out == "stt: model check failed (weights.safetensors)\n"  # the name only, no path
     assert models.marked(WHISPER) == ["weights.safetensors"]
 
@@ -200,3 +200,69 @@ def test_the_pins_cover_every_file_the_loaders_open(tmp_path, monkeypatch):
             load(str(folder))
         assert opened and set(opened) <= set(PINS[model]["files"]), (model, opened)
         assert set(opened) == set(PINS[model]["files"])  # and nothing pinned goes unused
+
+
+@pytest.mark.parametrize("flow", ["model_dir", "library_only"])
+def test_the_forced_download_never_writes_through_a_planted_link(cache, tmp_path, monkeypatch, flow):
+    """SEC2b: huggingface_hub's own force_download write path (only its HEAD and Xet transfer are faked: no
+    network) with the snapshot entry, the repo's blob and the shared-store entry each a link to a user file outside
+    the cache. It writes a fresh temp file and os.replace()s it onto each link: every user file stays byte-identical,
+    and the fresh copy passes the check."""
+    from huggingface_hub import file_download, hf_hub_download
+    from huggingface_hub.utils._xet import XetFileData
+
+    hub, snap, _ = cache
+    monkeypatch.setattr(models, "hf_hub_download", hf_hub_download)  # the real one
+    size, sha = PINS[WHISPER]["files"]["weights.safetensors"]
+    xet_hash = "ab" + "c" * 62
+    monkeypatch.setattr(file_download, "_get_metadata_or_catch_error", lambda **kw: (
+        "https://huggingface.invalid/w", sha, REV, size, XetFileData(xet_hash, "/route"), None))
+    monkeypatch.setattr(file_download, "is_xet_available", lambda: True)
+    monkeypatch.setattr(file_download, "xet_get", lambda *, incomplete_path, **kw: incomplete_path.write_bytes(GOOD))
+    monkeypatch.setattr(file_download, "http_get", lambda *a, **kw: pytest.fail("no plain HTTP"))
+    users = {k: tmp_path / "Documents" / f"{k}.txt" for k in ("snapshot", "blob", "store")}
+    users["snapshot"].parent.mkdir()
+    for k, p in users.items():
+        p.write_bytes(f"the user's {k} file".encode())
+    before = {k: p.read_bytes() for k, p in users.items()}
+    repo = snap.parent.parent
+    entry = snap / "weights.safetensors"
+    entry.resolve().unlink()
+    entry.unlink()
+    entry.symlink_to(users["snapshot"])
+    (repo / "blobs" / sha).symlink_to(users["blob"])
+    store = hub / "blobs" / xet_hash[:2] / xet_hash
+    store.parent.mkdir(parents=True)
+    (hub / "blobs" / ".huggingface-shared-blobs").write_text("1\n")
+    store.symlink_to(users["store"])
+    if flow == "model_dir":
+        models._mark(WHISPER, ["weights.safetensors"])
+        assert models.model_dir(WHISPER, str(hub)) == snap  # dropped, force-downloaded, checked
+        assert models.marked(WHISPER) == []
+    else:
+        hf_hub_download(WHISPER, "weights.safetensors", revision=REV, cache_dir=hub, force_download=True)
+    assert {k: p.read_bytes() for k, p in users.items()} == before  # nothing written through any link
+    assert (repo / "blobs" / sha).resolve().read_bytes() == GOOD and not (repo / "blobs" / sha).resolve() \
+        .is_relative_to(tmp_path / "Documents")
+    assert not store.is_symlink() and store.read_bytes() == GOOD  # republished over the planted store link
+    assert (repo / "blobs" / sha).resolve() == store.resolve()
+    if flow == "model_dir":
+        assert entry.resolve().read_bytes() == GOOD
+    else:
+        assert entry.is_symlink() and entry.resolve() == users["snapshot"]  # left alone: never written through
+
+
+def test_a_symlinked_blobs_folder_stops_before_the_forced_download(cache, tmp_path, capsys):
+    """A download writes its temp file in the repo's blobs/ dir and renames it there: if that dir leads out of the
+    cache, nothing is deleted and nothing downloaded; the error shows again and the marker stays."""
+    hub, snap, downloads = cache
+    blobs = snap.parent.parent / "blobs"
+    elsewhere = tmp_path / "Documents"
+    blobs.rename(elsewhere)
+    blobs.symlink_to(elsewhere)
+    models._mark(WHISPER, ["weights.safetensors"])
+    listing = sorted(elsewhere.iterdir())
+    with pytest.raises(models.ModelMismatch):
+        models.model_dir(WHISPER, str(hub))
+    assert downloads == [] and sorted(elsewhere.iterdir()) == listing and models.marked(WHISPER)
+    assert capsys.readouterr().out.startswith("stt: model check failed (weights.safetensors)")

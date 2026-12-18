@@ -14,11 +14,12 @@ from typing import NamedTuple
 
 import objc
 from AppKit import (NSApplication, NSAttributedString, NSBackingStoreBuffered, NSBox, NSBoxCustom, NSButton, NSColor,
-                    NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightMedium, NSFontWeightSemibold,
-                    NSForegroundColorAttributeName, NSImage, NSImageView,
-                    NSMakeRect, NSMutableAttributedString, NSNoTitle, NSSwitch, NSTextAlignmentCenter,
-                    NSTextAlignmentRight, NSTextField, NSView, NSWindow, NSWindowStyleMaskClosable,
-                    NSWindowStyleMaskFullSizeContentView, NSWindowStyleMaskTitled, NSWindowTitleHidden)
+                    NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightMedium,
+                    NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage, NSImageView,
+                    NSMakeRect, NSMutableAttributedString, NSNoTitle, NSNormalWindowLevel, NSSwitch,
+                    NSTextAlignmentCenter, NSTextAlignmentRight, NSTextField, NSView, NSWindow,
+                    NSWindowStyleMaskClosable, NSWindowStyleMaskFullSizeContentView, NSWindowStyleMaskTitled,
+                    NSWindowTitleHidden, NSWorkspace)
 from Foundation import NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer
 
 from parachute import config, keyboard
@@ -35,6 +36,8 @@ LOGIN_ENABLED, LOGIN_APPROVAL = 1, 2  # SMAppServiceStatus (0 not registered, 3 
 CANCELLED = -128  # AppleScript's "User canceled.": the password dialog's Cancel
 POLL_S, OK_PING_S = 3.0, 60.0  # a missing helper is pinged every poll, a working one every minute
 RESUME_S = 600.0  # a relaunch's guide marker counts this long; older, the welcome asks again (e.g. after a crash)
+RESTART_NOTICE_S = 0.9  # the Accessibility row says RESTARTING this long first: the menu's next 1 s tick relaunches
+FLOAT_S = 3.0  # after a relaunch the window floats this long, or until it's key: System Settings is in front
 RELAUNCH_SH = 'sleep 1; exec /usr/bin/open -n "$0"'  # the bundle path arrives as $0, never in this text
 VHID_TEAM, VHID_ID = "G43BCU2T37", "org.pqrs.Karabiner-DriverKit-VirtualHIDDevice"  # Karabiner's driver extension
 APPROVE_NEEDED = "approve the keyboard driver in System Settings; Parachute then finishes the install"
@@ -85,6 +88,8 @@ TITLE = "Welcome to Parachute"
 ROW_TEXT = {"mic": "Hears the wake word. Audio never leaves your Mac.",
             "ax": "Opens Skydive and presses its buttons. Parachute restarts itself once you allow it.",
             "helper": "Lets Parachute type commands you say in one breath. Asks for your admin password."}
+RESTARTING = "Restarting Parachute…"  # the Accessibility row, just before the relaunch
+RELAUNCHED = "Parachute restarted to finish setting up Accessibility."  # under the subtitle, in the reopened window
 
 
 class Row(NamedTuple):
@@ -273,6 +278,9 @@ class Setup:
         # relaunch: the signed app, not a dry run (open -n starts it with no arguments, so live)
         self.can_relaunch, self.relaunch_due, self.restart_hint = relaunch, False, False
         self.guide_marker = config.HOME_CONFIG.parent / "guide-running"  # relaunched with the window open: reopen it
+        self.restarting = None  # step()'s clock time when the row started saying RESTARTING
+        self.relaunched = False  # this process reopened the window a relaunch left open (until it closes)
+        self.clock = time.monotonic
         self.spawn = lambda fn, *args: threading.Thread(target=fn, args=args, daemon=True).start()
 
     def poll(self, now: float) -> None:
@@ -341,8 +349,9 @@ class Setup:
                   "Waiting for approval" if self.waiting and not self.approved else None)
         return [Row("mic", "✓" if mic else "1", "Microphone", None, ROW_TEXT["mic"], "Allowed" if mic else None,
                     None if mic else "Allow…"),
-                Row("ax", "✓" if ax else "2", "Accessibility", None, ROW_TEXT["ax"], "Allowed" if ax else None,
-                    None if ax else "Allow…"),
+                Row("ax", "✓" if ax else "2", "Accessibility", None, ROW_TEXT["ax"],
+                    (RESTARTING if self.restarting is not None and not self.restart_hint else "Allowed") if ax else
+                    None, None if ax else "Allow…"),
                 Row("helper", "✓" if self.helper else "3" if typed else "+", "Keyboard helper",
                     None if typed else "Optional", ROW_TEXT["helper"], helper, None if helper else "Install…",
                     bool(self.team) and self.check_helper and self.job is None),  # as the menu: never in a dry run
@@ -370,10 +379,15 @@ class Setup:
     def show_window(self) -> None:
         """Open the setup window, or bring it to the front (main thread): the first run, a relaunch mid-setup and the
         menu's Finish Setup…"""
-        if self.win is None:
+        fresh = self.win is None
+        if fresh:
             print("setup: showing the setup window", flush=True)
             self.win = self.make_window(self)
-        self.win.show()
+        self.win.show(fresh and self.relaunched)  # the reopened window: over System Settings (present)
+
+    def note(self) -> str | None:
+        """The line under the subtitle: only in the window a relaunch reopened."""
+        return RELAUNCHED if self.relaunched else None
 
     def finish(self, login_on: bool | None) -> None:
         """Done: apply and record the Open at login toggle (None: no toggle), then close. Later only closes."""
@@ -392,7 +406,7 @@ class Setup:
     def closed(self) -> None:
         """The window closed (Later, Done or its close button): the relaunch marker goes too, unless it's for the
         relaunch under way."""
-        self.win = None
+        self.win, self.relaunched = None, False
         if "relaunch" not in self.did:
             self.guide_marker.unlink(missing_ok=True)
 
@@ -429,16 +443,23 @@ class Setup:
             return None
         if self.resuming():
             print("setup: reopening the setup window after the relaunch", flush=True)
+            self.relaunched = True
             return "window"
         return "window" if self.needs() or self.login_question() else None
 
     def step(self) -> str | None:
         """The menu timer's next action, or None: "window" (open it, once) or "relaunch" (Accessibility was just
-        granted: once per process, never during an install)."""
+        granted: once per process, never during an install). The relaunch waits RESTART_NOTICE_S while the row says
+        RESTARTING, so the window doesn't just vanish; closing it meanwhile doesn't stop the relaunch."""
         if self.offer:
             return self.offer
         if self.relaunch_due and "relaunch" not in self.did and self.job is None:
-            return "relaunch"
+            if self.restarting is None:
+                self.restarting = self.clock()
+                if self.win is not None:
+                    self.win.update()  # now, not on the window's next tick
+            elif self.clock() - self.restarting >= RESTART_NOTICE_S:
+                return "relaunch"
         return None
 
     def do(self, action: str) -> None:
@@ -574,6 +595,27 @@ def app_icon() -> NSImage:
     return icon if icon is not None else NSApplication.sharedApplication().applicationIconImage()
 
 
+def present(win, app, workspace, relaunched: bool, after) -> None:
+    """Bring the setup window forward (main thread). macOS 14+ may refuse a background app's activation (cooperative
+    activation), so the window is also ordered front regardless. After a relaunch System Settings is in front: the
+    window floats over it for FLOAT_S (after: (seconds, fn), a one-shot timer), or until it's key
+    (SetupWindow.windowDidBecomeKey_), and the frontmost app is logged once activation had a moment."""
+    if relaunched:
+        win.setLevel_(NSFloatingWindowLevel)  # first: becoming key during the calls below drops it at once
+        after(FLOAT_S, lambda: win.setLevel_(NSNormalWindowLevel))
+    if app.respondsToSelector_("activate"):
+        app.activate()  # macOS 14+
+    else:
+        app.activateIgnoringOtherApps_(True)
+    win.makeKeyAndOrderFront_(None)
+    win.orderFrontRegardless()
+    if relaunched:
+        def frontmost():
+            front = workspace.frontmostApplication()
+            print(f"setup: window shown after relaunch (frontmost: {front and front.bundleIdentifier()})", flush=True)
+        after(0.5, frontmost)
+
+
 def _text(part: str, weight) -> NSAttributedString:
     return NSAttributedString.alloc().initWithString_attributes_(part, {
         NSFontAttributeName: NSFont.systemFontOfSize_weight_(12.5, weight),
@@ -596,6 +638,9 @@ class SetupWindow(NSObject):
         _label(view, subtitle(word), NSMakeRect(30, 146, W - 60, 36), color=secondary, align=NSTextAlignmentCenter,
                wrap=True)
         rows, y = setup.rows(), 196
+        if note := setup.note():
+            _label(view, note, NSMakeRect(30, 188, W - 60, 17), 12, NSFontWeightMedium, align=NSTextAlignmentCenter)
+            y += 24
         _fill(view, NSMakeRect(22, y, W - 44, sum(62 if r.text else 46 for r in rows)), 10,
               NSColor.controlBackgroundColor(), NSColor.separatorColor())
         for i, r in enumerate(rows):
@@ -622,6 +667,8 @@ class SetupWindow(NSObject):
             else:
                 w["status"] = _label(view, "", NSMakeRect(W - 176, y + (h - 17) / 2, 140, 17), 12, NSFontWeightMedium,
                                      align=NSTextAlignmentRight)
+                # RESTARTING is too long beside the row's text: on the title's line instead
+                w["frames"] = (w["status"].frame(), NSMakeRect(W - 236, y + (11 if r.text else 15), 200, 17))
                 w["button"] = self.button(view, NSMakeRect(W - 132, y + (h - 28) / 2, 96, 28),
                                           lambda key=r.key: setup.press(key))
             y += h
@@ -681,7 +728,8 @@ class SetupWindow(NSObject):
                 v.setHidden_(r.badge is None)
             if "button" in w:
                 w["status"].setStringValue_(r.status or "")
-                w["status"].setTextColor_(green if done else secondary)
+                w["status"].setTextColor_(green if done and r.status != RESTARTING else secondary)
+                w["status"].setFrame_(w["frames"][r.status == RESTARTING])
                 w["button"].setHidden_(r.button is None)
                 w["button"].setTitle_(r.button or "")
                 w["button"].setEnabled_(r.enabled)
@@ -691,9 +739,16 @@ class SetupWindow(NSObject):
         self.later.setKeyEquivalent_(keys["later"])
 
     @objc.python_method
-    def show(self):
-        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)  # an accessory app's windows open behind
-        self.win.makeKeyAndOrderFront_(None)
+    def show(self, relaunched=False):
+        present(self.win, NSApplication.sharedApplication(), NSWorkspace.sharedWorkspace(), relaunched, self.after)
+
+    @objc.python_method
+    def after(self, seconds, fn):
+        """fn once, on the main thread, after `seconds` (never a sleep)."""
+        NSTimer.scheduledTimerWithTimeInterval_repeats_block_(seconds, False, lambda timer: self.safely(fn))
+
+    def windowDidBecomeKey_(self, note):
+        self.win.setLevel_(NSNormalWindowLevel)  # clicked into or activated: no longer floats
 
     @objc.python_method
     def close(self):

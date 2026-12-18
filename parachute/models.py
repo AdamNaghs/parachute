@@ -40,7 +40,7 @@ PINS = {
 }
 
 CHUNK = 8 << 20  # sha256 reads 8 MB at a time
-MISMATCH = "Speech model files don't match; choose Restart Parachute to download them again"
+MISMATCH = "Speech model files don't match: restart to download again"
 MARKER = "~/.parachute/model-mismatch.json"  # {model: {"revision": sha, "files": [names]}}: re-download on next start
 
 
@@ -100,23 +100,30 @@ def marked(model: str) -> list[str]:
     return [n for n in PINS[model]["files"] if isinstance(files, list) and n in files]
 
 
-def drop(cache: Path, model: str, name: str) -> None:
-    """Delete one mismatching file of the pinned revision. The snapshot entry's blob goes only if the entry resolves
-    into this repo's own blobs/ dir; then the entry itself (a link is unlinked, never followed). Nothing happens if a
-    directory on the way is a symlink; no directory is ever removed."""
+def drop(cache: Path, model: str, name: str) -> bool:
+    """Delete one mismatching file of the pinned revision, before its forced download. The snapshot entry's blob
+    goes only if the entry resolves into this repo's own blobs/ dir; then the entry itself (a link is unlinked, never
+    followed). Links in the repo's blobs/ that point out of the cache are unlinked too (the links, not their
+    targets): the cache never makes them. No directory is ever removed.
+    False, deleting nothing, if the repo dir, its blobs/ or snapshots/ dirs or the snapshot dir is a symlink or not a
+    directory: a download would then write where it leads, so the caller mustn't download."""
     repo = cache / f"models--{model.replace('/', '--')}"
-    snap = repo / "snapshots" / PINS[model]["revision"]
-    if any(d.is_symlink() or not d.is_dir() for d in (repo, repo / "snapshots", snap)):
-        return
+    blobs, snap = repo / "blobs", repo / "snapshots" / PINS[model]["revision"]
+    if any(d.is_symlink() or (d.exists() and not d.is_dir()) for d in (repo, blobs, repo / "snapshots", snap)):
+        return False
+    root = Path(os.path.realpath(cache))
+    for link in (p for p in (blobs.iterdir() if blobs.is_dir() else ()) if p.is_symlink()):
+        if not Path(os.path.realpath(link)).is_relative_to(root):
+            link.unlink()
     entry = snap / name
     if entry.is_symlink():
-        blobs, target = repo / "blobs", Path(os.path.realpath(entry))
-        if (not blobs.is_symlink() and blobs.is_dir() and target.parent == Path(os.path.realpath(blobs))
-                and target.is_file()):
+        target = Path(os.path.realpath(entry))
+        if blobs.is_dir() and target.parent == Path(os.path.realpath(blobs)) and target.is_file():
             target.unlink()
-    elif not entry.is_file():
-        return  # missing, or a directory
-    entry.unlink()
+        entry.unlink()
+    elif entry.is_file():
+        entry.unlink()
+    return True
 
 
 def cached(model: str, cache_dir: str | None = None) -> bool:
@@ -135,8 +142,9 @@ def model_dir(model: str, cache_dir: str | None = None) -> Path:
     (it checks only the size). force_download replaces the repo's blob entry (os.replace, never through the link)
     and republishes the verified download to that store."""
     pin, cache, again = PINS[model], Path(cache_dir or constants.HF_HUB_CACHE), marked(model)
-    for name in again:
-        drop(cache, model, name)
+    if not all([drop(cache, model, name) for name in again]):  # every one, not up to the first unsafe
+        print(f"stt: model check failed ({', '.join(again)}): a cache folder is a symlink", flush=True)
+        raise ModelMismatch(MISMATCH)  # no forced download into a folder that leads elsewhere; marker kept
     paths = [Path(hf_hub_download(model, n, revision=pin["revision"], cache_dir=cache, force_download=n in again))
              for n in pin["files"]]
     folder = paths[0].parent  # snapshots/<revision>: the pinned names have no folders
