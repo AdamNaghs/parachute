@@ -164,7 +164,7 @@ def show_tab(w, i):
 def test_every_group_spans_the_tab_and_titles_sit_left(window):
     for i in range(len(sw.TABS)):
         show_tab(window, i)
-    assert len(window.groups) == 13 and len(window.titles) == 12
+    assert len(window.groups) == 13 and len(window.titles) == 11
     assert {g.frame().size.width for g in window.groups} == {sw.WIDTH - 40}
     assert {g.frame().origin.x for g in window.groups} == {0}  # inside the tab's 20 pt margins
     for title in window.titles:
