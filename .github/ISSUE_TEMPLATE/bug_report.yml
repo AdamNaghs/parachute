@@ -1,0 +1,63 @@
+name: Bug report
+description: Something in Parachute doesn't work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. Please keep private things out: Parachute's log and ledger contain the text of your commands, so paste only the lines that matter and remove anything you wouldn't post publicly. For a security problem, use private reporting instead (see docs/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did or said, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: e.g. 15.2
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Parachute version
+      placeholder: e.g. 0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: model
+    attributes:
+      label: Speech model
+      options:
+        - Parakeet v3 (default)
+        - Whisper large-v3-turbo
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How commands reach Skydive
+      options:
+        - Voice (default)
+        - Typed
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: helper
+    attributes:
+      label: Keyboard helper installed?
+      options:
+        - "Yes"
+        - "No"
+        - Not sure
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines (optional)
+      description: The few lines from ~/.parachute/parachute.log around the problem, with anything private removed.
+      render: text
