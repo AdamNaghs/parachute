@@ -1,4 +1,4 @@
-"""The Settings window's pure parts only: TABS, values() and helpers. Never build an NSWindow or any view here."""
+"""The Settings window: TABS, values() and helpers, then its layout, built offscreen and never shown."""
 import json
 from types import SimpleNamespace
 
@@ -56,7 +56,7 @@ def test_every_setting_control_writes_a_whitelisted_key_with_the_values_it_offer
 
 def test_values_for_the_defaults(tmp_path):
     v = sw.values(Config(), {"state": "idle"}, fake_setup(), report(tmp_path))
-    assert v["disabled"] == {"uninstall"}
+    assert (v["disabled"], v["helper_button"]) == (set(), "install")
     assert {k: v[k] for k in ("login", "paused", "skydive.delivery", "stt.model", "stt.language", "stt.app_vocab",
                               "skydive.mic_while_busy", "skydive.busy_wake", "skydive.prewarm", "guard.enabled",
                               "log.debug", "capture.end_silence_s", "capture.followup_wait_s",
@@ -81,7 +81,7 @@ def test_values_follow_the_settings_and_grey_out_what_doesnt_apply(tmp_path):
     assert v["capture.end_silence_s"] == -1 and v["login"] is False
     assert v["stt.language"] == 1
     assert v["language_note"] == "Parakeet picks the language by itself (English and 24 European languages)"
-    assert v["disabled"] == {"login", "stt.language", "skydive.busy_wake", "skydive.delivery=text", "install"}
+    assert v["disabled"] == {"login", "stt.language", "skydive.busy_wake", "skydive.delivery=text"}
     assert v["delivery_note"].startswith("Say “Hey mac”") and v["helper"] == "Installed"
 
 
@@ -96,14 +96,16 @@ def test_keyboard_helper_status(state, text):
     assert sw.helper_status(fake_setup(**{"helper": False, **state})) == text
 
 
-def test_install_and_uninstall_buttons_follow_the_helper(tmp_path):
-    rep = report(tmp_path)
-    assert {"install", "uninstall"} & sw.values(Config(), {"state": "idle"}, fake_setup(helper=False), rep)[
-        "disabled"] == {"uninstall"}
-    assert {"install", "uninstall"} & sw.values(Config(), {"state": "idle"}, fake_setup(helper=True), rep)[
-        "disabled"] == {"install"}
-    assert {"install", "uninstall"} <= sw.values(Config(), {"state": "idle"}, fake_setup(job="install"), rep)[
-        "disabled"]
+@pytest.mark.parametrize("shown, button", [
+    ({"install": "Install keyboard helper…", "uninstall": None}, "install"),
+    ({"install": "Finish installing keyboard helper…", "uninstall": None}, "install"),
+    ({"install": None, "uninstall": "Uninstall keyboard helper…"}, "uninstall"),
+    ({"install": None, "uninstall": None, "unsigned": "Install needs a signed build"}, None),
+    ({"install": None, "uninstall": None, "installing": "Installing keyboard helper…"}, None),
+    ({"install": "Install keyboard helper…", "uninstall": None, "uninstalling": "Uninstalling…"}, None),
+])
+def test_the_keyboard_helper_row_shows_only_the_button_setup_offers(shown, button):
+    assert sw.helper_button(shown) == button
 
 
 def test_this_week_bars_come_from_the_ledger_on_one_scale(tmp_path):
@@ -136,3 +138,74 @@ def test_the_selected_model_card_follows_the_effective_config(tmp_path):
         cfg = Config()
         cfg.stt.model = model
         assert sw.values(cfg, {"state": "idle"}, fake_setup(), report(tmp_path))["stt.model"] == i
+
+
+# ---- the layout: the real window, built offscreen (never ordered front) ----
+
+@pytest.fixture
+def window(tmp_path):
+    from AppKit import NSApplication
+    NSApplication.sharedApplication()
+    cfg = Config()
+    cfg.log.ledger = str(tmp_path / "ledger.jsonl")  # never the user's ledger
+    ctl = SimpleNamespace(cfg=cfg, status=lambda: {"state": "idle"}, stt=SimpleNamespace(supports_language=False),
+                          restart=lambda: None)
+    w = sw._Window(ctl, fake_setup(helper=True), str(tmp_path / "config.toml"), lambda: None)
+    w.sync(sw.TEXTS)
+    assert not w.window.isVisible()
+    return w
+
+
+def show_tab(w, i):
+    w.window.contentViewController().setSelectedTabViewItemIndex_(i)
+    w.window.contentView().superview().layoutSubtreeIfNeeded()
+
+
+def test_every_group_spans_the_tab_and_titles_sit_left(window):
+    for i in range(len(sw.TABS)):
+        show_tab(window, i)
+    assert len(window.groups) == 13 and len(window.titles) == 11
+    assert {g.frame().size.width for g in window.groups} == {sw.WIDTH - 40}
+    assert {g.frame().origin.x for g in window.groups} == {0}  # inside the tab's 20 pt margins
+    for title in window.titles:
+        assert title.alignment() in (0, 4)  # NSTextAlignmentLeft, NSTextAlignmentNatural
+        edge = title.alignmentRectForFrame_(title.frame())  # a label's frame has 2 pt of padding each side
+        assert (edge.origin.x, edge.size.width) == (0, sw.WIDTH - 40)
+
+
+def test_each_tab_sizes_the_window_to_fit_all_of_it(window):
+    heights = []
+    for i, view in enumerate(window.views):
+        show_tab(window, i)
+        fit, content = view.fittingSize(), view.subviews()[0].fittingSize()  # the tab, and its stack of groups
+        assert fit.height >= content.height + 40 and fit.width == sw.WIDTH
+        assert tuple(window.window.contentView().frame().size) == tuple(fit)  # nothing under the toolbar
+        heights.append(fit.height)
+    assert len(set(heights)) > 1  # each tab its own height
+
+
+def test_notes_wrap_without_truncation(window):
+    for i in range(len(sw.TABS)):
+        show_tab(window, i)
+    lines = {}
+    for note in window.notes:
+        if note.isHiddenOrHasHiddenAncestor() or not note.stringValue():
+            continue
+        width, height = note.frame().size
+        needed = note.cell().cellSizeForBounds_(((0, 0), (width, 10_000))).height
+        assert height >= needed - 0.5, note.stringValue()
+        lines[note.stringValue()] = round(height / note.font().boundingRectForFont().size.height)
+    assert lines["Say the wake word, then one of these, to stop Skydive."] >= 2
+    assert lines["Parakeet picks the language by itself (English and 24 European languages)"] == 1
+
+
+def test_the_helper_row_and_reset_in_advanced(window):
+    show_tab(window, 4)
+    c = window.controls
+    assert c["helper"].stringValue() == "Keyboard helper — Installed"
+    assert (c["install"].isHidden(), c["uninstall"].isHidden()) == (True, False)
+    window.setup.job = "uninstall"
+    window.sync()
+    assert c["install"].isHidden() and c["uninstall"].isHidden()
+    reset = c["reset"]
+    assert reset.superview() not in window.groups and reset.window() is window.window

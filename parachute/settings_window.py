@@ -1,23 +1,25 @@
 """Parachute's Settings window (⌘,): General, Wake Word, Speech, Skydive and Advanced tabs over the settings.json
 whitelist. Every control applies live, through the same functions the menu uses. OWNER: task G2.
-TABS, values() and the helpers above the glue are pure and tested; the window is built once, on the main thread,
-and never in tests."""
+TABS, values() and the helpers above the glue are pure and tested; the window is built once, on the main thread
+(the layout tests build it offscreen and never show it)."""
 import re
 import subprocess
 import time
 from pathlib import Path
 
-from AppKit import (NSApplication, NSBox, NSBoxCustom, NSButton, NSColor, NSFont, NSImage, NSLayoutAttributeLeading,
-                    NSLayoutAttributeWidth, NSLevelIndicator, NSLevelIndicatorStyleContinuousCapacity, NSMakeRect,
-                    NSMenu, NSMenuItem, NSNoTitle, NSPopUpButton, NSSegmentedControl, NSStackView, NSSwitch,
-                    NSTabViewController, NSTabViewControllerTabStyleToolbar, NSTabViewItem, NSTextField,
-                    NSTokenField, NSView, NSViewController, NSWindow, NSWindowStyleMaskClosable,
-                    NSWindowStyleMaskTitled, NSWindowToolbarStylePreference)
+import objc
+from AppKit import (NSApplication, NSBox, NSBoxCustom, NSBoxSeparator, NSButton, NSColor, NSFont, NSImage,
+                    NSLayoutAttributeLeading, NSLayoutAttributeTop, NSLevelIndicator,
+                    NSLevelIndicatorStyleContinuousCapacity, NSMakeRect, NSMenu, NSMenuItem, NSNoTitle, NSPopUpButton,
+                    NSSegmentedControl, NSStackView, NSSwitch, NSTabViewController, NSTabViewControllerTabStyleToolbar,
+                    NSTabViewItem, NSTextField, NSTokenField, NSView, NSViewController, NSWindow,
+                    NSWindowStyleMaskClosable, NSWindowStyleMaskTitled, NSWindowToolbarStylePreference)
 
 from parachute import config, menubar, settings
 from parachute.setup import LOGIN_ENABLED
 
 WIDTH = 520
+GROUP, ROW = WIDTH - 40, 40  # a group's width (20 pt margins), a one-line row's height
 OPTIONS = {  # popup and segment choices: (setting value, label)
     "skydive.delivery": (("voice", "Voice"), ("text", "Typed")),
     "stt.language": (("en", "English"), ("", "Automatic")),
@@ -31,8 +33,9 @@ RESET = ("Reset all settings?", "Parachute forgets every change made in Settings
 RESET_RESTART = ("Restart Parachute?", "The wake word and speech model from config.toml take effect after a restart.")
 BARS = (("Saved", "saved_min", "green"), ("Billed", "billed_min", "orange"), ("Commands", "commands", "blue"))
 
-# (tab, SF Symbol or None for Parachute's icon, groups); a group is (title, rows); a row is (kind, key, label, note).
-# "buttons" rows: key is ((button key, title), ...) and the note sits on the left.
+# (tab, SF Symbol or None for Parachute's icon, groups); a group is (title or None, rows); a row is (kind, key, label,
+# note). "buttons", "helper" and "plain" rows: key is ((button key, title), ...). "helper" shows only the button
+# setup offers; "models" and "plain" rows aren't drawn in a group: the cards are their own, the button stands alone.
 TABS = (
     ("General", "gearshape", (
         ("Startup", (("switch", "login", "Open Parachute when you log in", None),
@@ -47,8 +50,8 @@ TABS = (
                        ("tokens", "wake.aliases", "Also accept", None),
                        ("buttons", (("save_wake", "Save and Restart"),), None,
                         "Takes effect after Parachute restarts."))),
-        ("Stop phrases", (("tokens", "wake.stop_phrases", "Stop phrases",
-                           "Say the wake word, then one of these, to stop Skydive."),)),
+        (None, (("tokens", "wake.stop_phrases", "Stop phrases",
+                 "Say the wake word, then one of these, to stop Skydive."),)),
         ("Timing", (("popup", "capture.followup_wait_s", "Wait for a command after the wake word", None),
                     ("popup", "capture.end_silence_s", "Pause that ends a command", None))),
     )),
@@ -69,11 +72,10 @@ TABS = (
                      ("switch", "guard.enabled", "Mute Skydive if it listens on its own", None))),
     )),
     ("Advanced", "slider.horizontal.3", (
-        ("Keyboard helper", (("label", "helper", "Keyboard helper", None),
-                             ("buttons", (("install", "Install…"), ("uninstall", "Uninstall…")), None, None))),
+        (None, (("helper", (("install", "Install…"), ("uninstall", "Uninstall…")), "Keyboard helper", None),)),
         ("Logging", (("switch", "log.debug", menubar.DEBUG_LABEL, None),
                      ("buttons", (("show_log", "Show Log"), ("edit_config", "Edit config.toml…")), None, None))),
-        ("Reset", (("buttons", (("reset", "Reset all settings…"),), None, None),)),
+        (None, (("plain", (("reset", "Reset all settings…"),), None, None),)),
     )),
 )
 TEXTS = ("wake.word", "wake.aliases", "wake.stop_phrases", "stt.initial_prompt")  # synced only when shown or saved
@@ -118,6 +120,13 @@ def helper_status(setup) -> str:
     return "Not installed" if setup.team else "Not installed (needs a signed build)"
 
 
+def helper_button(shown: dict) -> str | None:
+    """Advanced's Keyboard helper row: the one button setup.view() offers, none while it installs or uninstalls."""
+    if shown.get("installing") or shown.get("uninstalling"):
+        return None
+    return "install" if shown["install"] else "uninstall" if shown["uninstall"] else None
+
+
 def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True) -> dict:
     """Control key -> what it shows: a bool (switch), an option index (popup, segment, models; -1 for a config.toml
     value the window doesn't offer), a str or list (text, tokens, label, note), the bars; "disabled": greyed out."""
@@ -139,14 +148,14 @@ def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True) 
             "language_note": "" if supports_language else (menubar.MODELS.get(cfg.stt.model, {}).get("language") or ""),
             "week": week_bars(rep),
             "helper": helper_status(setup),
+            "helper_button": helper_button(shown),
             "disabled": {key for key, off in (
                 ("login", setup.login is None), ("stt.language", not supports_language),
                 ("skydive.busy_wake", cfg.skydive.mic_while_busy == "on"),  # mic on: there's no wake word to handle
-                ("skydive.delivery=text", not menubar.typed_item(setup)[1]),
-                ("install", shown["install"] is None), ("uninstall", shown["uninstall"] is None)) if off}}
+                ("skydive.delivery=text", not menubar.typed_item(setup)[1])) if off}}
 
 
-# ---- AppKit glue: main thread only, never in tests ----
+# ---- AppKit glue: main thread only; tests build it offscreen, never on screen ----
 
 def install_edit_menu(app) -> None:
     """An accessory app shows no menu bar, but its main menu still gives the Settings fields ⌘X/⌘C/⌘V/⌘Z/⌘A, and ⌘W."""
@@ -161,22 +170,23 @@ def install_edit_menu(app) -> None:
     app.setMainMenu_(main)
 
 
-def _label(text: str, size: float = 13.0, colour=None, wrap: bool = False):
+def _label(text: str, size: float = 13.0, colour=None, wrap: float = 0):
+    """A label; wrap: the width it wraps at, so its height counts every line."""
     field = NSTextField.wrappingLabelWithString_(text) if wrap else NSTextField.labelWithString_(text)
     field.setFont_(NSFont.systemFontOfSize_(size))
     if colour:
         field.setTextColor_(colour())
     if wrap:
-        field.setPreferredMaxLayoutWidth_(WIDTH - 100)
+        field.setPreferredMaxLayoutWidth_(wrap)
     return field
 
 
-def _stack(views, vertical: bool, spacing: float = 8.0):
+def _stack(views, vertical: bool, spacing: float = 8.0, align=None):
     stack = NSStackView.stackViewWithViews_(views)
     stack.setOrientation_(int(vertical))
     stack.setSpacing_(spacing)
-    if vertical:
-        stack.setAlignment_(NSLayoutAttributeWidth)  # rows stretch to the group's width
+    if align is not None:
+        stack.setAlignment_(align)
     return stack
 
 
@@ -192,20 +202,38 @@ def _pin(child, parent, inset: float, bottom: bool = True) -> None:
     end(child.bottomAnchor(), inset).setActive_(True)
 
 
-def _box(view):
-    box = NSBox.alloc().init()
-    box.setBoxType_(NSBoxCustom)
-    box.setTitlePosition_(NSNoTitle)
-    box.setCornerRadius_(8)
-    box.setFillColor_(NSColor.controlBackgroundColor())
-    box.setBorderColor_(NSColor.separatorColor())
-    _pin(view, box.contentView(), 12)
-    return box
-
-
 def _width(view, points: float):
     view.widthAnchor().constraintEqualToConstant_(points).setActive_(True)
     return view
+
+
+def _box(view, width: float, inset: float):
+    """A System Settings group: a rounded fill that follows light and dark, no outline."""
+    box = NSBox.alloc().init()
+    box.setBoxType_(NSBoxCustom)
+    box.setTitlePosition_(NSNoTitle)
+    box.setBorderWidth_(0)
+    box.setCornerRadius_(10)
+    box.setFillColor_(NSColor.quaternarySystemFillColor())
+    box.setContentViewMargins_((0, 0))
+    _pin(view, box.contentView(), inset, bottom=False)
+    return _width(box, width)
+
+
+def _line(views, spacing: float = 12.0):
+    """A row of a group: full width, at least ROW tall, 12 pt in from the group's edges, its views centred."""
+    row = _width(_stack(views, False, spacing), GROUP)
+    row.setEdgeInsets_((8, 12, 8, 12))
+    row.heightAnchor().constraintGreaterThanOrEqualToConstant_(ROW).setActive_(True)
+    for view in views:  # the stack alone lets a two-line label touch the separators
+        row.heightAnchor().constraintGreaterThanOrEqualToAnchor_constant_(view.heightAnchor(), 16).setActive_(True)
+    return row
+
+
+def _separator():
+    line = NSBox.alloc().init()
+    line.setBoxType_(NSBoxSeparator)
+    return _width(line, GROUP - 24)  # centred in the group: inset 12 pt on each side
 
 
 def _symbol(name):
@@ -217,33 +245,48 @@ def _symbol(name):
     return NSImage.imageWithSystemSymbolName_accessibilityDescription_(name, None)
 
 
+def _fit(window, size) -> None:
+    """The window to one tab's size, its top edge where it was (animated only when it's on screen)."""
+    old = window.frame()
+    new = window.frameRectForContentRect_(((old.origin.x, 0), size))
+    new.origin.y = old.origin.y + old.size.height - new.size.height
+    window.setFrame_display_animate_(new, True, window.isVisible())
+
+
+class _Tabs(NSTabViewController):
+    def tabView_didSelectTabViewItem_(self, view, item):
+        objc.super(_Tabs, self).tabView_didSelectTabViewItem_(view, item)
+        if self.view().window():
+            _fit(self.view().window(), item.viewController().preferredContentSize())
+
+
 class _Window:
     def __init__(self, ctl, setup, config_path, restart):
         self.ctl, self.setup, self.config_path, self.restart = ctl, setup, config_path, restart
         self.controls, self.stats = {}, menubar.Stats(ctl.cfg.log.ledger)
+        self.titles, self.groups, self.notes, self.above = [], [], [], {}  # above: a row's separator
         self.target = menubar._Target.alloc().init()
         self.target.actions = []
-        tabs = NSTabViewController.alloc().init()
+        tabs = _Tabs.alloc().init()
         tabs.setTabStyle_(NSTabViewControllerTabStyleToolbar)
-        views = []
+        self.views = []
         for title, symbol, groups in TABS:
             vc = NSViewController.alloc().init()
             vc.setTitle_(title)
             vc.setView_(self._tab(groups))
-            views.append(vc.view())
+            self.views.append(vc.view())
             item = NSTabViewItem.tabViewItemWithViewController_(vc)
             item.setLabel_(title)
             item.setImage_(_symbol(symbol))
             tabs.addTabViewItem_(item)
         self.sync(TEXTS)  # the notes' text first: their height counts
-        height = max(v.fittingSize().height for v in views)  # one size for every tab: no jumping between them
-        for v in views:
-            v.setFrameSize_((WIDTH, height))
+        for item, v in zip(tabs.tabViewItems(), self.views):  # each tab its own height, like System Settings
+            item.viewController().setPreferredContentSize_(v.fittingSize())
         self.window = NSWindow.windowWithContentViewController_(tabs)
         self.window.setStyleMask_(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
         self.window.setToolbarStyle_(NSWindowToolbarStylePreference)
         self.window.setReleasedWhenClosed_(False)
-        self.window.setContentSize_((WIDTH, height))
+        _fit(self.window, self.views[0].fittingSize())
         self.window.center()
 
     # building
@@ -256,38 +299,61 @@ class _Window:
         return control
 
     def _tab(self, groups):
-        parts = []
+        parts, gaps = [], []  # gaps: (view, space after it)
         for title, group in groups:
-            parts.append(_label(title, 11, NSColor.secondaryLabelColor))
-            parts.append(_box(_stack([self._row(*row) for row in group], True, 10)))
-        stack = _stack(parts, True, 6)
-        for box in parts[1::2][:-1]:
-            stack.setCustomSpacing_afterView_(16, box)
+            if title:
+                heading = _width(_label(title, 12, NSColor.secondaryLabelColor), GROUP)
+                self.titles.append(heading)
+                parts.append(heading)
+                gaps.append((heading, 6))
+            rows = [self._row(*row) for row in group]
+            if group[0][0] in ("models", "plain"):
+                body = rows[0]
+            else:
+                lines = [rows[0]]
+                for (_, key, _, _), row in zip(group[1:], rows[1:]):
+                    self.above[key] = line = _separator()
+                    lines += [line, row]
+                body = _box(_stack(lines, True, 0), GROUP, 0)
+            if group[0][0] != "plain":
+                self.groups.append(body)
+            parts.append(body)
+            gaps.append((body, 18))
+        stack = _stack(parts, True, 0, NSLayoutAttributeLeading)
+        for view, space in gaps:
+            stack.setCustomSpacing_afterView_(space, view)
         root = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, 100))
-        _pin(_width(stack, WIDTH - 40), root, 20, bottom=False)
+        _pin(_width(stack, GROUP), root, 20)
         return root
 
+    def _buttons(self, keys):
+        for k, title in keys:
+            self.controls[k] = self._bind(NSButton.buttonWithTitle_target_action_(title, None, None),
+                                          lambda k=k: self._button(k))
+        return _stack([self.controls[k] for k, _ in keys], False)
+
     def _row(self, kind, key, label, note):
-        if kind == "note":
-            self.controls[key] = control = _label("", 11, NSColor.secondaryLabelColor, wrap=True)
-            return control
-        if kind == "bars":
-            return self._bars(key)
+        if kind == "plain":
+            return self._buttons(key)
         if kind == "models":
             return self._models(key)
-        if kind == "buttons":
-            for k, title in key:
-                self.controls[k] = self._bind(NSButton.buttonWithTitle_target_action_(title, None, None),
-                                              lambda k=k: self._button(k))
-            left, control = _label(note or "", 11, NSColor.secondaryLabelColor, wrap=bool(note)), \
-                _stack([self.controls[k] for k, _ in key], False)
-        else:
-            control = self._control(kind, key)
-            texts = [_label(label)] + ([_label(note, 11, NSColor.secondaryLabelColor, wrap=True)] if note else [])
-            left = _stack(texts, True, 2)
-            left.setAlignment_(NSLayoutAttributeLeading)
-        left.setContentHuggingPriority_forOrientation_(1, 0)  # the label takes the slack: controls sit on the right
-        return _stack([left, control], False, 12)
+        if kind == "bars":
+            return _line([self._bars(key)])
+        if kind == "note":
+            self.controls[key] = control = _label("", 11, NSColor.secondaryLabelColor, GROUP - 24)
+            self.notes.append(control)
+            return _line([control])
+        control = self._buttons(key) if kind in ("buttons", "helper") else self._control(kind, key)
+        wrap = GROUP - 36 - control.fittingSize().width  # what the control leaves: the notes wrap to fit it
+        texts = [_label(label or "", wrap=wrap)] if label or not note else []
+        if note:
+            texts.append(_label(note, 11, NSColor.secondaryLabelColor, wrap))
+            self.notes.append(texts[-1])
+        if kind == "helper":
+            self.controls["helper"] = texts[0]  # "Keyboard helper — <status>"
+        left = _stack(texts, True, 2, NSLayoutAttributeLeading)
+        left.setHuggingPriority_forOrientation_(1, 0)  # the label takes the slack: controls sit on the right edge
+        return _line([left, control])
 
     def _control(self, kind, key):
         if kind == "switch":
@@ -301,13 +367,12 @@ class _Window:
             c = NSSegmentedControl.segmentedControlWithLabels_trackingMode_target_action_(
                 [label for _, label in OPTIONS[key]], 0, None, None)
             self._bind(c, lambda: self._choose(key, c.selectedSegment()))
-        elif kind == "label":
-            c = _label("", colour=NSColor.secondaryLabelColor)
         else:  # text, tokens: saved when editing ends (the wake word only by Save and Restart)
             c = _width(NSTextField.textFieldWithString_("") if kind == "text" else NSTokenField.alloc().init(),
-                       180 if kind == "text" else 260)
+                       180 if kind == "text" else 240)
             c.cell().setSendsActionOnEndEditing_(True)
             self._bind(c, lambda: self._text(key))
+        c.setContentHuggingPriority_forOrientation_(751, 0)
         self.controls[key] = c
         return c
 
@@ -321,24 +386,25 @@ class _Window:
             text = _width(_label("", 12), 60)
             rows.append((bar, text))
         self.controls[key] = rows
-        return _stack([_stack([_width(_label(label, 12), 70), bar, text], False) for (label, _, _), (bar, text)
-                       in zip(BARS, rows)], True, 6)
+        return _stack([_width(_stack([_width(_label(label, 12), 70), bar, text], False), GROUP - 24)
+                       for (label, _, _), (bar, text) in zip(BARS, rows)], True, 6)
 
     def _models(self, key):
-        cards = []
+        cards, width = [], (GROUP - 10) / 2  # two cards side by side, 10 pt apart
         for model, texts in menubar.MODELS.items():
             radio = NSButton.radioButtonWithTitle_target_action_(texts["card"], None, None)
             radio.setFont_(NSFont.boldSystemFontOfSize_(13))
             self._bind(radio, lambda m=model: (menubar.set_model(self.ctl, m, self.restart), self.sync()))
             top = _stack([radio] + ([_label(texts["badge"], 10, NSColor.systemBlueColor)] if texts["badge"] else []),
                          False, 6)
-            line = _label(texts["line"], 11, NSColor.secondaryLabelColor, wrap=True)
-            line.setPreferredMaxLayoutWidth_(WIDTH / 2 - 60)  # half the row: two cards side by side
-            cards.append((radio, _box(_stack([top, line, _label(" · ".join(texts["chips"]), 11,
-                                                                NSColor.tertiaryLabelColor)], True, 3))))
+            body = _stack([top, _label(texts["line"], 11, NSColor.secondaryLabelColor, width - 24),
+                           _label(" · ".join(texts["chips"]), 11, NSColor.tertiaryLabelColor)],
+                          True, 4, NSLayoutAttributeLeading)
+            cards.append((radio, _box(body, width, 12)))
         self.controls[key] = [radio for radio, _ in cards]
-        row = _stack([box for _, box in cards], False, 10)
-        row.setDistribution_(1)  # NSStackViewDistributionFillEqually: two equal cards
+        boxes = [box for _, box in cards]
+        row = _width(_stack(boxes, False, 10, NSLayoutAttributeTop), GROUP)
+        boxes[1].heightAnchor().constraintEqualToAnchor_(boxes[0].heightAnchor()).setActive_(True)  # equal cards
         return row
 
     # actions (each runs under menubar._run, then the window re-syncs)
@@ -402,10 +468,12 @@ class _Window:
         v = values(self.ctl.cfg, self.ctl.status(), self.setup, self.stats.get(time.time()),
                    self.ctl.stt.supports_language)
         off = v.pop("disabled")
-        for kind, key, _, _ in rows():
-            if kind == "buttons":
+        for kind, key, label, _ in rows():
+            if kind in ("buttons", "helper", "plain"):
                 for k, _ in key:
-                    self.controls[k].setEnabled_(k not in off)
+                    self.controls[k].setHidden_(kind == "helper" and k != v["helper_button"])
+                if kind == "helper":
+                    self.controls["helper"].setStringValue_(f"{label} — {v['helper']}")
                 continue
             c, value = self.controls[key], v[key]
             if kind == "switch":
@@ -418,9 +486,10 @@ class _Window:
             elif kind == "models":
                 for i, radio in enumerate(c):
                     radio.setState_(int(i == value))
-            elif kind in ("label", "note"):
+            elif kind == "note":
                 c.setStringValue_(value)
-                c.setHidden_(not value)
+                c.superview().setHidden_(not value)  # the row, and the separator above it
+                self.above[key].setHidden_(not value)
             elif kind == "bars":
                 for (bar, text), (_, fraction, shown, _) in zip(c, value):
                     bar.setDoubleValue_(fraction)
