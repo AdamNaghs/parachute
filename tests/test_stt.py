@@ -18,7 +18,8 @@ CLIPS = ROOT / "testdata/clips/stt"
 
 
 REAL_MODEL_TESTS = {"test_transcribes_command", "test_parakeet_no_longer_loops_on_the_wake_word",
-                    "test_parakeet_live_stream_on_a_clip"}
+                    "test_parakeet_live_stream_on_a_clip",
+                    "test_parakeet_invents_no_app_names_from_babble_before_the_wake_word"}
 
 
 @pytest.fixture(autouse=True)
@@ -332,7 +333,7 @@ def test_parakeet_no_longer_loops_on_the_wake_word(tmp_path):
     wake_words = re.compile(r"\b(computah|computer|compute ah|compute|komputah|computa)\b", re.I)
     t._prompt()
     t._decoding = DecodingConfig(decoding=Beam(booster=boost.lift(boost.prebind(str.lower, boost.words(
-        dict.fromkeys(stt.boost_words(t.prompt, t.aliases), stt.BOOST))), t._parakeet.vocabulary)))
+        dict.fromkeys(stt.boost_words(t.prompt, t.aliases), 4.0))), t._parakeet.vocabulary)))  # L1's BOOST
     assert len(wake_words.findall(t.transcribe(audio))) >= 4  # the loop, reproduced
     t._decoding = None  # the app's own
     text = t.transcribe(audio)
@@ -490,3 +491,50 @@ def test_parakeet_live_stream_on_a_clip():
     assert wait_until(lambda: len(texts) >= len(audio) // 8000, timeout=30)
     live.close()
     assert "safari" in texts[-1].lower() and t.transcribe(audio) == before
+
+
+@pytest.mark.skipif(not _parakeet_cached(), reason="Parakeet model not downloaded")
+def test_parakeet_invents_no_app_names_from_babble_before_the_wake_word(tmp_path):
+    """L1b, offline on the real model: 1-1.5 s of speech-like babble (3 reversed sentences, overlapped), then
+    "Computah". The VAD calls babble speech, so the 2 s lookback keeps it; at BOOST 4.0 Parakeet bought app names from
+    it ("Slack brave computer.", rejected: no wake word first); at the app's BOOST it decodes none."""
+    import re
+
+    import parachute.stt as stt
+    from parachute.config import Wake
+    from parachute.wake import parse_command
+
+    def say(voice, text, stem):
+        subprocess.run([ROOT / "scripts/make_clips.sh", tmp_path, voice, text, stem], check=True,
+                       stdout=subprocess.DEVNULL)
+        with wave.open(str(tmp_path / f"{stem}.wav")) as f:
+            return np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
+    sam, dan = "Samantha (English (US))", "Daniel (English (UK))"
+    wake = say(sam, "Computah", "wake")
+    srcs = [say(sam, "We should meet again next week to talk about the budget", "a"),
+            say(sam, "Can you send me the report before lunch tomorrow", "b"),
+            say(dan, "The train was late because of the snow this morning", "c")]
+    clips = []
+    for level in (0.01, 0.02, 0.05):
+        for dur in (1.0, 1.5):
+            babble = np.zeros(int(dur * 16000), np.float32)
+            for s in srcs:
+                r = s[::-1][:len(babble)]
+                babble[:len(r)] += r
+            clips.append(np.concatenate([babble / (babble.std() + 1e-9) * level, wake, np.zeros(16000, np.float32)]))
+    apps = re.compile(r"\b(skydive|safari|brave|finder|slack|gmail)\b", re.I)
+
+    def invented(text):
+        m = re.search(r"comput", text, re.I)
+        return bool(apps.search(text[:m.start()] if m else text))
+    t = stt.Transcriber(Stt(), Wake().word, Wake().aliases)
+    t.warm()
+    boost = stt.BOOST
+    try:
+        stt.BOOST, t._decoding = 4.0, None
+        assert sum(invented(t.transcribe(c)) for c in clips) >= 4  # the bug, reproduced
+    finally:
+        stt.BOOST, t._decoding = boost, None
+    texts = [t.transcribe(c) for c in clips]
+    assert not any(invented(x) for x in texts)
+    assert sum(parse_command(x, Wake()) in (("wake", ""), ("wake", "short_command")) for x in texts) >= 4

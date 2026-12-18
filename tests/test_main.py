@@ -453,6 +453,28 @@ def test_bare_wake_chimes_then_takes_next_utterance(env):
     assert env.sky.calls[-1] == ("send_command", "open Finder")
 
 
+def test_wake_only_followup_rechimes_then_takes_the_command(env):
+    env.say("Computah", "Computah", "open Finder")  # L1b: the user said the wake word again after the chime
+    assert env.chimes == [1, 1] and env.stt.texts == []
+    assert env.sky.calls[-1] == ("send_command", "open Finder")
+    assert [e["event"] for e in env.events()] == ["wake", "rechime", "command"]
+    assert env.events()[1].keys() == {"event", "ts"}  # no text, no counts beyond the event itself
+
+
+def test_wake_only_followup_rechimes_at_most_twice_then_no_followup(env):
+    env.say("Computah", "Computah", "Computah", "Computah", "open Finder")
+    assert env.chimes == [1, 1, 1] and env.stt.texts == ["open Finder"]  # 1 chime + REWAKE_MAX re-chimes
+    assert [e["event"] for e in env.events()] == ["wake", "rechime", "rechime", "no_followup"]
+    assert env.sky.calls == [] and not env.ctl.active  # never a false_trigger, nothing typed
+
+
+def test_rechime_count_resets_on_the_next_wake(env):
+    env.say("Computah", "Computah", "Computah", "Computah")
+    env.say("Computah", "Computah", "open Finder")
+    assert env.chimes == [1] * 5 and env.sky.calls[-1] == ("send_command", "open Finder")
+    assert "false_trigger" not in [e["event"] for e in env.events()]
+
+
 WAKE, QUEUED, SPEECH = 0.5, 0.3, 0.9  # sample values: the wake word, audio captured before the chime ended, the command
 
 
@@ -1639,6 +1661,12 @@ def test_voice_bare_wake_clears_the_draft_then_listens_then_chimes_then_mutes(vo
     assert cmd["voice_speech_before_speak_s"] == 0.0
     assert voice.ctl.active and not voice.sky.mic and not voice.ctl.voice_window and voice.pings == []
     assert voice.ctl.billed_s == voice.ctl.mic_s_session == pytest.approx(end / 10)  # billed: Skydive listened
+
+
+def test_voice_bare_wake_never_rechimes(voice):
+    voice.run(["Computah", "Computah", "open Safari"], VOICE_SPEECH)  # L1b's re-chime is typed mode only
+    assert [c for c in voice.sky.calls if c == ("chime",)] == [("chime",)]
+    assert "rechime" not in [e["event"] for e in voice.events()] and voice.stt.texts == ["open Safari"]
 
 
 def test_voice_an_empty_draft_logs_nothing_and_a_failed_clear_still_listens(voice):
