@@ -22,4 +22,4 @@ Issues labelled [help wanted](https://github.com/AdamNaghs/parachute/labels/help
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+Parachute is licensed under the [Apache License 2.0](LICENSE). Unless you say otherwise, anything you contribute is licensed under it too (section 5 of the license).
