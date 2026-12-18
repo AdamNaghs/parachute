@@ -6,6 +6,9 @@
     uv run python scripts/skydive_probe.py --steps abch    # only these steps (works with --auto too)
     uv run python scripts/skydive_probe.py --steps p       # voice pill recovery (P1): you open Skydive as the pill;
                                                            # Parachute.app must be quit; not in the default run
+    uv run python scripts/skydive_probe.py --auto --steps s  # panel away (P5): hide Skydive's panel while TextEdit
+                                                           # has the keyboard; Parachute.app must be quit; types
+                                                           # nothing, no keyboard helper; not in the default run
 
 Uses Control+Space, Accessibility (AX) actions on Skydive's own elements, and skydive.send_command, which types
 through the virtual-keyboard helper into whatever has keyboard focus (it checks the field first).
@@ -18,6 +21,7 @@ holds its path, and its last line is "PROBE DONE exit=<code>" (2 = no Accessibil
 import argparse
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -30,13 +34,14 @@ from parachute import skydive  # noqa: E402
 TASK = "What is 2 plus 2?"
 STOP_TASK = "Open Calculator and compute 12345 times 678"
 CALCULATOR = "com.apple.calculator"  # read-only: the probe only checks whether it runs
+TEXTEDIT = "com.apple.TextEdit"  # step s: a new, empty temp document there holds the keyboard
 # Estimated Skydive seconds (listening or acting) per prompt: typical, and worst case (task timeline / idle wait
 # hitting their caps).
-COST = {"p": 20, "a": 3, "bc": 18, "de": 25, "f": 9, "g": 18, "h": 8}
+COST = {"p": 20, "a": 3, "bc": 18, "de": 25, "f": 9, "g": 18, "h": 8, "s": 8}
 WORST = {**COST, "p": 75, "de": 65, "g": 70}  # p: the pill listens from when you open it until the end of p
 
 STEPS = "abcdefgh"  # the default run; "p" only when asked for (it needs you to open the pill)
-EXTRA = "p"
+EXTRA = "ps"  # s: P5's panel-away check
 APP_PROCESS = "/Applications/Parachute.app/Contents/MacOS/Parachute"
 OUT_DIR = Path.home() / ".parachute"
 AUTO = False  # --auto: never call input()
@@ -198,6 +203,76 @@ def idle(t: float, last_change: float, busy: bool) -> bool:
 
 def calc_running() -> bool:
     return bool(NSRunningApplication.runningApplicationsWithBundleIdentifier_(CALCULATOR))
+
+
+def bundle_of(pid) -> str | None:
+    app = None if pid is None else NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    return str(app.bundleIdentifier()) if app else None
+
+
+def keyboard_owner() -> str | None:
+    """Bundle id of the app the next keystroke goes to (skydive's own passive AX read). No text is read."""
+    return bundle_of(skydive._keyboard_pid())
+
+
+def front_app() -> str | None:
+    """Bundle id of the frontmost app, by AX (NSWorkspace's goes stale without a run loop). Passive."""
+    el = skydive._ax_attr(skydive.AXUIElementCreateSystemWide(), "AXFocusedApplication")
+    err, pid = skydive.AXUIElementGetPid(el, None) if el is not None else (1, None)
+    return bundle_of(pid) if err == 0 else None
+
+
+def status_item_info() -> dict:
+    """Skydive's menu bar icon in AX: there or not, its role, title and description (Skydive's own labels)."""
+    item = skydive._status_item()
+    return {"exists": False} if item is None else {
+        "exists": True, **{k.lower(): skydive._ax_attr(item, "AX" + k) for k in ("Role", "Title", "Description")}}
+
+
+def panel_state() -> str:
+    return (f"on_screen={skydive.launcher_on_screen()} ax_hidden={skydive._app_hidden()} "
+            f"keyboard={keyboard_owner()} front={front_app()}")
+
+
+def panel_verdict(on_screen: bool, owner: str | None) -> str:
+    """Step s passes if the panel left the screen and TextEdit kept the keyboard throughout."""
+    bad = (["panel still on screen"] if on_screen else []) + ([f"keyboard at {owner}"] if owner != TEXTEDIT else [])
+    return "PASS" if not bad else "FAIL: " + "; ".join(bad)
+
+
+def panel_away() -> None:
+    """Step s (P5): Skydive's panel up and idle, TextEdit (a new temp document) with the keyboard. Hide the app as
+    Parachute does when another app has the keyboard; if the panel stays on screen, AXPress Skydive's menu bar icon.
+    Records what's left after each (on screen, AXHidden, who has the keyboard, the front app). Types nothing."""
+    skydive.open()
+    skydive.ensure_typing()
+    doc = tempfile.mkstemp(prefix="parachute-p5-", suffix=".txt")[1]  # $TMPDIR, empty
+    subprocess.run(["open", "-a", "TextEdit", doc], check=False)
+    front = skydive._wait(lambda: keyboard_owner() == TEXTEDIT, 5)
+    up, busy = skydive.launcher_on_screen(), skydive.busy()
+    summary["s_setup"] = f"textedit_keyboard={front} panel_on_screen={up} busy={busy} doc={doc}"
+    if not front or not up or busy:
+        log("  setup failed: needs Skydive's panel up and idle, and TextEdit with the keyboard; nothing pressed")
+        return
+    summary["s_status_item"] = status_item_info()  # (a)
+    skydive._hide_app()  # (b)
+    time.sleep(1.5)
+    summary["s_after_app_hide"] = panel_state()
+    on_screen, owner = skydive.launcher_on_screen(), keyboard_owner()
+    if on_screen:  # (c)
+        summary["s_status_item_pressed"] = skydive._press_status_item()
+        time.sleep(1.5)
+        summary["s_after_status_item"] = panel_state()
+        on_screen, owner = skydive.launcher_on_screen(), keyboard_owner()
+    else:
+        summary["s_after_status_item"] = "skipped: off screen after the app hide"
+    summary["s_verdict"] = panel_verdict(on_screen, owner)
+    # (d) the next wake word's open(): unhides an app-hidden Skydive, else one Control+Space (a CGEvent: no helper)
+    try:
+        skydive.open()
+        summary["s_reopen"] = f"visible={skydive.is_visible()} on_screen={skydive.launcher_on_screen()}"
+    except RuntimeError as e:
+        summary["s_reopen"] = f"failed: {e}"
 
 
 def field_value():
@@ -390,6 +465,11 @@ def main() -> int:
         summary["h_timeline"] = watch("minimized", 5)
         summary["h_replayd_any"] = any(" replayd=1 " in s for s in summary["h_timeline"])
         summary["h_ax_windows_while_minimized"] = any(" windows=0 " not in s for s in summary["h_timeline"])
+
+    if step("s", "Panel away (P5): Skydive's panel up and idle, TextEdit in front with a new temp document; the "
+                 "probe hides Skydive the way Parachute does when another app has the keyboard, then presses its "
+                 "menu bar icon if the panel stays up. Types nothing. Hands off the keyboard and mouse."):
+        panel_away()
     return 0
 
 
@@ -421,11 +501,12 @@ def run(argv: list[str] | None = None) -> int:
     global AUTO, SELECTED, ready, spent, log_file
     p = argparse.ArgumentParser(description="Probe how Skydive reacts to parachute (the user runs this).")
     p.add_argument("--auto", action="store_true", help="no prompts; skip the voice step f")
-    p.add_argument("--steps", default=STEPS, help=f"letters of the steps to run (default {STEPS}; p = voice pill)")
+    p.add_argument("--steps", default=STEPS, help=f"letters of the steps to run (default {STEPS}; p = voice pill, "
+                                                  "s = panel away)")
     args = p.parse_args(argv)
     if set(args.steps) - set(STEPS + EXTRA):
         p.error(f"--steps takes letters from {STEPS + EXTRA}")
-    if "p" in args.steps:
+    if set(args.steps) & set(EXTRA):  # p and s drive Skydive the way Parachute.app would: it must be quit
         print("Quit Parachute.app first (menu → Quit Parachute).")
         if app_running():
             print("Parachute.app is still running: quit it from its menu, then run this again.")

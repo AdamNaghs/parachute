@@ -15,7 +15,7 @@ import pytest
 import parachute.__main__ as m
 from parachute.audio import record_utterance as real_record_utterance
 from parachute.audio import wait_for_speech as real_wait_for_speech
-from parachute import config, keyboard, settings, setup
+from parachute import config, keyboard, settings, setup, skydive
 from parachute.config import Config
 from parachute.ledger import Ledger, report
 
@@ -81,8 +81,10 @@ class Sky:
     def __init__(self):
         self.calls, self.mic, self.visible, self.working, self.busy_reads = [], False, False, False, 0
         self.reply, self.end_step = False, "minimize"  # reply: Skydive's answer overlay is on screen
+        self.on_screen = False
         self.usage_reads, self.usage_shown = 0, None  # usage(): how often it was read, what the panel shows
         self.last_send = {"focus_retry": False, "paste_fallback": False, "clipboard_restore_failed": False}
+        self.last_hide = {"keyboard": "unknown", "hide_steps": [], "on_screen_after": False, "ax_hidden_after": False}
 
     def mic_active(self):
         return self.mic
@@ -96,6 +98,9 @@ class Sky:
 
     def reply_on_screen(self):
         return self.reply
+
+    def launcher_on_screen(self):  # P5: a read, like is_visible(): not in calls. on_screen: up, though AX-hidden
+        return self.visible or self.on_screen
 
     def frame(self):  # T1b-3: Skydive's frame for the live box; a read, like busy(): not in calls. None: not up
         return None
@@ -2661,3 +2666,166 @@ def test_s1b_the_voice_chime_is_unchanged(voice):
     voice.sky.capturing = lambda: pytest.fail("the Voice path read the capture signal")
     voice.run(["Computah", "open Safari"], VOICE_SPEECH)
     assert names(voice.sky)[:5] == LISTENED and names(voice.sky)[5] == "ensure_typing"
+
+
+# --- P5: the panel left on screen is hidden again, off the audio loop, then by Skydive's menu bar icon
+
+UP = {"busy": False, "on_screen": True, "ax_hidden": True}
+GONE = {"busy": False, "on_screen": False, "ax_hidden": True}
+BUSY = {"busy": True, "on_screen": True, "ax_hidden": True}
+
+
+class SyncPool:
+    """The hider, run in line: each try's result is ready at the next poll."""
+
+    def submit(self, fn, *args):
+        from concurrent.futures import Future
+        f = Future()
+        f.set_result(fn(*args))
+        return f
+
+
+def left_up(env, *results):
+    """A session that "Computah, stop" ends with the panel still on screen (end_session: visible_idle); each try
+    (hide_again, on the hider) returns the next of results."""
+    env.sky.end_step = "visible_idle"
+    env.sky.last_hide = {"keyboard": "other", "hide_steps": ["app_hide"], "on_screen_after": True,
+                         "ax_hidden_after": True}
+    env.tries, script = [], list(results)
+    env.sky.hide_again = lambda cancel=None, icon=False: env.tries.append("icon" if icon else "retry") or script.pop(0)
+    env.ctl.hider, env.ctl.active = SyncPool(), True
+    env.say("Computah stop")
+    assert ended(env) == [] and env.ctl.hiding is not None  # logged once the hide settles
+
+
+def test_session_end_carries_the_hide_diagnostics(env):
+    env.sky.last_hide = {"keyboard": "skydive", "hide_steps": ["ctrl_space"], "on_screen_after": False,
+                         "ax_hidden_after": False}
+    env.ctl.active = True
+    env.say("Computah stop")
+    end = ended(env)[-1]
+    assert {k: end[k] for k in ("end_step", "keyboard", "hide_steps", "hide_retries", "on_screen_after",
+                                "ax_hidden_after")} == {"end_step": "minimize", "keyboard": "skydive",
+                                                        "hide_steps": ["ctrl_space"], "hide_retries": 0,
+                                                        "on_screen_after": False, "ax_hidden_after": False}
+    assert "hide_stopped" not in end and env.ctl.hiding is None
+
+
+def test_the_first_retry_hides_it_minimize_with_no_icon(env):
+    left_up(env, GONE)
+    poll(env, 4)
+    end = ended(env)
+    assert len(end) == 1 and env.tries == ["retry"] and env.ctl.hiding is None
+    assert {k: end[0][k] for k in ("end_reason", "end_step", "hide_steps", "hide_retries", "on_screen_after")} == {
+        "end_reason": "stop", "end_step": "minimize", "hide_steps": ["app_hide", "retry"], "hide_retries": 1,
+        "on_screen_after": False}
+
+
+def test_retries_for_6_s_then_the_icon_hides_it(env):
+    left_up(env, *[UP] * 5, GONE)
+    poll(env, 10)
+    end = ended(env)[-1]
+    assert env.tries == ["retry"] * 5 + ["icon"]  # one a second; with real 1.5 s waits, fewer fit in the 6 s
+    assert (end["end_step"], end["hide_retries"], end["hide_steps"][-1]) == ("minimize", 5, "status_item")
+
+
+def test_when_the_retries_and_the_icon_all_fail_it_is_left_up_never_quit(env):
+    left_up(env, *[UP] * 6)
+    poll(env, 12)
+    end = ended(env)
+    assert len(end) == 1 and env.tries == ["retry"] * 5 + ["icon"]
+    assert (end[0]["end_step"], end[0]["on_screen_after"], end[0]["ax_hidden_after"]) == ("visible_idle", True, True)
+    assert names(env.sky).count("end_session") == 1 and "quit" not in names(env.sky)
+
+
+def test_skydive_busy_mid_retry_stops_the_tries(env):
+    left_up(env, UP, BUSY, GONE)
+    poll(env, 8)
+    end = ended(env)
+    assert env.tries == ["retry", "retry"] and len(end) == 1
+    assert (end[0]["end_step"], end[0]["hide_stopped"], end[0]["hide_retries"]) == ("visible_idle", "busy", 2)
+
+
+def test_a_wake_word_mid_retry_cancels_it_and_the_new_session_is_undisturbed(env):
+    """The try in flight (on the real worker thread) ends on the cancel; nothing is pressed after the wake word."""
+    from concurrent.futures import ThreadPoolExecutor
+    left_up(env)
+    running = threading.Event()
+
+    def hide_again(cancel=None, icon=False):
+        env.tries.append("retry")
+        running.set()
+        while not cancel.is_set():  # its 1.5 s check, as hide_again's waits do
+            time.sleep(0.01)
+        return {"cancelled": True}
+    env.sky.hide_again, env.ctl.hider = hide_again, ThreadPoolExecutor(1)
+    poll(env)
+    assert running.wait(5)
+    env.sky.calls.clear()
+    env.say("Computah, open Safari")
+    assert env.sky.calls == [("open",), ("ensure_typing",), ("send_command", "open Safari")]
+    assert [e["event"] for e in env.events()][-3:] == ["session_end", "wake", "command"]
+    assert ended(env)[-1]["hide_stopped"] == "wake" and env.ctl.hiding is None
+    poll(env, 5)  # under idle_timeout_s: the new session's own end would start its own tries
+    assert env.tries == ["retry"] and len(ended(env)) == 1
+
+
+def test_quitting_parachute_mid_retry_cancels_and_logs_the_end(env):
+    left_up(env, UP, UP)
+    poll(env)
+    env.ctl.shutdown()
+    end = ended(env)
+    assert len(end) == 1 and end[0]["hide_stopped"] == "exit" and end[0]["hide_retries"] == 1
+    assert env.ctl.hiding is None and env.tries == ["retry"]
+
+
+def test_stop_reaches_a_panel_on_screen_that_ax_calls_hidden(env):
+    env.sky.on_screen = True  # app-hidden, yet up: is_visible() is False
+    env.say("Computah stop")
+    assert names(env.sky) == ["stop_task", "end_session"] and "stop_ignored" not in [e["event"] for e in env.events()]
+
+
+def gated(cancel, presses, n, during=None):
+    """A try's n presses, each behind skydive's own gate (as _hide and the icon press are); during(i): in press i."""
+    for i in range(n):
+        with skydive._unless(cancel) as go:
+            if not go:
+                return {"cancelled": True}
+            presses.append(i)
+            if during:
+                during(i)
+    return UP
+
+
+def test_a_wake_word_while_a_press_is_in_flight_waits_for_it_then_nothing_more_is_pressed(env):
+    from concurrent.futures import ThreadPoolExecutor
+    left_up(env)
+    order, in_flight, release = [], threading.Event(), threading.Event()
+
+    def pressing(i):
+        in_flight.set()
+        release.wait(5)
+        order.append(f"press {i} returned")
+    env.sky.hide_again = lambda cancel=None, icon=False: gated(cancel, env.tries, 2, pressing)
+    env.ctl.hider = hider = ThreadPoolExecutor(1)
+    env.sky.open = lambda: order.append("open") or env.sky.calls.append(("open",))
+    poll(env)
+    assert in_flight.wait(5)
+    threading.Timer(0.2, release.set).start()  # the press returns 0.2 s into the wake word's cancel
+    env.sky.calls.clear()
+    env.say("Computah, open Safari")
+    hider.shutdown(wait=True)
+    assert env.tries == [0] and order == ["press 0 returned", "open"]  # the 2nd press never started
+    assert env.sky.calls == [("open",), ("ensure_typing",), ("send_command", "open Safari")]
+    assert ended(env)[-1]["hide_stopped"] == "wake" and [e["event"] for e in env.events()][-2:] == ["wake", "command"]
+
+
+def test_a_wake_word_between_retries_leaves_zero_presses_after_it(env):
+    left_up(env)
+    env.sky.hide_again = lambda cancel=None, icon=False: gated(cancel, env.tries, 2)
+    poll(env)  # one try (two presses) done; the next starts at the next poll
+    assert env.tries == [0, 1] and env.ctl.hiding is not None
+    env.say("Computah, open Safari")
+    poll(env, 5)  # under idle_timeout_s: the new session is still on (its own end would start its own tries)
+    assert env.tries == [0, 1] and ended(env)[-1]["hide_stopped"] == "wake" and len(ended(env)) == 1
+    assert env.ctl.active and env.ctl.hiding is None

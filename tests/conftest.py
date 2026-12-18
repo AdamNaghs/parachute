@@ -86,6 +86,12 @@ def no_real_skydive(monkeypatch):
     monkeypatch.setattr(skydive, "_apps", real_lookup)
     monkeypatch.setattr(skydive, "_keyboard_pid", lambda: pytest.fail("a test read the real keyboard focus (AX)"))
     monkeypatch.setattr(skydive, "capturing", lambda: pytest.fail("a test read the real capture signal (micwatch)"))
+    # P5: the window server and Skydive's menu bar icon (AX) too; each test fakes what it reads or presses
+    monkeypatch.setattr(skydive.Quartz, "CGWindowListCopyWindowInfo",
+                        lambda *a: pytest.fail("a test read the real window list (CGWindowListCopyWindowInfo)"))
+    monkeypatch.setattr(skydive, "launcher_on_screen", lambda: pytest.fail("a test read the real window list"))
+    monkeypatch.setattr(skydive, "_status_item", lambda: pytest.fail("a test read Skydive's real AXExtrasMenuBar"))
+    monkeypatch.setattr(skydive, "_press_status_item", lambda *a: pytest.fail("a test pressed Skydive's real icon"))
 
 
 @pytest.fixture(autouse=True)
