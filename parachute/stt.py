@@ -39,7 +39,10 @@ APP_DIRS = ("/Applications", "~/Applications")
 # silently drop the configured words at its start (about 740 chars on the dev Mac).
 # shortcut: names are cut alphabetically past the cap; rank by launch count if late-alphabet apps matter.
 PROMPT_CAP_TOKENS = 223
-BOOST = 4.0  # Parakeet: log-prob bonus per boosted word (parakeet-mlx's own example uses 4.0)
+BOOST = 4.0  # Parakeet: log-prob bonus per boosted word (parakeet-mlx's own example uses 4.0), once per hypothesis
+# The wake word and its aliases: one bonus between them, and a smaller one. L1 measured "Computah" + noise: at 4.0
+# (each alias once) it decoded "Compute ah, computer brave.com", a command; at 2.0 nothing but bare wakes.
+WAKE_BOOST = 2.0
 SIZES = {"parakeet": "about 2.5 GB", "whisper": "about 1.6 GB"}  # what the first run downloads
 NAMES = {"parakeet": "Parakeet v3", "whisper": "Whisper"}  # as the Speech Model menu says them
 # nvidia/parakeet-tdt-0.6b-v3 model card: English and 24 European languages, detected by the model itself
@@ -61,9 +64,52 @@ def download_error(model: str) -> str:
 
 def boost_words(prompt: str, aliases=()) -> list[str]:
     """Parakeet has no prompt: it boosts the same words Whisper's prompt holds (the wake word, initial_prompt, app
-    names), plus the wake word's aliases. Lowercase phrases, in order, no repeats."""
+    names), plus the wake word's aliases. Lowercase phrases, in order, no repeats. (L1 measured dropping the wake word
+    and aliases: no loops either, but a bare "Computah" in noise passed the wake check 8/36 times instead of 26/36.)"""
     out = [w.strip().lower() for w in [*re.split(r"[.,;:!?]+", prompt), *aliases]]
     return list(dict.fromkeys(w for w in out if w))
+
+
+def once_words(weights: dict[str, float], shared=()):
+    """parakeet_mlx.boost.words, but each word earns its bonus at most once per hypothesis, and the words in shared
+    (the wake word and its aliases) earn one bonus between them. boost.words pays every time a word completes, so
+    beam search was rewarded for "computah computah…" or "brave brave…" (L1: 32 wake words were typed). State: (trie
+    nodes, after a word char, keys already paid); a word's key is itself, or "wake" for the shared ones."""
+    import unicodedata
+
+    from parakeet_mlx.boost import Machine
+    key = {w: ("\0wake" if w in shared else w) for w in weights}
+    children, ends, pots = {}, {}, {}  # (node, char) -> node; end node -> (key, weight); node -> [(key, potential)]
+    for word, weight in weights.items():
+        node = 0
+        for depth, char in enumerate(word, start=1):
+            node = children.setdefault((node, char), len(children) + 1)
+            pots.setdefault(node, []).append((key[word], weight * depth / len(word)))
+        ends[node] = (key[word], weight)
+
+    def due(nodes, paid) -> dict:  # the keys of words ending at nodes, not paid yet: their best weight
+        out = {}
+        for n in nodes:
+            if n in ends and ends[n][0] not in paid:
+                out[ends[n][0]] = max(out.get(ends[n][0], 0.0), ends[n][1])
+        return out
+
+    def step(state, char):
+        nodes, after_word, paid = state
+        is_word = unicodedata.category(char)[0] in "LMN" and unicodedata.east_asian_width(char) not in "WFH"
+        weight = 0.0
+        if not (after_word and is_word):  # a word boundary: words ending here are paid, once
+            done = due(nodes, paid)
+            weight, paid, nodes = sum(done.values(), 0.0), paid | frozenset(done), nodes | {0}
+        return (frozenset(children[(n, char)] for n in nodes if (n, char) in children), is_word, paid), weight
+
+    def potential(state):  # partial credit only toward words not yet paid
+        return max((p for n in state[0] for k, p in pots.get(n, ()) if k not in state[2]), default=0.0)
+
+    def at_end(state):
+        return sum(due(state[0], state[2]).values(), 0.0)
+
+    return Machine((frozenset(), False, frozenset()), step, potential, at_end)
 
 
 def _tokens(text: str) -> int:
@@ -162,9 +208,10 @@ class Transcriber:
             self._parakeet = model
         self._prompt()  # a menu change to initial_prompt or app_vocab clears _decoding
         if self._decoding is None:
-            words = boost_words(self.prompt, self.aliases)
+            wake = {w.strip().lower() for w in [self.wake_word, *self.aliases]}
+            weights = {w: WAKE_BOOST if w in wake else BOOST for w in boost_words(self.prompt, self.aliases)}
             self._decoding = DecodingConfig(decoding=Beam(booster=boost.lift(
-                boost.prebind(str.lower, boost.words(dict.fromkeys(words, BOOST))), self._parakeet.vocabulary)))
+                boost.prebind(str.lower, once_words(weights, wake)), self._parakeet.vocabulary)))
         # float32, as its own load_audio returns (a bfloat16 input breaks its STFT view)
         mel = get_logmel(mx.array(audio.astype(np.float32, copy=False)), self._parakeet.preprocessor_config)
         text = self._parakeet.generate(mel, decoding_config=self._decoding)[0].text

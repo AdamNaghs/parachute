@@ -1950,3 +1950,39 @@ def test_usage_is_read_right_after_the_end_of_speech_mute_in_voice(voice):
     voice.run(["Computah", "open Safari"], VOICE_SPEECH)
     assert order[:2] == [("mute",), ("usage", False)]  # muted first, then the passive read
     assert voice.ctl.status()["usage"]["used_pct"] == 10
+
+
+# --- L1: a decoder loop never reaches Skydive, and the ledger gets counts only ---
+
+def test_a_wake_word_loop_is_a_bare_wake_and_logs_counts_only(env, monkeypatch):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    env.say("computah " * 32, "open Finder")
+    assert env.sky.calls[-1] == ("send_command", "open Finder")  # the loop typed nothing; the follow-up did
+    ev = env.events()
+    assert [e["event"] for e in ev] == ["wake", "stt_loop", "short_command", "command"]
+    assert ev[1] == {"ts": ev[1]["ts"], "event": "stt_loop", "words": 32, "run": 32}  # counts, never text
+
+
+def test_a_looped_word_in_the_command_is_typed_once(env, monkeypatch):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    env.say("Computah, computah, open Safari safari Safari safari.")
+    assert env.sky.calls[-1] == ("send_command", "open Safari")
+    ev = env.events()
+    assert [e["event"] for e in ev] == ["wake", "stt_loop", "command"] and (ev[1]["words"], ev[1]["run"]) == (7, 4)
+
+
+def test_no_no_no_is_not_a_loop(env, monkeypatch):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    env.say("Computah, no no no")
+    assert env.sky.calls[-1] == ("send_command", "no no no") and "stt_loop" not in [e["event"] for e in env.events()]
+
+
+def test_voice_mode_logs_a_loop_in_the_spoken_command(voice, monkeypatch):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    voice.run(["Computah", "computah computah computah computah computah"], VOICE_SPEECH)
+    loops = [e for e in voice.events() if e["event"] == "stt_loop"]
+    assert loops and set(loops[0]) == {"ts", "event", "words", "run"} and loops[0]["run"] == 5
