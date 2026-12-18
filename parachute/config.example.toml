@@ -28,6 +28,7 @@ done_grace_s = 3.0                      # end the session this long after Skydiv
 reply_linger_s = 10.0                   # if Skydive wrote an answer or question on screen, leave it up this long first
 mic_while_busy = "off"                  # "on": Skydive's mic stays on while it works, so you can just talk to add to the task; "off": say "Computah" first
 busy_wake = "listen"                    # "Computah" while Skydive works: "listen" turns on Skydive's mic so you can add to the task out loud; "queue" sends your command once it's done
+start_while_talking = false            # one-breath commands in Voice mode: Skydive starts listening right after "Computah" and Parachute types the first words it missed, so Skydive can start while you talk (it may start on those words before hearing the rest)
 prewarm = false                         # open Skydive while the speech model checks the wake word; a false trigger then opens it too
 
 [guard]

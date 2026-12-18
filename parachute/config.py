@@ -51,6 +51,7 @@ class Skydive:
     reply_linger_s: float = 10.0  # if Skydive drew an answer or question on screen, keep it up this long so you can read it
     mic_while_busy: str = "off"  # "on" = Skydive's mic stays on while it works, so you just talk to add to the task; "off" = say the wake word first (then busy_wake applies)
     busy_wake: str = "listen"  # wake word while Skydive works: "listen" = turn on Skydive's mic so you talk to it; "queue" = send your command when it's done
+    start_while_talking: bool = False  # S1: one-breath commands in Voice mode: Skydive's mic turns on once the wake word is confirmed; Parachute types the words it missed and presses Return
     prewarm: bool = False  # off until T6 focus guard + calibration: it opens Skydive before the speech model confirms the wake word
 
 
