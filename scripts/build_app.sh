@@ -176,10 +176,16 @@ parachute.__main__ parachute.audio parachute.clipboard parachute.config parachut
 parachute.menubar parachute.settings parachute.settings_window parachute.setup parachute.skydive parachute.wake"
 ICON=parachute/assets/parachute.icns # pyproject's icon; create puts it in Contents/Resources, update doesn't
 STAMP=build/create-stamp
-RELEASE_DMG=dist/$NAME-$VERSION.dmg
-DMG=$RELEASE_DMG
-[ -z "$QUICK" ] || DMG=dist/$NAME-$VERSION-quick.dmg
-[ -z "$QUICK" ] || [ "$DMG" != "$RELEASE_DMG" ] || die "a quick build must never write $RELEASE_DMG"
+RELEASE_DMG=dist/$NAME-$VERSION.dmg # the full build's: nothing but a notarized dmg ever sits there
+FULL=''
+if [ -z "$IDENTITY" ]; then
+  DMG=dist/$NAME-$VERSION-adhoc.dmg
+elif [ -n "$QUICK" ]; then
+  DMG=dist/$NAME-$VERSION-quick.dmg
+else
+  DMG=$RELEASE_DMG FULL=1
+fi
+[ -n "$FULL" ] || [ "$DMG" != "$RELEASE_DMG" ] || die "only a notarized build may write $RELEASE_DMG"
 SIGN=${IDENTITY:--}
 OURS='' # "writing" once $DMG is being replaced, "checked" when every check passed (on_exit keeps it only then)
 [ -n "$PLAN" ] || {
@@ -318,3 +324,4 @@ step rmdir "$MNT"
 [ "$rc" -eq 0 ] || die "Gatekeeper doesn't accept the app in $DMG as notarized"
 adhoc_done
 OURS=checked
+[ -n "$IDENTITY" ] || echo "adhoc build: NOT signed for distribution, not for release; it won't launch"
