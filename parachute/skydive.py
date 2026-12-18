@@ -18,6 +18,7 @@ Skydive facts (verified 2026-12-16 on this Mac, Skydive 26.1214.1002552):
 NEVER post mouse events: any mouse movement hands control back from Skydive to the user.
 """
 import contextlib
+import math
 import re
 import subprocess
 import sys
@@ -329,6 +330,8 @@ def frame() -> tuple[float, float, float, float] | None:
     if BACKDROP in rects:
         _, by, _, bh = rects[BACKDROP]
         h = max(h, by + bh - y)
+    if not all(map(math.isfinite, (x, y, w, h))):  # AX can report inf: "not known", the box keeps its last spot
+        return None
     return x, y, w, h
 
 

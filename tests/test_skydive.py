@@ -1260,6 +1260,26 @@ def test_frame_spans_the_launcher_and_the_composer_backdrop_below_it(monkeypatch
 # --- S1: start while talking: the words Skydive missed, typed while it listens
 
 
+@pytest.mark.parametrize("window, at, bad", [("Skydive Launcher", 0, float("inf")),
+                                             ("Skydive Launcher", 3, float("nan")),
+                                             ("Skydive Launcher", 1, float("-inf")),
+                                             ("Skydive composer backdrop", 3, float("inf"))])
+def test_frame_is_none_when_ax_reports_a_non_finite_value(monkeypatch, window, at, bad):
+    """An infinite or NaN AX coordinate (the answer probe's first run saw one): None, the "not known" path, so the
+    box keeps its last spot. Fakes only."""
+    from types import SimpleNamespace as NS
+    wins = {"Skydive Launcher": [601, 6, 509, 116], "Skydive composer backdrop": [657, 0, 397, 170]}
+    wins[window][at] = bad
+
+    def attr(w, name):
+        x, y, ww, h = wins[w]
+        return {"AXTitle": w, "AXPosition": NS(x=x, y=y), "AXSize": NS(width=ww, height=h)}[name]
+    monkeypatch.setattr(skydive, "_ax_attr", attr)
+    monkeypatch.setattr(skydive, "AXValueGetValue", lambda v, kind, _: (True, v))
+    monkeypatch.setattr(skydive, "_ax_roots", lambda: list(wins))
+    assert skydive.frame() is None
+
+
 def test_send_prefix_types_then_presses_return_while_skydive_listens(monkeypatch, fast_clock):
     """TYPE (the first char alone, to prove focus), TYPE the rest, KEY return. The mic stays on: no Mute, no
     Control+Space, no clipboard."""
