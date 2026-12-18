@@ -134,9 +134,10 @@ class Controller:
         try:
             self.stt.warm()
         except Exception as e:
-            failed = f"speech model failed to load ({type(e).__name__})"  # the type only: its text may hold paths
+            menu = getattr(e, "menu", None)  # a fixed text the error carries (SEC2's model check)
+            failed = menu or f"speech model failed to load ({type(e).__name__})"  # the type only: text may hold paths
             self.last_error, self.last_error_ts = failed, time.time()
-            if (self.loading or "").startswith("Downloading"):  # first use of this model: no fallback, say which
+            if not menu and (self.loading or "").startswith("Downloading"):  # first use of this model: no fallback, say which
                 from parachute.stt import download_error  # lazy, like Transcriber: MLX is loaded by now
                 self.last_error = download_error(getattr(self.stt, "model", self.cfg.stt.model))
             raise RuntimeError(failed) from None

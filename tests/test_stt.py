@@ -17,6 +17,17 @@ ROOT = Path(__file__).resolve().parents[1]
 CLIPS = ROOT / "testdata/clips/stt"
 
 
+@pytest.fixture(autouse=True)
+def verified(monkeypatch, request, tmp_path):
+    """No network, no real model check: the loaders get a stand-in for the checked folder (test_models covers it).
+    The marker is a tmp file: no test reads the real one, so none deletes from the real cache."""
+    import parachute.models as models
+    monkeypatch.setattr(models, "MARKER", str(tmp_path / "model-mismatch.json"))
+    if request.node.name != "test_transcribes_command":  # that one checks the real cached Whisper, read-only
+        import parachute.stt as stt
+        monkeypatch.setattr(stt, "model_dir", lambda model: f"/verified/{model}")
+
+
 @pytest.mark.skipif(not isinstance(try_to_load_from_cache(WHISPER, "config.json"), str),
                     reason="Whisper model not downloaded (run Transcriber.warm() once)")
 def test_transcribes_command():
@@ -76,15 +87,25 @@ def test_transcribe_reads_language_and_prompt_live(monkeypatch):
     assert [(c["language"], c["initial_prompt"]) for c in calls] == [("en", "Jarvis. Skydive."), (None, "Jarvis. Slack.")]
 
 
-def test_load_message_says_downloading_only_when_the_weights_are_missing(tmp_path):
+def cache_pinned(hub, model, names=None):
+    """A fake HF cache holding model's pinned revision (the listed files, empty: load_message only looks)."""
+    from parachute.models import PINS
+    snap = hub / f"models--{model.replace('/', '--')}" / "snapshots" / PINS[model]["revision"]
+    snap.mkdir(parents=True, exist_ok=True)
+    for name in PINS[model]["files"] if names is None else names:
+        (snap / name).write_text("")
+
+
+def test_load_message_says_downloading_unless_every_pinned_file_is_cached(tmp_path, monkeypatch):
+    import parachute.models as models
     from parachute.stt import load_message
-    assert load_message(str(tmp_path)) == "Loading speech model…"  # a local folder
-    assert load_message("org/name", cache_dir=str(tmp_path)) == "Downloading speech model (about 1.6 GB)…"
-    repo = tmp_path / "models--org--name"
-    (repo / "refs").mkdir(parents=True)
-    (repo / "refs" / "main").write_text("abc")
-    (repo / "snapshots" / "abc").mkdir(parents=True)
-    assert load_message("org/name", cache_dir=str(tmp_path)) == "Loading speech model…"
+    assert load_message(WHISPER, cache_dir=str(tmp_path)) == "Downloading speech model (about 1.6 GB)…"
+    cache_pinned(tmp_path, WHISPER, ["config.json"])
+    assert load_message(WHISPER, cache_dir=str(tmp_path)) == "Downloading speech model (about 1.6 GB)…"
+    cache_pinned(tmp_path, WHISPER)
+    assert load_message(WHISPER, cache_dir=str(tmp_path)) == "Loading speech model…"
+    models._mark(WHISPER, ["weights.safetensors"])  # the last start's check failed: it downloads again
+    assert load_message(WHISPER, cache_dir=str(tmp_path)) == "Downloading speech model (about 1.6 GB)…"
 
 
 def test_transcribe_debug_line_has_text_language_and_time(monkeypatch, capsys, debug_on):
@@ -128,7 +149,7 @@ def test_the_model_is_read_once_a_new_one_needs_a_restart(monkeypatch):
     t = stt.Transcriber(cfg, "computah")
     cfg.model = PARAKEET  # the menu saved it: applies at the restart that builds a new Transcriber
     t.transcribe(np.zeros(160, np.float32))
-    assert calls[0]["path_or_hf_repo"] == "mlx-community/whisper-large-v3-turbo" and t.backend == "whisper"
+    assert calls[0]["path_or_hf_repo"] == f"/verified/{WHISPER}" and t.backend == "whisper"
 
 
 class FakeParakeet:
@@ -156,7 +177,7 @@ def test_parakeet_transcribes_in_memory_with_boosted_words(monkeypatch, capsys, 
     t = stt.Transcriber(cfg, "computah", ["computer"])
     assert t.transcribe(np.zeros(32000, np.float32)) == "Computah, open Safari."
     t.transcribe(np.zeros(16000, np.float32))
-    assert loads == [PARAKEET] and len(boosted) == 1  # loaded once; the booster is built once too
+    assert loads == [f"/verified/{PARAKEET}"] and len(boosted) == 1  # the checked folder, not the repo id  # loaded once; the booster is built once too
     assert boosted[0] == dict.fromkeys(["computah", "skydive", "safari", "brave", "finder", "slack", "gmail",
                                         "computer"], stt.BOOST)
     assert model.mels[0][0] == ("mel", (32000,), "mlx.core.float32")
@@ -194,23 +215,21 @@ def test_parakeet_is_the_default_and_the_example_config_says_so():
 
 def test_upgrader_downloads_parakeet_and_never_falls_back_to_whisper(tmp_path, monkeypatch):
     import parakeet_mlx
-    from huggingface_hub import try_to_load_from_cache
 
+    import parachute.models as models
     import parachute.stt as stt
     hub = tmp_path / "hub"  # an HF cache holding only Whisper, as 0.1.0 left it
-    whisper = hub / "models--mlx-community--whisper-large-v3-turbo"
-    for d in ("refs", "snapshots/abc"):
-        (whisper / d).mkdir(parents=True)
-    (whisper / "refs/main").write_text("abc")
-    (whisper / "snapshots/abc/config.json").write_text("{}")
+    monkeypatch.setattr(models.constants, "HF_HUB_CACHE", str(hub))
+    cache_pinned(hub, WHISPER)
     before = sorted(p.relative_to(hub) for p in hub.rglob("*"))
-    assert isinstance(try_to_load_from_cache(WHISPER, "config.json", cache_dir=str(hub)), str)
     assert stt.load_message(Stt().model, cache_dir=str(hub)) == "Downloading speech model (about 2.5 GB)…"
     assert stt.load_message(WHISPER, cache_dir=str(hub)) == "Loading speech model…"
 
-    def offline(repo):
+    def offline(*a, **kw):
         raise OSError("offline: /Users/someone/.cache/huggingface token=hf_secret")
-    monkeypatch.setattr(parakeet_mlx, "from_pretrained", offline)
+    monkeypatch.setattr(models, "hf_hub_download", offline)
+    monkeypatch.setattr(stt, "model_dir", models.model_dir)  # the real one: its download fails
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda *a: pytest.fail("loaded without a download"))
     monkeypatch.setattr(stt.mlx_whisper, "transcribe", lambda *a, **kw: pytest.fail("fell back to Whisper"))
     with pytest.raises(OSError):
         stt.Transcriber(Stt()).warm()

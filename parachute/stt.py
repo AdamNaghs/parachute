@@ -29,11 +29,10 @@ _stub_timestamp_deps()
 
 import mlx_whisper  # noqa: E402 (after the stub)
 import numpy as np
-from huggingface_hub import snapshot_download
-from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 from mlx_whisper.tokenizer import get_tokenizer
 
 from parachute.config import Stt, debug
+from parachute.models import cached, model_dir
 
 APP_DIRS = ("/Applications", "~/Applications")
 # Whisper keeps only the LAST 223 prompt tokens (n_text_ctx // 2 - 1), so a longer prompt would
@@ -90,13 +89,10 @@ def build_prompt(cfg: Stt, wake_word: str = "") -> str:
 
 
 def load_message(model: str, cache_dir: str | None = None) -> str:
-    """The menu's status while Transcriber.warm() runs. mlx-whisper downloads a repo id that isn't a local folder
-    and isn't in the Hugging Face cache yet."""
-    if not Path(model).expanduser().exists():
-        try:
-            snapshot_download(model, local_files_only=True, cache_dir=cache_dir)
-        except (LocalEntryNotFoundError, HFValidationError):
-            return f"Downloading speech model ({SIZES[backend(model)]})…"
+    """The menu's status while Transcriber.warm() runs: downloading unless every pinned file of the pinned revision
+    is cached and none failed the last check."""
+    if not cached(model, cache_dir):
+        return f"Downloading speech model ({SIZES[backend(model)]})…"
     return "Loading speech model…"
 
 
@@ -110,7 +106,7 @@ class Transcriber:
         self.aliases = list(aliases)
         self.model, self.backend = cfg.model, backend(cfg.model)
         self.supports_language = self.backend == "whisper"  # Parakeet v3 detects the language itself: no parameter
-        self._prompt_key = self._parakeet = self._decoding = None
+        self._prompt_key = self._parakeet = self._decoding = self._path = None
         if self.backend == "parakeet" and cfg.language and cfg.language not in PARAKEET_LANGUAGES:  # kept: no switch
             print(f"stt: Parakeet doesn't support language {cfg.language[:10]!r}; choose Whisper in Speech Model "
                   "for it", flush=True)
@@ -122,6 +118,13 @@ class Transcriber:
         if key != self._prompt_key:
             self._prompt_key, self.prompt, self._decoding = key, build_prompt(self.cfg, self.wake_word), None
         return self.prompt
+
+    def _model_path(self) -> str:
+        """The pinned model's folder, every file checked (models.model_dir), once, before the first load: the loaders
+        get this path, not the repo id, so nothing is resolved again after the check."""
+        if self._path is None:
+            self._path = str(model_dir(self.model))
+        return self._path
 
     def warm(self) -> None:
         """Load (and on first run download) the model so the first command isn't slow."""
@@ -136,7 +139,7 @@ class Transcriber:
             # mlx-whisper caches the loaded model per repo, so repeated calls don't reload weights.
             result = mlx_whisper.transcribe(
                 audio.astype(np.float32, copy=False),
-                path_or_hf_repo=self.model,
+                path_or_hf_repo=self._model_path(),
                 initial_prompt=self._prompt() or None,
                 language=self.cfg.language or None,  # "" = auto-detect
                 condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
@@ -153,7 +156,7 @@ class Transcriber:
         from parakeet_mlx.audio import get_logmel
 
         if self._parakeet is None:
-            model = from_pretrained(self.model)  # downloads through huggingface_hub, like Whisper
+            model = from_pretrained(self._model_path())
             if model.preprocessor_config.sample_rate != 16000:
                 raise RuntimeError(f"{self.model} expects {model.preprocessor_config.sample_rate} Hz audio, not 16 kHz")
             self._parakeet = model
