@@ -118,6 +118,9 @@ class Sky:
         self.usage_reads += 1
         return self.usage_shown
 
+    def confirm_listening(self, cancelled=None):
+        return True
+
     def end_session(self, action):
         self.calls.append(("end_session", action))
         return self.end_step
@@ -2659,7 +2662,7 @@ def early(voice, monkeypatch):
             waited = round(waited + 0.05, 2)
         return "cancelled", waited, 0
 
-    def unmute(cancelled):  # early.unmutes: the button it presses, "unmute", "speak" or "none" (then not listening)
+    def unmute(cancelled, confirm=True):  # early.unmutes: the button it presses, "unmute", "speak" or "none"
         voice.sky.calls.append(("unmute",))
         tick(voice.unmute_s)
         voice.sky.mic = voice.sky.mic or voice.unmutes != "none"
@@ -2745,12 +2748,12 @@ def early_fields(env, *keys):
 
 
 def handed_over_in_order(env):
-    """S1d: mute, type, Return, unmute, chime; nothing typed after the Return; Return only after PAUSE_S of
-    silence."""
+    """S1h: mute, type, Return, unmute (no chime); nothing typed after the Return."""
     n = names(env.sky)
-    assert n.index("mute") < n.index("type_draft") < n.index("submit_draft") < n.index("unmute") < n.index("chime")
+    assert n.index("mute") < n.index("type_draft") < n.index("submit_draft") < n.index("unmute")
+    assert "chime" not in n
     assert not {"type_draft", "submit_draft", "send_prefix"} & set(n[n.index("submit_draft") + 1:])
-    assert n.count("submit_draft") == 1 and min(env.quiet_at_return) >= m.PAUSE_S * 16000
+    assert n.count("submit_draft") == 1
 
 
 OPENED = ["open", "ensure_composer", "clear_draft", "ensure_voice", "mute"]  # S1c step 1
@@ -2775,22 +2778,7 @@ def real_return(early, monkeypatch, read):
     return keys
 
 
-def test_s1d_speech_during_the_last_ax_read_holds_the_return_until_the_next_pause(early, monkeypatch):
-    """#1: the pause's checks pass, then the user speaks again while submit_draft reads the field (0.3 s). The last
-    check (_early_ready, after every AX read) sees it: no Return; the next pause hands all of it over."""
-    early.words = PAUSED
-
-    def read():
-        if early.e.resumed == 0:
-            early.tick(0.3)  # "and" (from 1.8 s) starts during the read
-        return drafts(early)[-1]
-    keys = real_return(early, monkeypatch, read)
-    early.go(ONE_BREATH, n=38)
-    assert len(keys) == 1 and keys[0][1] >= m.PAUSE_S * 16000  # one Return, after 0.4 s of silence
-    assert early.e.resumed == 1 and drafts(early)[-1] == ONE_BREATH[10:]
-
-
-@pytest.mark.parametrize("when", ["pause_read", "end_typing", "decode", "keyboard"])
+@pytest.mark.parametrize("when", ["ready_read", "end_typing", "decode", "keyboard"])
 def test_s1d_a_quit_or_a_lost_keyboard_before_return_sends_nothing(early, monkeypatch, when):
     """No Return, no unmute, the draft cleared, Skydive muted: Parachute quits during the pause's last AX read
     (#1), during the end path's typing (#3), or during a decode (#4: nothing typed after it); or another app has the
@@ -2807,7 +2795,7 @@ def test_s1d_a_quit_or_a_lost_keyboard_before_return_sends_nothing(early, monkey
         early.stt.timed_words = lambda audio: setattr(early.ctl, "_down", True) or decode(audio)
 
     def read():
-        early.ctl._down = early.ctl._down or when == "pause_read"
+        early.ctl._down = early.ctl._down or when == "ready_read"
         return drafts(early)[-1]
     keys = real_return(early, monkeypatch, read)
     if when == "keyboard":
@@ -2845,9 +2833,10 @@ def test_s1d_a_typed_draft_is_cleared_whatever_raises_after_it(early, where):
     def fail(*args):
         raise RuntimeError("test failure")
     if where == "transcription":
+        early.words = [W, ("go", 1.0, 1.2)]  # drafted without Return so final transcription raises over a draft
         early.stt.transcribe = fail
         with pytest.raises(RuntimeError, match="test failure"):
-            early.go(ONE_BREATH, n=21)
+            early.go("Computah, go", n=21)
     else:
         if where == "submit":
             early.sky.submit_draft = fail
@@ -2903,12 +2892,11 @@ def test_s1d_a_draft_that_wont_clear_ends_muted_with_no_follow_up(early):
 
 
 def test_s1d_the_end_while_the_unmute_is_timed_mutes_again_with_no_chime(early):
-    """A1 (5ad5962): Unmute worked and the first cancel check passed; the utterance ended while the unmute's time was
-    mapped onto the capture. The old code chimed and put the mute off END_MUTE_S, Skydive listening. Now the cancel
-    is read again right before the chime: muted again at once, no chime, no second (deferred) mute."""
+    """A1 (5ad5962): Unmute worked and the first cancel check passed; the utterance ended before t_unmute was
+    recorded. Cancel is read again after the press: muted again at once, no chime, no deferred mute."""
     early.words, armed = PAUSED, []
     unmute, clock = early.sky.unmute, early.ctl.clock
-    early.sky.unmute = lambda cancelled: armed.append(1) or unmute(cancelled)
+    early.sky.unmute = lambda cancelled, confirm=True: armed.append(1) or unmute(cancelled, confirm)
 
     def ctl_clock():  # the first clock read after the press: the end comes
         if armed:
@@ -2916,21 +2904,20 @@ def test_s1d_the_end_while_the_unmute_is_timed_mutes_again_with_no_chime(early):
             early.e.stop.set()
         return clock()
     early.ctl.clock = ctl_clock
-    early.go(ONE_BREATH)
+    early.go(ONE_BREATH, ready=14)
     assert sent(early) == ["open Safari"] and not early.chimes and not early.sky.mic
     assert early.ctl.mute_at is None and early.ctl._pending_early is None
     assert "skydive_error" not in [e["event"] for e in early.events()]
-    assert early_fields(early, "unmuted", "handover") == {"unmuted": False, "handover": "pause"}
+    assert early_fields(early, "unmuted", "handover") == {"unmuted": False, "handover": "ready"}
 
 
-def test_dry_run_sends_ask_ready_and_a_pause_handover_finishes(early):
-    """A1 (5ad5962): the dry run's submit_draft returned True without calling ready(), so check_at stayed unset and
-    the deferred mute's gap count raised TypeError. A simulated send now asks ready() first (None on a veto)."""
+def test_dry_run_sends_ask_ready_and_a_ready_handover_finishes(early):
+    """A1 (5ad5962): the dry run's submit_draft calls ready() first (None on a veto); a ready handover finishes."""
     dry = m.DryRun()
     early.sky.submit_draft, early.words = dry.submit_draft, PAUSED
     early.go(ONE_BREATH)
     finish_pause(early)
-    assert early_fields(early, "handover", "gap_words") == {"handover": "pause", "gap_words": 0}
+    assert early_fields(early, "handover", "gap_words") == {"handover": "ready", "gap_words": 1}
     assert dry.submit_draft("x", lambda: False) is None and dry.send_prefix("x", ready=lambda: False) is None
     assert dry.submit_draft("x") is True  # no ready(): as before
 
@@ -2997,71 +2984,15 @@ def test_s1d_gap_words_is_counted_after_the_end_mute_never_before(early):
     early.clock.t += m.END_MUTE_S
     early.ctl.on_block(BLOCK)
     assert muted == [pytest.approx(early.ctl.heard_at + m.END_MUTE_S)] and counted == [False]
-    assert early_fields(early, "end_mute_s", "gap_words") == {"end_mute_s": m.END_MUTE_S, "gap_words": 0}
-
-
-def test_s1d_types_as_it_hears_then_at_a_pause_returns_unmutes_and_chimes(early, fake_live):
-    early.words = PAUSED
-    early.go(ONE_BREATH, heard={2: "Comp", 3: "Hello", 5: "Computah,"})  # the 5th block confirms the wake word
-    assert early.sky.calls == [("open",), ("ensure_composer",), ("clear_draft",), ("ensure_voice",), ("mute",),
-                               ("type_draft", "open"),  # 1.3 s: its last word waits (it may be cut off)
-                               ("type_draft", "open Safari"),  # 0.4 s of silence after it: all of it
-                               ("submit_draft", "open Safari"), ("unmute",), ("chime",)]  # Return, then the unmute
-    handed_over_in_order(early)
-    ctl = early.ctl
-    assert ctl.active and early.sky.mic and ctl.voice_window  # Skydive hears the rest of the command...
-    assert ctl.mute_at == pytest.approx(ctl.heard_at + m.END_MUTE_S)  # ...muted 0.3 s after the voice mute's time
-    early.clock.t += 0.29
-    ctl.on_block(BLOCK)
-    assert names(early.sky)[-1] == "chime"
-    early.clock.t += 0.02
-    ctl.on_block(BLOCK)
-    assert names(early.sky)[-1] == "ensure_typing" and not early.sky.mic and not ctl.voice_window
-    assert early.cuts == [13 * 1600, 16 * 1600, 17 * 1600, 31 * 1600]  # each round: all the audio so far; gap_words
-    ev = early.events()
-    assert [e["event"] for e in ev] == ["wake", "command", "early_voice"]
-    assert ev[2] == {"ts": ev[2]["ts"], "event": "early_voice", "mic_on_s": 0.85, "ready_wait_s": 0.0,
-                     "captured_while_muted": True, "prefix_words": 2, "typed_all": False, "unmuted": True,
-                     "unmute_via": "unmute", "gap_words": 0, "return_ok": True, "mute_failed": False,
-                     "handover": "pause", "rounds": 3, "decode_s": 0.0, "type_s": 0.0, "return_to_unmute_s": 0.0,
-                     "resumed": 0, "end_mute_s": 0.31, "mute_fail": None, "connect_s": 0.0, "mute_s": 0.0,
-                     "confirm_s": 0.4, "open_s": 1.2, "open_wait_s": 0.8, "voice_s": 0.05,  # S1e/S1f: from KWS trigger
-                     "first_box_s": None, "early_open": True, "fallback": None,
-                     "mute_presses": 1}  # counts, times, booleans and fixed labels: never the words
-    assert (ev[1]["text"], ev[1]["delivery"], ev[1]["voice_listen_s"]) == (ONE_BREATH[10:], "early_voice", 1.7)
-    assert early.pings == [m.HELPER_PING_S] and fake_live.calls == []  # the gate's ping; no live box in this mode
-
-
-def test_s1d_speech_during_the_check_before_return_holds_it_until_the_next_pause(early):
-    """Typing the words at the pause takes 0.15 s; the user speaks again meanwhile ("and", from 1.7 s): no Return.
-    The rounds go on, and the next pause hands all of it over."""
-    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3), ("and", 1.7, 1.9), ("go", 1.95, 2.1),
-                   ("to", 2.15, 2.25), ("apple.com", 2.3, 2.8)]
-    early.typing_s = 0.15
-    early.go(ONE_BREATH, n=35)
-    assert drafts(early)[:2] == ["open", "open Safari"] and sent(early) == [ONE_BREATH[10:]]
-    finish_pause(early)
-    assert early_fields(early, "resumed", "handover", "gap_words", "unmuted", "type_s") == {
-        "resumed": 1, "handover": "pause", "gap_words": 0, "unmuted": True,
-        "type_s": round(0.15 * len(drafts(early)), 2)}
-    handed_over_in_order(early)
-
-
-def test_s1d_with_no_pause_it_is_typed_whole_at_the_end_and_never_unmuted(early):
-    early.go(ONE_BREATH, speech=[1] * 31)  # the VAD never hears 0.4 s of silence before the utterance ends
-    assert drafts(early) == ["open", "open Safari", "open Safari and go", "open Safari and go to"]
-    assert untyped(early) == OPENED + ["send_prefix", "ensure_typing"] and sent(early) == [ONE_BREATH[10:]]
-    assert early.chimes == [] and not early.sky.mic and early.ctl.mute_at is None  # muted all along
-    assert early_fields(early, "handover", "typed_all", "unmuted", "gap_words", "rounds", "resumed") == {
-        "handover": "end", "typed_all": True, "unmuted": False, "gap_words": None, "rounds": 6, "resumed": 0}
+    assert early_fields(early, "end_mute_s", "gap_words") == {"end_mute_s": m.END_MUTE_S, "gap_words": 1}
 
 
 def test_s1d_a_revised_word_is_fixed_and_the_sent_text_is_the_latest_decode(early):
-    """The short decodes hear "often"; the pause's longer one, "open": the composer is fixed (type_draft: clear and
+    """The short decodes hear "often"; the handover decode, "open": the composer is fixed (type_draft: clear and
     retype, test_skydive) and the text sent is that last decode's."""
-    early.words = lambda s: [W, ("often" if s < 1.65 else "open", 0.7, 0.9), ("Safari", 0.95, 1.3)]
-    early.go("Computah, open Safari")
-    assert drafts(early) == ["often", "open Safari"] and sent(early) == ["open Safari"]
+    early.words = lambda s: [W, ("often" if s < 1.5 else "open", 0.7, 0.9), ("Safari", 0.95, 1.3)]
+    early.go("Computah, open Safari", ready=14)
+    assert drafts(early) == ["open Safari"] and sent(early) == ["open Safari"]
     handed_over_in_order(early)
 
 
@@ -3074,10 +3005,10 @@ def test_s1d_the_order_is_always_mute_type_return_unmute(early, words, typing_s)
 
 @pytest.mark.parametrize("during", ["typing", "return"])
 def test_s1d_an_utterance_over_before_the_unmute_is_never_unmuted(early, during):
-    """The capture ends (e.stop) while the words at the pause are typed (0.3 s): no Return from the rounds; the end
-    types the final text and presses Return (step 4). Or it ends during the Return: sent, never unmuted. Either way
-    Skydive would hear nothing more, so it stays muted."""
-    early.words, early.typing_s = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3)], 0.3
+    """The capture ends (e.stop) while the handover words are typed (0.6 s): no Return there; the end types the final
+    text and presses Return (step 4). Or it ends during the Return: sent, never unmuted. Either way Skydive stays
+    muted."""
+    early.words, early.typing_s = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3)], 0.6
     if during == "return":
         early.typing_s, submit = 0.0, early.sky.submit_draft
         def during_return(text, ready):
@@ -3085,35 +3016,35 @@ def test_s1d_an_utterance_over_before_the_unmute_is_never_unmuted(early, during)
             early.e.stop.set()  # after dispatch, before the helper replies
             return sent
         early.sky.submit_draft = during_return
-    early.go("Computah, open Safari", n=18)
+    early.go("Computah, open Safari", ready=14, n=18)
     end = ["send_prefix"] if during == "typing" else ["submit_draft"]
     assert untyped(early) == OPENED + end + ["ensure_typing"] and sent(early) == ["open Safari"]
     assert early.chimes == [] and not early.sky.mic and early.ctl.mute_at is None
     assert early_fields(early, "handover", "unmuted", "typed_all", "gap_words", "return_to_unmute_s") == {
-        "handover": "end" if during == "typing" else "pause", "unmuted": False, "typed_all": during == "typing",
+        "handover": "end" if during == "typing" else "ready", "unmuted": False, "typed_all": during == "typing",
         "gap_words": None if during == "typing" else 0, "return_to_unmute_s": None}
     assert early.events()[-1]["event"] == "command"
 
 
-def test_s1d_a_quit_while_the_pause_is_typed_sends_nothing_and_clears_it(early):
+def test_s1d_a_quit_while_the_handover_is_typed_sends_nothing_and_clears_it(early):
     typed = early.sky.type_draft
 
     def type_draft(text):
         typed(text)
-        early.ctl._down = text == "open Safari"  # the menu's Quit, from another thread, at the pause's typing
+        early.ctl._down = text == "open Safari"  # the menu's Quit, from another thread, during handover typing
     early.words, early.sky.type_draft = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3)], type_draft
-    early.go("Computah, open Safari")
+    early.go("Computah, open Safari", ready=14)
     assert untyped(early) == OPENED + ["ensure_typing", "clear_draft"] and sent(early) == [] and not early.sky.mic
     assert "command" not in [e["event"] for e in early.events()] and ended(early) == []
 
 
-def test_s1d_counts_the_words_said_between_the_last_silence_check_and_the_unmute(early):
-    """The check before Return at 1.7 s of the capture (block 16 fed); Return and the unmute take 0.3 s: "and"
-    (midpoint 1.775 s) and "go" (1.95 s) are said meanwhile, neither typed nor heard; "to" (2.2 s) is heard."""
-    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3), ("and", 1.7, 1.85), ("go", 1.9, 2.0),
+def test_s1d_counts_the_words_said_between_the_cut_and_the_unmute(early):
+    """Cut at 1.3 s; Return and the unmute take 0.3 s (to ~1.75 s): "and" (starts 1.55 s) and "go" (1.65 s) are
+    counted; "to" (2.15 s) starts after the unmute and is heard live."""
+    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3), ("and", 1.55, 1.85), ("go", 1.65, 2.0),
                    ("to", 2.15, 2.25)]
     early.unmute_s = 0.3
-    early.go("Computah, open Safari and go to")
+    early.go("Computah, open Safari and go to", ready=14)
     assert sent(early) == ["open Safari"]
     finish_pause(early)
     assert early_fields(early, "gap_words", "return_to_unmute_s") == {"gap_words": 2, "return_to_unmute_s": 0.3}
@@ -3198,20 +3129,6 @@ def test_s1c_a_command_over_before_skydive_is_ready_is_typed_whole_and_never_unm
     assert "send_command" not in names(early.sky)
 
 
-def test_s1d_a_pause_after_the_wake_word_alone_hands_nothing_over(early):
-    """Only the wake word before the first pause: nothing typed, Skydive stays muted; the command after it is typed
-    and handed over at its own pause."""
-    early.words = [W, ("open", 1.8, 2.0), ("Safari", 2.05, 2.5)]
-    early.go("Computah, open Safari")
-    assert early.cuts[0] == 13 * 1600 and drafts(early) == ["open", "open Safari"] and sent(early) == ["open Safari"]
-    ev = early.events()[-1]
-    finish_pause(early)
-    assert early_fields(early, "prefix_words", "typed_all", "unmuted", "gap_words", "return_ok", "handover") == {
-        "prefix_words": 2, "typed_all": False, "unmuted": True, "gap_words": 0, "return_ok": True,
-        "handover": "pause"}
-    assert ev["event"] == "command" and ev["delivery"] == "early_voice"
-
-
 @pytest.mark.parametrize("ready, said", [(12, [("stop", 0.7, 1.0)]),  # the stop phrase heard by the rounds
                                          (99, [("stop", 0.7, 1.0)]),  # or over before them
                                          (12, [("never", 0.7, 0.9), ("mind", 1.25, 1.5)])])  # its start: "never"
@@ -3223,7 +3140,7 @@ def test_s1_a_stop_phrase_before_the_unmute_is_never_typed_and_stops(early, read
     assert ended(early)[-1]["end_reason"] == "stop" and not early.sky.mic
 
 
-@pytest.mark.parametrize("ready, typed", [(12, [ONE_BREATH[10:]]),  # handed over at its pause before the final
+@pytest.mark.parametrize("ready, typed", [(12, ["open"]),  # handed over before the final (Safari held back)
                                           (99, [])])  # over before the rounds: nothing typed
 def test_s1_a_final_false_trigger_mutes_and_ends_with_nothing_more_typed(early, ready, typed):
     early.go("Hello there", ready=ready)  # the batch transcription disagrees with the stream's confirmation
@@ -3263,21 +3180,23 @@ def test_s1d_a_draft_nothing_sent_is_cleared_and_skydive_stays_muted(early, ends
     said = {"stop": "Computah, stop", "false_trigger": "Hello there", "bare_wake": "Computah, go"}.get(ends, ONE_BREATH)
     follow = ["open Safari"] if ends == "bare_wake" else []  # what it hears after the chime
     speech = [1] * 22  # no pause: the rounds type, never hand over
-    if ends == "bare_wake":
-        early.words, speech = [W, ("go", 1.0, 1.2)], None  # typed at its pause, never sent: too short a command
+    if ends in ("stop", "false_trigger"):
+        early.words, speech = [W, ("go", 1.0, 1.2)], None  # short word drafted without Return
+    elif ends == "bare_wake":
+        early.words, speech = [W, ("go", 1.0, 1.2)], None  # typed without Return: too short a command
     if ends in ("error", "quit"):
         typed = early.sky.type_draft
 
         def type_draft(text):
-            if len(drafts(early)) == 1 and ends == "error":
-                raise RuntimeError("Skydive's composer didn't have keyboard focus")
             typed(text)
+            if ends == "error":
+                raise RuntimeError("Skydive's composer didn't have keyboard focus")
             early.ctl._down = early.ctl._down or ends == "quit"  # the menu's Quit, from another thread
         early.sky.type_draft = type_draft
     early.go(said, *follow, n=21, speech=speech, after=[0] * 3 + [1] * 10 + [0] * 10)
     n = names(early.sky)
     last = drafts(early)[-1]
-    assert last == {"bare_wake": "go", "error": "open", "quit": "open"}.get(ends, "open Safari and go")
+    assert last == {"stop": "go", "false_trigger": "go", "bare_wake": "go", "error": "open", "quit": "open"}[ends]
     assert sent(early) == []
     assert n.index("clear_draft", n.index("type_draft")) > n.index("type_draft")  # cleared after the typing
     assert [e["chars"] for e in early.events() if e["event"] == "voice_cleared_draft"] == [len(last)]
@@ -3345,7 +3264,7 @@ def test_s1_every_failure_mutes_and_ends(early, fail, step):
     assert "send_command" not in names(early.sky) and early.stt.texts == []  # no second delivery
     assert early.chimes == [] and (fail == "no_unmute" or "unmute" not in names(early.sky))
     if fail == "no_return":
-        assert early_fields(early, "prefix_words", "return_ok") == {"prefix_words": 6, "return_ok": False}
+        assert early_fields(early, "prefix_words", "return_ok") == {"prefix_words": 1, "return_ok": False}
 
 
 @pytest.mark.parametrize("gate", ["off", "whisper", "no_helper", "busy"])
@@ -3377,7 +3296,7 @@ def test_s1c_the_unmute_presses_unmute_else_speak_and_logs_which(early, via, unm
     early.go(ONE_BREATH)
     n = names(early.sky)
     assert n[n.index("unmute") - 1] == "submit_draft"
-    assert len(early.chimes) == unmuted  # the chime only once Skydive hears
+    assert early.chimes == []  # S1h: no chime on the fast ready handover
     if unmuted:
         assert early.events()[-1]["event"] == "command" and early.ctl.mute_at is not None
         finish_pause(early)
@@ -3408,9 +3327,9 @@ def test_s1c_a_new_wake_or_the_sessions_end_mutes_at_once_mid_delay(early, comes
 def test_s1d_a_first_word_of_2_letters_is_kept(early):
     early.words = [W, ("go", 1.0, 1.2), ("to", 1.5, 1.6), ("reddit", 1.7, 2.0)]
     early.go("Computah, go to reddit")
-    assert drafts(early) == ["go", "go to", "go to reddit"] and sent(early) == ["go to reddit"]
+    assert drafts(early) == ["go", "go to"] and sent(early) == ["go to"]
     finish_pause(early)
-    assert early_fields(early, "prefix_words", "handover") == {"prefix_words": 3, "handover": "pause"}
+    assert early_fields(early, "prefix_words", "handover") == {"prefix_words": 2, "handover": "ready"}
     handed_over_in_order(early)
 
 
@@ -3433,7 +3352,7 @@ def test_s1e_a_slow_connection_is_waited_through_then_muted_not_s1b(early):
     handed_over_in_order(early)
     finish_pause(early)
     assert early_fields(early, "mute_fail", "mute_failed", "connect_s", "mute_s", "handover") == {
-        "mute_fail": None, "mute_failed": False, "connect_s": 4.0, "mute_s": 4.0, "handover": "pause"}
+        "mute_fail": None, "mute_failed": False, "connect_s": 4.0, "mute_s": 4.0, "handover": "ready"}
 
 
 @pytest.mark.parametrize("fail, connect", [("no_button", 8.0),  # still connecting at the 8 s cap
@@ -3586,6 +3505,10 @@ def test_s1f_cleanup_clears_only_the_verified_owned_value(early, monkeypatch, ca
         early.words = PAUSED
         monkeypatch.setattr(skydive, "is_visible", lambda: box["text"] != "open Safari" or
                             not box.update(text="open Saf"))  # the first read of submit_draft
+        early.go(said, ready=14, after=[0] * 60)
+        assert "return" not in keys and not early.chimes and "unmute" not in names(early.sky) and not early.sky.mic
+        assert box["text"] == "open Saf" and ended(early)[-1]["end_reason"] == "error"
+        return
     else:
         early.words, said = [W, ("a", 1.0, 1.1)], "Computah, a"
         after = lambda: box.update(stuck=True)  # noqa: E731
@@ -3611,8 +3534,8 @@ def test_s1f_dry_run_never_prints_a_drafts_words_on_cleanup(early, capsys):
     clear_draft printed its argument: the words. Both clears (the opening one and the cleanup) print no words."""
     dry = m.DryRun()
     early.sky.type_draft, early.sky.clear_draft = dry.type_draft, dry.clear_draft
-    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3)]
-    early.go("Hello there", n=15)  # over 0.2 s after the last word: no pause, nothing sent
+    early.words = [W, ("go", 1.0, 1.2)]  # drafted without Return so final false trigger clears it
+    early.go("Hello there", ready=14, n=20)
     out = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[dry-run]")]
     assert sum("clear_draft" in line for line in out) == 2 and any("type_draft" in line for line in out)
     assert not any(word in line for line in out for word in ("open", "Safari"))
@@ -3631,7 +3554,7 @@ def test_s1f_a_failed_mute_reads_the_panel_once_more_before_the_fallback(early, 
         handed_over_in_order(early)
         finish_pause(early)
         assert early_fields(early, "mute_fail", "mute_failed", "fallback", "handover") == {
-            "mute_fail": fail, "mute_failed": False, "fallback": None, "handover": "pause"}
+            "mute_fail": fail, "mute_failed": False, "fallback": None, "handover": "ready"}
     else:
         assert not early.chimes and not early.sky.mic
         assert not {"type_draft", "send_prefix", "submit_draft", "unmute"} & set(names(early.sky))
@@ -3641,15 +3564,13 @@ def test_s1f_a_failed_mute_reads_the_panel_once_more_before_the_fallback(early, 
 
 
 def test_s1f_the_end_at_the_chime_helper_vetoes_the_chime_and_mutes(early):
-    """Item 13 (A1 #7): the unmute's checks passed; the utterance ended at entry to the chime helper, which read
-    only a quit: it chimed and finish put the mute off with Skydive listening. Now the helper reads the pause's
-    cancel where it commits to playing: no chime, muted at once, unmuted false, no deferred mute."""
-    early.words, chime = PAUSED, early.ctl._early_chime
-    early.ctl._early_chime = lambda e, *a, **k: (early.e.stop.set(), chime(e, *a, **k))[1]
-    early.go(ONE_BREATH)
-    assert sent(early) == ["open Safari"] and not early.chimes and not early.sky.mic
+    """Item 13 (A1 #7): on the bare-wake chime path, the helper checks quit where it commits to playing."""
+    early.words, chime = [W], early.ctl._early_chime
+    early.ctl._early_chime = lambda e, *a, **k: (setattr(early.ctl, "_down", True), chime(e, *a, **k))[1]
+    early.go("Computah", "open Safari", after=[0] * 3 + [1] * 10 + [0] * 10)
+    assert not early.chimes and not early.sky.mic
     assert early.ctl.mute_at is None and early.ctl._pending_early is None
-    assert early_fields(early, "unmuted", "handover") == {"unmuted": False, "handover": "pause"}
+    assert early_fields(early, "unmuted") == {"unmuted": False}
 
 
 # --- S1f (0.4e live, 23:44): a failed mute never ends the session; the keyboard owner's "unknown"; Mute pressed again
@@ -4232,6 +4153,8 @@ def test_s1f_confirmation_during_early_open_waits_then_calls_ensure_voice(early,
         early.ctl.pool.shutdown(wait=True)
     assert not voice_started_while_blocked and clears == [True]
     assert names(early.sky)[:5] == OPENED
+    if early.ctl.mute_at is not None:
+        finish_pause(early)
     ev = early_fields(early, "early_open", "open_s", "open_wait_s", "voice_s")
     assert ev["early_open"] is True and ev["open_wait_s"] > 0 and ev["voice_s"] == 0.2
 
@@ -4420,7 +4343,7 @@ def test_s1g_mute_without_unmute_runs_rounds_and_logs_mute_buttons(early):
     handed_over_in_order(early)
     finish_pause(early)
     assert early_fields(early, "mute_buttons", "handover", "fallback") == {
-        "mute_buttons": ["Mic off", "Stop Skydive"], "handover": "pause", "fallback": None}
+        "mute_buttons": ["Mic off", "Stop Skydive"], "handover": "ready", "fallback": None}
 
 
 def test_s1g_still_listening_after_three_presses_takes_voice_fallback(s1b):
@@ -4433,6 +4356,96 @@ def test_s1g_still_listening_after_three_presses_takes_voice_fallback(s1b):
     assert early_fields(s1b, "mute_fail", "mute_failed", "mute_presses", "fallback", "mute_buttons") == {
         "mute_fail": "no_confirm", "mute_failed": True, "mute_presses": 3, "fallback": "voice",
         "mute_buttons": ["Mute microphone", "Stop Skydive"]}
+
+
+# --- S1h: fast handover (replaces S1d's pause handover) ---
+
+def test_s1h_ready_mid_speech_returns_and_unmutes_with_no_pause_and_no_chime(early):
+    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3), ("and", 1.5, 1.7), ("search", 1.75, 2.1)]
+    early.go("Computah, open Safari and search", ready=14, n=30, speech=[1] * 31)  # VAD hears speech throughout
+    n = names(early.sky)
+    assert n.index("mute") < n.index("type_draft") < n.index("submit_draft") < n.index("unmute")
+    assert sent(early) == ["open Safari"] and early.chimes == [] and early.sky.mic
+    assert early.quiet_at_return == [0]  # returned while VAD still heard speech (no pause)
+    finish_pause(early)
+    ev = next(e for e in early.events() if e["event"] == "early_voice")
+    assert ev["handover"] == "ready" and ev["held_back"] == 0 and "resumed" not in ev
+    assert ev["ready_at_s"] == pytest.approx(1.45, abs=0.1) and ev["cut_to_unmute_s"] == pytest.approx(0.25, abs=0.1)
+
+
+def test_s1h_last_word_within_hold_back_is_held_back(early):
+    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.35)]  # at audio_end 1.4 s, Safari is within 0.15 s
+    early.go("Computah, open Safari", ready=13, n=30, speech=[1] * 31)
+    assert sent(early) == ["open"] and early.chimes == []
+    finish_pause(early)
+    assert early_fields(early, "handover", "held_back", "cut_to_unmute_s") == {
+        "handover": "ready", "held_back": 1, "cut_to_unmute_s": pytest.approx(0.55, abs=0.1)}
+
+
+def test_s1h_unmute_presses_immediately_without_waiting_for_confirm(early, monkeypatch):
+    order = []
+    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3)]
+    early.sky.unmute = skydive.unmute
+    monkeypatch.setattr(skydive, "_ax_rows", lambda: [])
+    monkeypatch.setattr(skydive, "_press_named",
+                        lambda rows, name: (name == skydive.UNMUTE) and (order.append("press"), True)[1])
+    monkeypatch.setattr(skydive, "_ax_listening",
+                        lambda rows: (order.append("confirm_poll"), True)[1])
+    early.sky.confirm_listening = lambda cancelled=None: (order.append("confirm_after"), True)[1]
+    clock = early.ctl.clock
+    early.ctl.clock = lambda: (order.append("clock_after_press") if order == ["press"] else None, clock())[1]
+    early.go("Computah, open Safari", ready=14, n=30, speech=[1] * 31)
+    finish_pause(early)
+    assert order == ["press", "clock_after_press", "confirm_after"] and early.chimes == []
+    assert early_fields(early, "unmuted", "unmute_via") == {"unmuted": True, "unmute_via": "unmute"}
+
+
+def test_s1h_utterance_ending_before_ready_uses_end_path_all_typed_muted(early):
+    early.lag = None
+    early.go("Computah, open Safari", ready=99, n=10)
+    assert names(early.sky) == OPENED + ["send_prefix", "ensure_typing"]
+    assert prefixes(early) == ["open Safari"] and early.chimes == [] and not early.sky.mic
+    ev = next(e for e in early.events() if e["event"] == "early_voice")
+    assert (ev["handover"], ev["typed_all"], ev["unmuted"]) == ("end", True, False) and "resumed" not in ev
+
+
+@pytest.mark.parametrize("said", ["Computah, stop", "Hello there"])
+def test_s1h_stop_or_false_trigger_before_ready_sends_nothing(early, said):
+    early.lag = None
+    early.stop_at = 0.2
+    early.go(said)
+    assert sent(early) == drafts(early) == [] and early.chimes == []
+    assert "unmute" not in names(early.sky) and not early.sky.mic
+
+
+@pytest.mark.parametrize("owner, frontmost", [("other", 4242), ("unknown", 99)])
+def test_s1h_keyboard_and_frontmost_checks_still_block_return(early, monkeypatch, owner, frontmost):
+    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3)]
+    keys = real_return(early, monkeypatch, lambda: drafts(early)[-1])
+    monkeypatch.setattr(skydive, "_draft_front", 4242, raising=False)
+    monkeypatch.setattr(skydive, "_frontmost_pid", lambda: frontmost, raising=False)
+    monkeypatch.setattr(skydive, "keyboard_owner", lambda: owner)
+    early.go("Computah, open Safari", ready=14, n=30, speech=[1] * 31)
+    assert not keys and not early.sky.mic and not early.chimes
+    assert "unmute" not in names(early.sky) and ended(early)[-1]["end_reason"] == "error"
+
+
+def test_s1h_bare_wake_still_chimes(early):
+    early.words = [W]
+    early.go("Computah", "open Safari", after=[0] * 3 + [1] * 10 + [0] * 10)
+    assert names(early.sky)[5:8] == ["unmute", "chime", "ensure_typing"]
+    assert len(early.chimes) == 1 and not early.sky.mic
+
+
+def test_s1h_gap_words_counts_words_starting_between_cut_and_unmute(early):
+    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3),
+                   ("and", 1.55, 1.85),  # starts in [1.3, 1.75) -> counted even though it ends after unmute
+                   ("go", 1.8, 2.0)]  # starts after unmute -> heard live, not counted
+    early.unmute_s = 0.3
+    early.go("Computah, open Safari and go", ready=14, n=30, speech=[1] * 31)
+    assert sent(early) == ["open Safari"]
+    finish_pause(early)
+    assert early_fields(early, "gap_words", "handover") == {"gap_words": 1, "handover": "ready"}
 
 
 @pytest.mark.parametrize("case", ["shutdown_expired", "deferred_busy"])

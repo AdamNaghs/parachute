@@ -794,11 +794,17 @@ def mute(timeout_s: float = 3.0, connect_cap_s: float = 8.0, cancelled=lambda: F
     return "cancelled", seen - start, presses
 
 
-def unmute(timeout_s: float = 1.0, cancelled=lambda: False) -> tuple[str, bool]:
-    """S1c, after the typed start's Return: ensure_voice's press (_press_voice) the moment a button shows, for up to
-    timeout_s: "Unmute microphone", else "Speak to Skydive" (probe v2's working panel shows Speak, not Unmute; a new
-    voice session). Then up to timeout_s for AX to show it listening. No keys, no Control+Space. Returns (the button
-    pressed: "unmute", "speak" or "none"; listening). cancelled(): read before each press and on each poll; once
+def confirm_listening(timeout_s: float = 1.0, cancelled=lambda: False) -> bool:
+    """S1h: poll AX after a fast unmute press until Skydive shows listening (or cancelled/timeout)."""
+    return _wait(lambda: cancelled() or _ax_listening(_ax_rows()), timeout_s) and not cancelled()
+
+
+def unmute(timeout_s: float = 1.0, cancelled=lambda: False, confirm: bool = True) -> tuple[str, bool]:
+    """S1c/S1h: after the typed start's Return: ensure_voice's press (_press_voice) the moment a button shows, for up
+    to timeout_s: "Unmute microphone", else "Speak to Skydive" (probe v2's working panel shows Speak, not Unmute; a
+    new voice session). If confirm, waits up to timeout_s for AX to show it listening (bare-wake path); else returns
+    immediately after the press (S1h fast handover). No keys, no Control+Space. Returns (the button pressed:
+    "unmute", "speak" or "none"; listening/pressed). cancelled(): read before each press and on each poll; once
     true, no press and no more waiting (the caller checks it again and mutes what a press raced)."""
     pressed = None
 
@@ -806,8 +812,8 @@ def unmute(timeout_s: float = 1.0, cancelled=lambda: False) -> tuple[str, bool]:
         nonlocal pressed
         pressed = _press_voice(_ax_rows(), cancelled)
         return pressed or cancelled()
-    listening = (_wait(press, timeout_s, 0.05) and pressed is not None
-                 and _wait(lambda: cancelled() or _ax_listening(_ax_rows()), timeout_s))
+    ok = _wait(press, timeout_s, 0.05) and pressed is not None
+    listening = ok and (confirm_listening(timeout_s, cancelled) if confirm else True)
     return {UNMUTE: "unmute", SPEAK: "speak"}.get(pressed, "none"), listening
 
 
