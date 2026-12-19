@@ -726,36 +726,59 @@ def send_command(text: str) -> None:
     keyboard.key("return")
 
 
-def send_prefix(text: str) -> bool:
-    """S1 (start_while_talking): type `text` into the Instructions field while Skydive listens, then press Return,
-    through the keyboard helper (TYPE, then KEY return). Never a mode switch (ensure_typing / Command+D would turn the
-    mic off), never Control+Space, never the clipboard. The first char is typed alone to prove the field has focus,
-    and the field must then match exactly. RuntimeError (no text in it) if it couldn't be typed; False if Return
-    failed. Either way the field is cleared, so a half-sent prefix is never sent later with something else."""
+def type_draft(text: str) -> None:
+    """S1d (start_while_talking): make the Instructions field read `text`, with no Return, through the keyboard helper
+    (TYPE only). Never a mode switch (ensure_typing / Command+D would turn the mic off), never Control+Space, never
+    the clipboard. If the field (read back fresh) already starts what `text` says and Skydive has the keyboard, only
+    the rest is typed; else (the first round, or a longer decode revised an earlier word) the field is AX-cleared
+    and retyped, its first char alone to prove the field has focus. The field must then match exactly; else
+    RuntimeError, and the field is cleared, so a half-typed draft is never sent later."""
     text = keyboard.normalize(text)
     if not text:
-        raise RuntimeError("prefix is empty after converting it to plain ASCII")
+        raise RuntimeError("draft is empty after converting it to plain ASCII")
     if busy():
         raise RuntimeError("Skydive is busy; not typing")
     if _ax_named(_ax_rows(), INSTRUCTIONS) is None:  # ensure_composer would mute a listening pill: never here
         raise NoComposer()
-    focus_composer()  # AX only
+    held = _field_text() or ""
+    if held == text:
+        return
     try:
-        if not _type_first(text[0]):  # clears the field first
-            raise RuntimeError("Skydive's composer didn't have keyboard focus")
-        if len(text) > 1:
-            keyboard.type_text(text[1:])
+        if held and text.startswith(held) and has_keyboard():  # T2: never keys for the user's own app
+            keyboard.type_text(text[len(held):])
+        else:
+            focus_composer()  # AX only
+            if not _type_first(text[0]):  # clears the field first
+                raise RuntimeError("Skydive's composer didn't have keyboard focus")
+            if len(text) > 1:
+                keyboard.type_text(text[1:])
         if not _wait(lambda: _field_text() == text, 1.5):
-            raise RuntimeError(f"prefix ({len(text)} chars) didn't match Skydive's field; not submitted")
+            raise RuntimeError(f"draft ({len(text)} chars) didn't match Skydive's field")
     except RuntimeError:
         _clear_after_failure()
         raise
+
+
+def submit_draft(text: str) -> bool:
+    """S1: press Return on the Instructions field, only if it reads exactly `text` (normalized; read back fresh):
+    else RuntimeError, nothing pressed. False if Return failed. Either way the field is cleared."""
+    if _field_text() != keyboard.normalize(text):
+        _clear_after_failure()
+        raise RuntimeError("Skydive's field changed before Return; not submitted")
     try:
         keyboard.key("return")
     except RuntimeError:
         _clear_after_failure()
         return False
     return True
+
+
+def send_prefix(text: str) -> bool:
+    """S1: type_draft(text), then submit_draft(text): `text` typed (or what the field holds finished), then Return,
+    while Skydive listens or is muted. RuntimeError (no text in the field) if it couldn't be typed; False if Return
+    failed (the field is cleared)."""
+    type_draft(text)
+    return submit_draft(text)
 
 
 def _clear_after_failure() -> None:

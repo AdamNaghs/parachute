@@ -1338,6 +1338,46 @@ def test_send_prefix_clears_what_it_couldnt_send(monkeypatch, fast_clock):
     assert f.keys[-1] == CLEAR and f.value == "" and f.panel == "listening"
 
 
+def test_type_draft_appends_to_its_own_draft_and_retypes_a_revised_one(monkeypatch, fast_clock):
+    """S1d, Skydive muted: no Return. A field holding the start of the new text (read back via AXValue) gets only the
+    rest, when Skydive has the keyboard; a revised word: AX-clear and retype. Each ends on an exact read-back."""
+    f = FakeSkydive(monkeypatch, "muted")
+    skydive.type_draft("open")
+    assert f.keys == REGRAB + [CLEAR, ("type", "o"), ("type", "pen")] and f.value == "open"
+    f.keys.clear()
+    skydive.type_draft("open Safari")
+    assert f.keys == [("type", " Safari")] and f.value == "open Safari"  # appended: no clear, no focus
+    f.keys.clear()
+    skydive.type_draft("open Safari")
+    assert f.keys == []  # the field already reads that
+    skydive.type_draft("often Safari")  # a longer decode revised "open"
+    assert f.keys == REGRAB + [CLEAR, ("type", "o"), ("type", "ften Safari")] and f.value == "often Safari"
+    assert ("key", "return") not in f.keys and f.panel == "muted"
+    f.keys.clear()
+    f.front = "TextEdit"  # T2: the user typing elsewhere never gets the rest typed into their app
+    skydive.type_draft("often Safari and")
+    assert f.keys[:3] == REGRAB + [CLEAR] and f.value == "often Safari and"
+
+
+def test_type_draft_clears_a_field_that_doesnt_read_back(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "muted")
+    f.value = "open"
+    monkeypatch.setattr(skydive.keyboard, "type_text", lambda t: f.keys.append(("type", t)))  # lands nowhere
+    with pytest.raises(RuntimeError, match="didn't match"):
+        skydive.type_draft("open Safari")
+    assert f.keys[-1] == CLEAR and f.value == ""
+
+
+def test_submit_draft_presses_return_only_on_an_exact_read_back(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "muted")
+    f.value = "open Safari"
+    with pytest.raises(RuntimeError, match="changed"):
+        skydive.submit_draft("open Safari and")  # never sends what the user didn't see typed
+    assert ("key", "return") not in f.keys and f.value == ""  # cleared
+    f.value, f.keys = "open Safari", []
+    assert skydive.submit_draft("open Safari") is True and f.keys == [("key", "return")]
+
+
 def test_send_prefix_never_expands_the_pill(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "pill")
     with pytest.raises(skydive.NoComposer):
