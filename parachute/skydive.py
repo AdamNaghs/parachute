@@ -681,13 +681,18 @@ def _field_text() -> str | None:
     return None if row is None else str(_ax_attr(row[2], "AXValue") or "")
 
 
-def clear_draft() -> int:
+def clear_draft(expect: str | None = None) -> int:
     """AX-clear the Instructions field (drafts survive hide and open). Returns how many characters it held, never
-    the text; RuntimeError if the field is missing or won't clear."""
+    the text; RuntimeError if the field is missing or won't clear. expect (S1's draft): clear only if the field
+    holds a start of it (what Parachute's keys left); else RuntimeError, the field left as it is: never clear text
+    Parachute didn't type."""
     field = _ax_named(_ax_rows(), INSTRUCTIONS)
     if field is None:  # e.g. the voice pill; ensure_typing() expands it
         raise RuntimeError("Skydive's Instructions field not found in its Accessibility tree")
-    held = len(str(_ax_attr(field[2], "AXValue") or ""))
+    held = str(_ax_attr(field[2], "AXValue") or "")
+    if expect is not None and not keyboard.normalize(expect).startswith(held):
+        raise RuntimeError("Skydive's field holds text Parachute didn't type; not cleared")
+    held = len(held)
     err = _ax_set_value(field[2], "")
     if err or not _wait(lambda: _field_text() == "", 0.5):
         raise RuntimeError(f"couldn't clear Skydive's Instructions field (AX error {err})")
@@ -762,73 +767,61 @@ def type_draft(text: str) -> None:
     the clipboard. If the field (read back fresh) already starts what `text` says and Skydive has the keyboard, only
     the rest is typed; else (the first round, or a longer decode revised an earlier word) the field is AX-cleared
     and retyped, its first char alone to prove the field has focus. The field must then match exactly; else
-    RuntimeError, and the field is cleared, so a half-typed draft is never sent later."""
+    RuntimeError. Never clears on a failure: the caller's one clear does (S1: _early_clear, only text it typed)."""
     text = keyboard.normalize(text)
     if not text:
         raise RuntimeError("draft is empty after converting it to plain ASCII")
     if busy():
-        _clear_after_failure()
         raise RuntimeError("Skydive is busy; not typing")
     if _ax_named(_ax_rows(), INSTRUCTIONS) is None:  # ensure_composer would mute a listening pill: never here
         raise NoComposer()
     held = _field_text() or ""
     if held == text:
         return
-    try:
-        if held and text.startswith(held) and has_keyboard():  # T2: never keys for the user's own app
-            keyboard.type_text(text[len(held):])
-        else:
-            focus_composer()  # AX only
-            if not _type_first(text[0]):  # clears the field first
-                raise RuntimeError("Skydive's composer didn't have keyboard focus")
-            if len(text) > 1:
-                keyboard.type_text(text[1:])
-        if not _wait(lambda: _field_text() == text, 1.5):
-            raise RuntimeError(f"draft ({len(text)} chars) didn't match Skydive's field")
-    except RuntimeError:
-        _clear_after_failure()
-        raise
+    if held and text.startswith(held) and has_keyboard():  # T2: never keys for the user's own app
+        keyboard.type_text(text[len(held):])
+    else:
+        focus_composer()  # AX only
+        if not _type_first(text[0]):  # clears the field first
+            raise RuntimeError("Skydive's composer didn't have keyboard focus")
+        if len(text) > 1:
+            keyboard.type_text(text[1:])
+    if not _wait(lambda: _field_text() == text, 1.5):
+        raise RuntimeError(f"draft ({len(text)} chars) didn't match Skydive's field")
 
 
 def submit_draft(text: str, ready=None) -> bool | None:
-    """S1: press Return on the Instructions field, only if, read fresh right before the key, it reads exactly `text`
-    (normalized) and Skydive is up, not busy and gets the keyboard (T2's owner read; another app, or AX can't tell:
-    no. Not the field's AXFocused: probe run 1 read it False with the caret in the field). Else RuntimeError,
-    nothing pressed, the field cleared. Then ready(), the controller's last check after all of these reads: False →
-    None, nothing pressed, the draft left as it is. False if Return failed (the field is cleared)."""
-    try:
-        rows = _ax_rows()
-        field = _ax_named(rows, INSTRUCTIONS)
-        if field is None or str(_ax_attr(field[2], "AXValue") or "") != keyboard.normalize(text):
-            raise RuntimeError("Skydive's field changed before Return; not submitted")
-        if _busy(rows) or not is_visible() or not has_keyboard():  # a Return must never land in another app
-            raise RuntimeError("Skydive's composer doesn't have the keyboard; not submitted")
-    except Exception:
-        _clear_after_failure()
-        raise
+    """S1: press Return on the Instructions field, only if Skydive is up, not busy, the field reads exactly `text`
+    (normalized) and Skydive gets the keyboard (T2's owner read; another app, or AX can't tell: no. Not the field's
+    AXFocused: probe run 1 read it False with the caret in the field). The slow window walk (is_visible) first, then
+    as late as AX allows: a fresh busy read, the full field value, the owner, then ready() (the controller's
+    in-memory veto), then the key. AX has no atomic snapshot: any change seen → RuntimeError, nothing pressed. ready()
+    False → None, nothing pressed. False if Return failed. Never clears: the caller's one clear does."""
+    if not is_visible():
+        raise RuntimeError("Skydive's composer doesn't have the keyboard; not submitted")
+    rows = _ax_rows()
+    if _busy(rows):
+        raise RuntimeError("Skydive is busy; not submitted")
+    field = _ax_named(rows, INSTRUCTIONS)
+    if field is None or str(_ax_attr(field[2], "AXValue") or "") != keyboard.normalize(text):
+        raise RuntimeError("Skydive's field changed before Return; not submitted")
+    if not has_keyboard():  # a Return must never land in another app
+        raise RuntimeError("Skydive's composer doesn't have the keyboard; not submitted")
     if ready is not None and not ready():
         return None
     try:
         keyboard.key("return")
     except RuntimeError:
-        _clear_after_failure()
         return False
     return True
 
 
 def send_prefix(text: str, ready=None) -> bool | None:
     """S1: type_draft(text), then submit_draft(text): `text` typed (or what the field holds finished), then Return,
-    while Skydive listens or is muted. RuntimeError (no text in the field) if it couldn't be typed or submitted;
-    None if ready() said no; False if Return failed (the field is cleared)."""
+    while Skydive is muted. RuntimeError if it couldn't be typed or submitted; None if ready() said no; False if
+    Return failed. What it typed is left for the caller's one clear."""
     type_draft(text)
     return submit_draft(text, ready)
-
-
-def _clear_after_failure() -> None:
-    try:
-        clear_draft()
-    except RuntimeError:
-        pass  # the field's gone or won't clear: the next session clears drafts before Skydive listens
 
 
 def stop_task() -> None:

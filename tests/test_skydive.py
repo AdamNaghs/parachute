@@ -1367,11 +1367,13 @@ def test_send_prefix_types_then_presses_return_while_skydive_listens(monkeypatch
     assert f.panel == "listening" and f.value == "open Safari's and"
 
 
-def test_send_prefix_clears_what_it_couldnt_send(monkeypatch, fast_clock):
+def test_send_prefix_leaves_what_it_couldnt_send_for_the_callers_clear(monkeypatch, fast_clock):
+    """A1 (5ad5962) #4: one layer clears, the controller's (_early_clear): never this one, after a failure."""
     f = FakeSkydive(monkeypatch, "listening", focus=False, regrab_works=False)  # keystrokes go to another app
     with pytest.raises(RuntimeError, match="focus"):
         skydive.send_prefix("open Safari")
-    assert ("key", "return") not in f.keys and MIN not in f.keys and f.panel == "listening" and f.keys[-1] == CLEAR
+    assert ("key", "return") not in f.keys and MIN not in f.keys and f.panel == "listening"
+    assert f.keys[-1] == ("key", "backspace")  # the first char missed the field: taken back, as ever
     f = FakeSkydive(monkeypatch, "listening")
     key = f.key
 
@@ -1380,8 +1382,8 @@ def test_send_prefix_clears_what_it_couldnt_send(monkeypatch, fast_clock):
             raise RuntimeError("keyboard helper didn't reply within 2.0 s")
         key(name)
     monkeypatch.setattr(skydive.keyboard, "key", no_return)
-    assert skydive.send_prefix("open Safari") is False  # typed, not sent: cleared so it's never sent later
-    assert f.keys[-1] == CLEAR and f.value == "" and f.panel == "listening"
+    assert skydive.send_prefix("open Safari") is False  # typed, not sent: the caller clears it
+    assert f.keys[-1] != CLEAR and f.value == "open Safari" and f.panel == "listening"
 
 
 def test_type_draft_appends_to_its_own_draft_and_retypes_a_revised_one(monkeypatch, fast_clock):
@@ -1405,20 +1407,21 @@ def test_type_draft_appends_to_its_own_draft_and_retypes_a_revised_one(monkeypat
     assert f.keys[:3] == REGRAB + [CLEAR] and f.value == "often Safari and"
 
 
-def test_type_draft_clears_a_field_that_doesnt_read_back(monkeypatch, fast_clock):
+def test_type_draft_leaves_a_field_that_doesnt_read_back_for_the_callers_clear(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "muted")
     f.value = "open"
     monkeypatch.setattr(skydive.keyboard, "type_text", lambda t: f.keys.append(("type", t)))  # lands nowhere
     with pytest.raises(RuntimeError, match="didn't match"):
         skydive.type_draft("open Safari")
-    assert f.keys[-1] == CLEAR and f.value == ""
+    assert f.keys == [("type", " Safari")] and f.value == "open"  # a start of the draft: _early_clear clears it
 
 
 @pytest.mark.parametrize("via", ["submit_draft", "send_prefix"])
 @pytest.mark.parametrize("lost", ["other", "unknown", "busy", "hidden"])
 def test_s1_return_never_lands_without_skydive_holding_the_keyboard(monkeypatch, fast_clock, via, lost):
     """#2: the draft is typed and reads back exactly, but by the Return another app has the keyboard (T2's owner
-    read), AX can't tell who does, Skydive turned busy, or it's hidden: no Return, the field cleared, an error."""
+    read), AX can't tell who does, Skydive turned busy, or it's hidden: no Return, an error, the field left for the
+    caller's one clear."""
     f = FakeSkydive(monkeypatch, "muted")
     skydive.type_draft("sample")
     f.keys.clear()
@@ -1432,7 +1435,7 @@ def test_s1_return_never_lands_without_skydive_holding_the_keyboard(monkeypatch,
         monkeypatch.setattr(skydive, "is_visible", lambda: False)
     with pytest.raises(RuntimeError):
         getattr(skydive, via)("sample")
-    assert ("key", "return") not in f.keys and f.value == ""
+    assert ("key", "return") not in f.keys and f.value == "sample"
 
 
 def test_submit_draft_presses_return_only_on_an_exact_read_back(monkeypatch, fast_clock):
@@ -1440,9 +1443,52 @@ def test_submit_draft_presses_return_only_on_an_exact_read_back(monkeypatch, fas
     f.value = "open Safari"
     with pytest.raises(RuntimeError, match="changed"):
         skydive.submit_draft("open Safari and")  # never sends what the user didn't see typed
-    assert ("key", "return") not in f.keys and f.value == ""  # cleared
+    assert ("key", "return") not in f.keys and f.value == "open Safari"  # left: the caller's one clear
     f.value, f.keys = "open Safari", []
     assert skydive.submit_draft("open Safari") is True and f.keys == [("key", "return")]
+
+
+@pytest.mark.parametrize("change", ["busy", "edited"])
+def test_submit_draft_reads_busy_and_the_field_after_the_slow_visibility_walk(monkeypatch, fast_clock, change):
+    """A1 (5ad5962): Skydive turned busy, or the user edited the field, during is_visible's window walk. The old order
+    read both before that walk and pressed Return. Now the walk comes first, then a fresh busy read, the full field
+    value (exact), T2's owner and ready(): no Return, an error, the field left as it is (the caller clears)."""
+    f = FakeSkydive(monkeypatch, "muted")
+    f.value, visible = "open Safari", skydive.is_visible
+
+    def walk():
+        if change == "busy":
+            f.panel = "working"
+        else:
+            f.value = "open Safari please"
+        return visible()
+    monkeypatch.setattr(skydive, "is_visible", walk)
+    with pytest.raises(RuntimeError):
+        skydive.submit_draft("open Safari", lambda: pytest.fail("ready() asked after a changed read"))
+    assert ("key", "return") not in f.keys and CLEAR not in f.keys
+    assert f.value == ("open Safari please" if change == "edited" else "open Safari")
+
+
+def test_type_draft_stopped_by_busy_never_clears_what_the_field_held(monkeypatch, fast_clock):
+    """A1 (5ad5962): busy stopped the first write and the old branch cleared the field: text Parachute never typed."""
+    f = FakeSkydive(monkeypatch, "working")
+    f.value = "the user's own note"
+    with pytest.raises(RuntimeError, match="busy"):
+        skydive.type_draft("open Safari")
+    assert f.keys == [] and f.value == "the user's own note"
+
+
+def test_clear_draft_with_expect_clears_only_text_parachute_typed(monkeypatch, fast_clock):
+    """S1's one clear (_early_clear): the field must hold a start of the draft Parachute was typing (what its keys
+    left); anything else is someone's edit: RuntimeError, left as it is. No expect: any draft, as before."""
+    f = FakeSkydive(monkeypatch, "muted")
+    f.value = "open Saf"
+    assert skydive.clear_draft(" open Safari’s ") == 8 and f.value == ""
+    f.value = "open Safari, and my note"
+    with pytest.raises(RuntimeError, match="didn't type"):
+        skydive.clear_draft("open Safari")
+    assert f.value == "open Safari, and my note" and f.keys == [CLEAR]
+    assert skydive.clear_draft() == 24 and f.value == ""
 
 
 def test_send_prefix_never_expands_the_pill(monkeypatch, fast_clock):
