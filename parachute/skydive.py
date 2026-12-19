@@ -92,7 +92,7 @@ last_send = {"regrab_failed": False, "focus_retry": False, "paste_fallback": Fal
              "clipboard_restore_failed": False}  # the last send_command; no text
 last_hide = {"keyboard": "unknown", "hide_steps": [], "on_screen_after": False,
              "ax_hidden_after": False}  # P5: the last end_session's hide; fixed labels and booleans only
-last_mute_buttons = None  # S1g: AXButton descriptions from Mute's enclosing group when Unmute wasn't seen
+last_mute_buttons = None  # S1g: AXButton descriptions from the composer group when Unmute wasn't seen
 _status_label_logged = False
 
 
@@ -470,28 +470,33 @@ def _ax_muted(rows) -> bool:
                    for _, n, _ in rows if n["Role"] not in _TEXT_ROLES))
 
 
-def _voice_group(rows, target):
-    """S1g: enclosing non-window container of the pressed Mute button (never AXWindow/AXApplication)."""
-    idx = next((i for i, r in enumerate(rows) if r is target), -1)
+def _composer_group_idx(rows) -> int | None:
+    """S1g: index of the composer group (AXTextArea Instructions -> AXScrollArea -> non-window parent), else None."""
+    field = _ax_named(rows, INSTRUCTIONS)
+    if field is None or field[1]["Role"] != "AXTextArea":
+        return None
+    idx = next((i for i, r in enumerate(rows) if r is field), -1)
     if idx < 0:
         return None
-    depth = rows[idx][0]
-    for i in range(idx - 1, -1, -1):
-        if rows[i][0] == depth - 1:
-            return rows[i][2] if rows[i][1]["Role"] not in ("AXWindow", "AXApplication") else None
-    return None
+    d = field[0]
+    p1 = next((i for i in range(idx - 1, -1, -1) if rows[i][0] == d - 1), None)
+    if p1 is None or rows[p1][1]["Role"] != "AXScrollArea":
+        return None
+    p2 = next((i for i in range(p1 - 1, -1, -1) if rows[i][0] == d - 2), None)
+    if p2 is None or rows[p2][1]["Role"] in ("AXWindow", "AXApplication"):
+        return None
+    return p2
 
 
-def _mute_buttons(group) -> list[str]:
-    """S1g: AXButton descriptions only from the voice-controls group (never values, text or whole window)."""
-    if group is None:
+def _mute_buttons(rows) -> list[str]:
+    """S1g: AXButton descriptions only from the composer group (never values, text or whole window)."""
+    p2 = _composer_group_idx(rows)
+    if p2 is None:
         return []
-    try:
-        rows = _ax_walk([group], max_depth=2, limit=100)
-    except (RuntimeError, PermissionError):
-        return []
-    out = []
-    for _, n, _ in rows:
+    base_depth, out = rows[p2][0], []
+    for depth, n, _ in rows[p2 + 1:]:
+        if depth <= base_depth:
+            break
         if n["Role"] != "AXButton":
             continue
         desc = str(n.get("Description") or "").strip()[:60]
@@ -736,7 +741,7 @@ def mute(timeout_s: float = 3.0, connect_cap_s: float = 8.0, cancelled=lambda: F
     ignored it), at most max_presses presses, each before connect_cap_s after the start (the last one's wait may run
     up to confirm_s past it). If confirm expires with Mute gone (or max_presses/cap reached), a successful non-empty
     read showing neither listening nor connecting counts as muted; an exception stays "no_confirm". When Unmute wasn't
-    seen, last_mute_buttons records AXButton descriptions from Mute's enclosing non-window group. Polled every 50 ms
+    seen, last_mute_buttons records AXButton descriptions from the composer group. Polled every 50 ms
     until min(connect_cap_s after the start, timeout_s after the last read that showed Skydive connecting (_connecting;
     never connecting: the start)): a slow voice connection isn't capturing, so waiting through it loses nothing. Never
     presses "Cancel voice connection" (it ends the voice session). cancelled(): read before each poll and press and
@@ -750,8 +755,6 @@ def mute(timeout_s: float = 3.0, connect_cap_s: float = 8.0, cancelled=lambda: F
     while not cancelled():
         rows = _ax_rows()
         now = time.monotonic()
-        mute_row = _ax_named(rows, MUTE)
-        group = _voice_group(rows, mute_row) if mute_row is not None else None
         if _press_named(rows, MUTE):
             presses += 1
             seen_rows = []
@@ -768,17 +771,17 @@ def mute(timeout_s: float = 3.0, connect_cap_s: float = 8.0, cancelled=lambda: F
                 break
             if confirmed:
                 if _ax_named(seen_rows, UNMUTE) is None:
-                    last_mute_buttons = _mute_buttons(group)
+                    last_mute_buttons = _mute_buttons(seen_rows)
                 return None, seen - start, presses
             try:
                 after = _ax_rows()
             except (RuntimeError, PermissionError):
-                last_mute_buttons = _mute_buttons(group)
+                last_mute_buttons = []
                 return "no_confirm", seen - start, presses
             if (presses >= max_presses or time.monotonic() >= start + connect_cap_s
                     or _ax_named(after, MUTE) is None):
                 if _ax_named(after, UNMUTE) is None:
-                    last_mute_buttons = _mute_buttons(group)
+                    last_mute_buttons = _mute_buttons(after)
                 if after and not _ax_listening(after) and not _connecting(after):
                     return None, seen - start, presses
                 return "no_confirm", seen - start, presses

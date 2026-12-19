@@ -1879,6 +1879,7 @@ def test_s1g_mute_buttons_collects_only_voice_group_descriptions_capped(monkeypa
     sim_clock(monkeypatch)
     extra = [ax("AXButton", actions=["AXPress"], Description=f"Btn {i}", Value=f"val-{i}") for i in range(25)]
     group = ax("AXGroup", [
+        ax("AXScrollArea", [ax("AXTextArea", Description="Instructions", Value="user draft")]),
         ax("AXButton", actions=["AXPress"], Description="Mute microphone", Value="Listening"),
         ax("AXButton", actions=["AXPress"], Description="Stop Skydive", Value="Stop"),
     ])
@@ -1887,6 +1888,7 @@ def test_s1g_mute_buttons_collects_only_voice_group_descriptions_capped(monkeypa
         group,
     ], Title="Skydive Launcher")
     after_children = [
+        ax("AXScrollArea", [ax("AXTextArea", Description="Instructions", Value="user draft")]),
         ax("AXButton", actions=["AXPress"], Description="D" * 80, Value="Microphone muted…"),
         ax("AXButton", actions=["AXPress"], Description="   ", Value="hidden"),
         ax("AXStaticText", Value="Talk or type secret"),
@@ -1900,3 +1902,75 @@ def test_s1g_mute_buttons_collects_only_voice_group_descriptions_capped(monkeypa
     assert len(got) == 20 and got[0] == "D" * 60 and got[1] == "Btn 0"
     assert "Private chat title" not in got
     assert not any("val-" in x or "secret" in x or "muted" in x.lower() for x in got)
+
+
+def test_s1g_mute_buttons_without_mute_button_finds_composer_group(monkeypatch, fake_ax):
+    sim_clock(monkeypatch)
+    old_group = ax("AXGroup", [ax("AXButton", actions=["AXPress"], Description="Mute microphone", Value="Listening")])
+    window = ax("AXWindow", [ax("AXButton", Description="Private chat title"), old_group], Title="Skydive Launcher")
+    new_group = ax("AXGroup", [
+        ax("AXStaticText", Value="Talk or type"),
+        ax("AXScrollArea", [ax("AXTextArea", Description="Instructions", Value="user draft")]),
+        ax("AXButton", actions=["AXPress"], Description="Stop Skydive", Value="Stop"),
+        ax("AXGroup", [ax("AXButton", actions=["AXPress"], Description="New label", Value="Microphone muted")]),
+    ])
+
+    def press(el, action="AXPress"):
+        old_group["AXChildren"] = []  # Mute button detached after press (no second press)
+        window["AXChildren"] = [ax("AXButton", Description="Private chat title"), new_group]
+        return 0
+
+    monkeypatch.setattr(skydive, "_ax_rows", lambda: skydive._ax_walk([window]))
+    monkeypatch.setattr(skydive, "_ax_press", press)
+    assert skydive.mute() == (None, 0.0, 1)
+    assert skydive.last_mute_buttons == ["Stop Skydive", "New label"]
+
+
+@pytest.mark.parametrize("bad", ["no_instructions", "no_scroll_area", "window_parent", "wrong_role"])
+def test_s1g_mute_buttons_empty_without_instructions_or_expected_roles(monkeypatch, fake_ax, bad):
+    sim_clock(monkeypatch)
+    old_group = ax("AXGroup", [ax("AXButton", actions=["AXPress"], Description="Mute microphone", Value="Listening")])
+    window = ax("AXWindow", [old_group], Title="Skydive Launcher")
+    if bad == "no_instructions":
+        after = [ax("AXGroup", [ax("AXButton", Description="Stop Skydive")])]
+    elif bad == "no_scroll_area":
+        after = [ax("AXGroup", [ax("AXTextArea", Description="Instructions"),
+                                ax("AXButton", Description="Stop Skydive")])]
+    elif bad == "window_parent":
+        after = [ax("AXScrollArea", [ax("AXTextArea", Description="Instructions")]),
+                 ax("AXButton", Description="Private chat title")]
+    else:
+        after = [ax("AXGroup", [ax("AXScrollArea", [ax("AXButton", Description="Instructions")]),
+                                ax("AXButton", Description="Stop Skydive")])]
+
+    def press(el, action="AXPress"):
+        old_group["AXChildren"] = []
+        window["AXChildren"] = after
+        return 0
+
+    monkeypatch.setattr(skydive, "_ax_rows", lambda: skydive._ax_walk([window]))
+    monkeypatch.setattr(skydive, "_ax_press", press)
+    assert skydive.mute() == (None, 0.0, 1)
+    assert skydive.last_mute_buttons == []
+
+
+def test_s1g_mute_buttons_excludes_static_text_values_and_window_siblings(monkeypatch, fake_ax):
+    sim_clock(monkeypatch)
+    old_group = ax("AXGroup", [ax("AXButton", actions=["AXPress"], Description="Mute microphone", Value="Listening")])
+    window = ax("AXWindow", [ax("AXButton", Description="Private chat title"), old_group], Title="Skydive Launcher")
+    composer = ax("AXGroup", [
+        ax("AXStaticText", Value="Talk or type secret"),
+        ax("AXScrollArea", [ax("AXTextArea", Description="Instructions", Value="user draft")]),
+        ax("AXButton", Description="Mic state", Value="secret value"),
+        ax("AXButton", Description="   ", Value="blank desc"),
+    ])
+
+    def press(el, action="AXPress"):
+        old_group["AXChildren"] = []
+        window["AXChildren"] = [ax("AXButton", Description="Private chat title"), composer]
+        return 0
+
+    monkeypatch.setattr(skydive, "_ax_rows", lambda: skydive._ax_walk([window]))
+    monkeypatch.setattr(skydive, "_ax_press", press)
+    assert skydive.mute() == (None, 0.0, 1)
+    assert skydive.last_mute_buttons == ["Mic state"]
