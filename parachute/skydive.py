@@ -507,29 +507,45 @@ def _press(key: int, flags: int = 0) -> None:
     time.sleep(0.03)
 
 
-def open() -> None:
-    """Launch Skydive if needed and make its panel visible (Control+Space only if not visible)."""
+def open(cancelled=None) -> None:
+    """Launch Skydive if needed and make its panel visible (Control+Space only if not visible).
+    cancelled(): checked between steps and inside waits; once true, returns without starting the next step."""
+    stopped = cancelled or (lambda: False)
+    if stopped():
+        return
     _check_accessibility()
     if not is_running():
         ws = NSWorkspace.sharedWorkspace()
         url = ws.URLForApplicationWithBundleIdentifier_(APP_BUNDLE_ID)
         if url is None:
             raise RuntimeError(f"{APP_BUNDLE_ID} is not installed")
+        if stopped():
+            return
         ws.openApplicationAtURL_configuration_completionHandler_(url, NSWorkspaceOpenConfiguration.configuration(), None)
-        if not _wait(is_running, 10):
+        if not _wait(lambda: stopped() or is_running(), 10):
             raise RuntimeError("Skydive did not start within 10 s")
-        _wait(is_visible, 2)  # it may show its panel by itself on launch
+        if stopped():
+            return
+        _wait(lambda: stopped() or is_visible(), 2)  # it may show its panel by itself on launch
+    if stopped():
+        return
     if not is_visible() and _app_hidden():  # _hide_app hid it: show it the same way, then press only if needed
         for app in _apps():
+            if stopped():
+                return
             app.unhide()
-        _wait(is_visible, 1)
+        _wait(lambda: stopped() or is_visible(), 1)
+    if stopped():
+        return
     if not is_visible():
         _press(_SPACE, _CTRL)
-        if not _wait(is_visible, 2):
+        if not _wait(lambda: stopped() or is_visible(), 2):
             print(f"skydive: open_failed {_ax_diagnostic()}", file=sys.stderr, flush=True)
             raise RuntimeError("Skydive panel did not appear after Control+Space")
+    if stopped():
+        return
     # the panel renders lazily, and may open straight into the voice pill or "connecting"
-    _wait(lambda: any(_ax_named(rows, x) for rows in [_ax_rows()] for x in (INSTRUCTIONS, EXPAND, CANCEL)), 2)
+    _wait(lambda: stopped() or any(_ax_named(rows, x) for rows in [_ax_rows()] for x in (INSTRUCTIONS, EXPAND, CANCEL)), 2)
 
 
 def _ax_diagnostic() -> str:

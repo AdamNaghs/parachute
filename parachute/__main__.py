@@ -44,8 +44,9 @@ class _Early:
     def __init__(self):
         self.fed = (0, 0.0, 0)  # (samples the capture has fed, clock() when its newest block came, samples fed by the
         # end of its last block the VAD called speech): one tuple, so a reader never sees half an update
-        self.live = self.opened = self.audio = None  # the Live worker; the pool's job (S1c steps 1-3); the whole
-        # utterance (_listen)
+        self.live = self.opened = self.preparing = self.audio = None  # Live worker; confirm job; KWS open job; audio
+        self.early_open = self.early_open_wasted = False  # S1f item 9: opened at the KWS trigger; wasted on no confirm
+        self.t_open_done = self.open_wait_s = self.early_mute_fail = None  # S1f item 9
         self.t_kws = self.t_confirm = self.t_open = self.t_mic_on = self.t_muted = self.t_unmute = None  # S1e: the
         # stages: the KWS trigger, the stream's confirmation, the panel up, ensure_voice True, the mute, the unmute
         self.mute_fail = self.connect_s = self.mute_s = None  # S1e: skydive.mute()'s fail label; how long it read
@@ -348,6 +349,9 @@ class Controller:
         early = _Early() if self._starts_while_talking(voice, sky_busy) else None  # S1
         if early:
             early.t_kws = t_kws  # S1e: confirm_s and first_box_s count from the KWS trigger
+            if not self.sky.is_visible():  # S1f item 9: open Skydive at the trigger (no ensure_voice until confirm)
+                early.early_open = True
+                early.preparing = self.pool.submit(self._early_prepare, early)
         warm = warm_at = None
         if self.cfg.skydive.prewarm and not early and not sky_busy and not self.active and not self.sky.is_visible():
             self._flush_mic()
@@ -359,16 +363,20 @@ class Controller:
             if early and early.opened:
                 return self._early_finish(early, text, w)
         except BaseException:  # S1d: the capture or the transcription failed: no draft or open mic outlives it
-            if early and early.opened:
+            if early and (early.opened or early.preparing):
                 early.cancel = True  # S1e: a mute still waiting for Skydive's connection ends now
-                try:
-                    early.opened.result()  # the rounds end at e.stop (_listen set it): wait for one in flight
-                except Exception:
-                    pass  # the open's own error: the one raised here is reported
-                self._voice_mute()
-                self._early_clear(early)
+                if early.opened:
+                    try:
+                        early.opened.result()  # the rounds end at e.stop (_listen set it): wait for one in flight
+                    except Exception:
+                        pass  # the open's own error: the one raised here is reported
+                    self._voice_mute()
+                    self._early_clear(early)
+                else:
+                    self._early_abort(early, "error")
             raise
-        parsed = parse_command(text, w)
+        early_pre = bool(early and early.preparing and not early.opened)  # S1f item 9: opened, never confirmed
+        parsed = None if text is None else parse_command(text, w)
         if parsed == ("wake", "short_command"):  # "Compute a": a bare wake (reason only; the text is debug-only)
             self.ledger.log("short_command")
         if parsed and parsed[0] == "wake" and not heard_by_skydive:  # bare "Computah": chime, then the command
@@ -400,11 +408,15 @@ class Controller:
         if text is None:  # "Computah", then nothing: quietly back to listening for the wake word
             if busy_box and self._shows_box():
                 self._hide_box()
+            if early_pre:
+                return self._early_abort(early, "no_followup")
             self.ledger.log("no_followup")
             return self._waste(warm_at)
         if parsed is None or (parsed[0] == "wake" and not heard_by_skydive):
             if busy_box and self._shows_box():
                 self._hide_box()
+            if early_pre:
+                return self._early_abort(early, "false_trigger", text=text)
             self.ledger.log("false_trigger", text=text)
             return self._waste(warm_at)
         kind, cmd = parsed
@@ -413,6 +425,8 @@ class Controller:
         if kind == "stop":
             if busy_box and self._shows_box():
                 self._hide_box()
+            if early_pre:
+                return self._early_abort(early, "stop")
             if not self.active and not (self.sky.is_visible() or self.sky.launcher_on_screen()):  # nothing to stop
                 self.ledger.log("stop_ignored")
                 return
@@ -495,24 +509,97 @@ class Controller:
         n = e.fed[0] + len(block)
         e.fed = (n, self.clock(), n if speech else e.fed[2])  # one assignment: the pool reads the triple
 
+    def _early_mute_open(self, e: "_Early") -> None:
+        """S1f item 9: if opening left Skydive listening (remembered voice mode), mute at once (Mute, else
+        ensure_typing). Never quits Skydive; records early_mute_fail if the mute failed."""
+        if not self.sky.mic_active():
+            return
+        fail, connect_s, presses = self.sky.mute(cancelled=lambda: self._down or e.cancel)
+        e.connect_s, e.mute_presses = round(connect_s, 2), presses
+        if fail or self.sky.mic_active():
+            e.early_mute_fail = fail or "still_listening"
+            self.sky.ensure_typing()
+
+    def _early_prepare(self, e: "_Early") -> None:
+        """S1f item 9, on the pool from the KWS trigger: open Skydive, ensure_composer, mute if it came up listening,
+        and clear only a Parachute-owned draft (item 10). Never calls ensure_voice."""
+        if not self.active:
+            self.active, self.session_start = True, e.t_kws
+            self._flush_mic()
+        e.step = "open"
+        if not self.sky.is_visible():
+            self.sky.open(cancelled=lambda: self._down or e.cancel)
+        if self._down or e.cancel:
+            if self.sky.mic_active():
+                self._early_mute_open(e)
+            return
+        e.t_open, e.step = self.clock(), "ensure_composer"
+        composer_ok = self.sky.ensure_composer()
+        self._early_mute_open(e)  # Skydive must never listen before confirmation (even if composer failed)
+        if not composer_ok:
+            raise skydive.NoComposer()
+        self._clear_draft(owned=True)  # item 10: never wipe unowned text before confirmation
+        e.t_open_done = self.clock()
+
+    def _early_abort(self, e: "_Early", reason: str, text: str | None = None) -> None:
+        """S1f item 9: pre-confirmation exit (false trigger, no_followup, stop, error). Wait for the early open (after
+        cancelling it), mute if listening (never quit), log on the existing end record, and hide via P5 only."""
+        e.cancel = True
+        failed = None
+        try:
+            e.preparing.result()
+        except (RuntimeError, PermissionError) as err:
+            failed = err
+        except Exception as err:
+            failed = RuntimeError(type(err).__name__)
+        if self.sky.mic_active() and not e.early_mute_fail:
+            if not self.sky.ensure_typing() and self.sky.mic_active():
+                e.early_mute_fail = "still_listening"
+        meta = {"early_open": True, "open_s": None if e.t_open is None else round(e.t_open - e.t_kws, 2),
+                **({"mute_fail": e.early_mute_fail} if e.early_mute_fail else {})}
+        if failed is not None:
+            self._error(e.step, failed, **meta)
+            return self._end("error", minimize_only=True)
+        if reason in ("false_trigger", "no_followup"):
+            e.early_open_wasted = True
+            meta["early_open_wasted"] = True
+            self.ledger.log(reason, **({"text": text} if reason == "false_trigger" else {}), **meta)
+        elif reason == "stop" and (self.sky.is_visible() or self.sky.launcher_on_screen()):
+            try:
+                self.sky.stop_task()
+            except (RuntimeError, PermissionError) as err:
+                self._error("stop_task", err)
+        self._end(reason, minimize_only=True)  # P5 hide only, never minimize_verified's quit or failsafe
+
     def _early_open(self, e: "_Early", w) -> None:
-        """S1c, on the pool (its one thread) while the user is still talking. Step 1: open Skydive, clear its stale
-        draft, turn its voice on and mute it at once. Step 2: wait until its voice session looks ready. Step 3 (S1d):
+        """S1c, on the pool (its one thread) while the user is still talking. Step 1: open Skydive (or wait for
+        item 9's early open started at the KWS trigger), ensure_composer, clear Parachute's owned draft, turn voice
+        on and mute it at once. Step 2: wait until its voice session looks ready. Step 3 (S1d):
         the typing rounds, then at a pause Return, the unmute and the chime: Skydive hears the rest after the typed
         start. Unmutes nothing once the utterance is over (e.stop: _early_finish takes it from there,
         Skydive still muted) or Parachute quits. No _quiet_before_speak: in this mode the mic comes on mid-speech.
         A Mute press that still fails: S1b for this command, by voice: nothing typed, Skydive (listening anyway)
         hears the rest, the chime now, as busy_listen does; the words before its capture may be missed. Errors
         re-raise from e.opened.result(), with e.step."""
-        if not self.active:
-            self.active, self.session_start = True, e.t_confirm
-            self._flush_mic()
-        if not self.sky.is_visible():
-            self.sky.open()
-        e.t_open, e.step = self.clock(), "ensure_composer"
-        if not self.sky.ensure_composer():  # the voice pill that won't expand: no field for the prefix
-            raise skydive.NoComposer()
-        self._clear_draft()
+        if e.preparing is not None:
+            e.preparing.result()
+            e.open_wait_s = (0.0 if e.t_open_done is not None and e.t_open_done <= e.t_confirm
+                             else round(max(0.0, self.clock() - e.t_confirm), 2))
+            if self._down or e.cancel:
+                return
+            if not self.sky.is_visible():
+                self.sky.open(cancelled=lambda: self._down or e.cancel)
+                e.t_open = e.t_open_done = self.clock()
+        else:
+            if not self.active:
+                self.active, self.session_start = True, e.t_confirm
+                self._flush_mic()
+            if not self.sky.is_visible():
+                self.sky.open(cancelled=lambda: self._down or e.cancel)
+            e.t_open, e.step = self.clock(), "ensure_composer"
+            if not self.sky.ensure_composer():  # the voice pill that won't expand: no field for the prefix
+                raise skydive.NoComposer()
+            self._clear_draft(owned=True)  # item 10: never wipe unowned text
         e.step = "ensure_voice"
         if not self.sky.ensure_voice():
             raise RuntimeError("Skydive didn't start listening")
@@ -712,6 +799,10 @@ class Controller:
         end_mute_s = round(self.clock() - self.heard_at, 2) if muted and (e.unmuted or e.mute_failed) else None
         gap = self._gap_words(e) if count_gap and muted and not self._down else None
         span = lambda a, b: None if a is None or b is None else round(a - b, 2)  # noqa: E731
+        open_from = e.t_kws if e.early_open else e.t_confirm
+        voice_from = (max(e.t_open_done, e.t_confirm)
+                      if e.early_open and e.t_open_done is not None and e.t_confirm is not None
+                      else e.t_confirm if e.early_open else e.t_open)
         if e.t_mic_on is not None:
             self.ledger.log("early_voice", mic_on_s=round(e.t_mic_on - e.t_confirm, 2), ready_wait_s=e.ready_wait_s,
                             captured_while_muted=e.captured_while_muted, prefix_words=e.prefix_words,
@@ -719,9 +810,10 @@ class Controller:
                             return_ok=e.return_ok, mute_failed=e.mute_failed, handover=e.handover, rounds=e.rounds,
                             decode_s=round(e.decode_s, 2), type_s=round(e.type_s, 2),
                             return_to_unmute_s=e.return_to_unmute_s, resumed=e.resumed, end_mute_s=end_mute_s,
-                            mute_fail=e.mute_fail, connect_s=e.connect_s, mute_s=e.mute_s,
-                            confirm_s=span(e.t_confirm, e.t_kws), open_s=span(e.t_open, e.t_confirm),
-                            voice_s=span(e.t_mic_on, e.t_open), first_box_s=span(e.t_box, e.t_kws),
+                            mute_fail=e.mute_fail or e.early_mute_fail, connect_s=e.connect_s, mute_s=e.mute_s,
+                            confirm_s=span(e.t_confirm, e.t_kws), open_s=span(e.t_open, open_from),
+                            open_wait_s=e.open_wait_s, voice_s=span(e.t_mic_on, voice_from),
+                            first_box_s=span(e.t_box, e.t_kws), early_open=e.early_open,
                             fallback="voice" if e.mute_failed else None, mute_presses=e.mute_presses)
 
     def _early_finish(self, e: "_Early", text: str, w) -> None:
@@ -794,7 +886,7 @@ class Controller:
             self._error(e.step, failed, **getattr(failed, "flags", {}))  # S1f: NoKeyboard's owner, frontmost_changed
             if e.step == "mute" and e.mute_fail:  # S1f: Skydive's voice neither muted nor listening: say it again
                 self.last_error = VOICE_REPEAT
-            return self._end("error")  # the fail-safe checks Skydive isn't left listening
+            return self._end("error", minimize_only=e.early_open and e.t_mic_on is None)  # never quit pre-voice
         if self._down:  # Parachute is quitting: shutdown ends the session ("exit")
             return
         self._read_usage()
@@ -1096,30 +1188,31 @@ class Controller:
         self.usage = {**u, "seen_at": round(time.time(), 1)}
         self.ledger.save_usage(self.usage)
 
-    def _end_session(self) -> str:
+    def _end_session(self, minimize_only: bool = False) -> str:
         sd = self.cfg.skydive
         self._read_usage()  # the last look before the panel goes
         try:
             # minimize_verified mutes inside end_session; plain minimize doesn't, so mute the mic we turned on
-            action = sd.end_action
-            if self.voiced and action == "minimize" and not self.sky.busy() and not self.sky.ensure_typing():
+            action = "minimize" if minimize_only else sd.end_action
+            if not minimize_only and self.voiced and action == "minimize" and not self.sky.busy() \
+                    and not self.sky.ensure_typing():
                 action = "minimize_verified"  # T2: not muted (it won't take the keyboard to): quit if it still listens
             return self.sky.end_session(action)
         except (RuntimeError, PermissionError) as e:
             self._error("end_session", e)
             return "error"
 
-    def _end(self, reason: str) -> None:
+    def _end(self, reason: str, minimize_only: bool = False) -> None:
         self._late_mute()  # S1: before end_session reads or presses anything
         self.held = None  # a held command never outlives its session, and "stop" drops it
-        step = self._end_session()
+        step = self._end_session(minimize_only=minimize_only)
         if step == "busy" and reason != "exit":  # nothing was pressed: keep watching, the done rule ends it
             # shortcut: no cap if busy never clears (e.g. a stuck overlay); add one if the ledger ever shows it
             if not self.active:  # "stop" on a hand-opened Skydive: supervise it from now on
                 self.active, self.session_start = True, self.clock()
             self.busy_seen, self.last_busy, self.linger_until = True, self.clock(), None
             return
-        if reason == "error":  # we may have pressed Control+Space and lost the panel: verify it isn't listening
+        if reason == "error" and not minimize_only:  # we may have pressed Control+Space and lost the panel
             try:
                 self.sky.failsafe()
             except (RuntimeError, PermissionError) as e:

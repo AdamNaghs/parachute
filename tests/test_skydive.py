@@ -1736,3 +1736,23 @@ def test_probe_panel_verdict():
         f"FAIL: panel still on screen; keyboard at {skydive.APP_BUNDLE_ID}")
     assert probe.panel_verdict(False, None) == "FAIL: keyboard at None"  # AX lost track
     assert "s" in probe.EXTRA and "s" not in probe.STEPS  # only when asked for, like p
+
+
+# --- S1f item 9: open() checks cancelled between steps and inside waits ---
+
+def test_open_stops_between_steps_when_cancelled(monkeypatch):
+    f = FakeSkydive(monkeypatch, "hidden")
+    f.running = False
+    steps, cancel = [], {"flag": False}
+    monkeypatch.setattr(skydive, "NSWorkspace", SimpleNamespace(sharedWorkspace=lambda: SimpleNamespace(
+        URLForApplicationWithBundleIdentifier_=lambda bid: "url",
+        openApplicationAtURL_configuration_completionHandler_=lambda *a: steps.append("launch"))))
+    monkeypatch.setattr(skydive, "NSWorkspaceOpenConfiguration", SimpleNamespace(configuration=lambda: "cfg"))
+
+    def fake_wait(pred, timeout_s, step_s=0.1):
+        steps.append(("wait", timeout_s))
+        cancel["flag"] = True  # cancel arrives during the very first wait
+        return pred()
+    monkeypatch.setattr(skydive, "_wait", fake_wait)
+    skydive.open(cancelled=lambda: cancel["flag"])
+    assert steps == ["launch", ("wait", 10)] and f.keys == []  # never reached unhide, Control+Space, or lazy wait

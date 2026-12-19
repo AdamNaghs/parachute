@@ -113,6 +113,15 @@ class Sky:
         self.calls.append(("end_session", action))
         return self.end_step
 
+    def open(self, cancelled=None):
+        self.calls.append(("open",))
+        self.visible = True
+        return True
+
+    def clear_draft(self, owned=False):
+        self.calls.append(("clear_draft",))
+        return 0
+
     def __getattr__(self, name):
         return lambda *a: self.calls.append((name, *a)) or True
 
@@ -3007,8 +3016,9 @@ def test_s1d_types_as_it_hears_then_at_a_pause_returns_unmutes_and_chimes(early,
                      "unmute_via": "unmute", "gap_words": 0, "return_ok": True, "mute_failed": False,
                      "handover": "pause", "rounds": 3, "decode_s": 0.0, "type_s": 0.0, "return_to_unmute_s": 0.0,
                      "resumed": 0, "end_mute_s": 0.31, "mute_fail": None, "connect_s": 0.0, "mute_s": 0.0,
-                     "confirm_s": 0.4, "open_s": 0.8, "voice_s": 0.05,  # S1e: the stages, from the KWS trigger
-                     "first_box_s": None, "fallback": None, "mute_presses": 1}  # counts, times, booleans and fixed labels: never the words
+                     "confirm_s": 0.4, "open_s": 1.2, "open_wait_s": 0.8, "voice_s": 0.05,  # S1e/S1f: from KWS trigger
+                     "first_box_s": None, "early_open": True, "fallback": None,
+                     "mute_presses": 1}  # counts, times, booleans and fixed labels: never the words
     assert (ev[1]["text"], ev[1]["delivery"], ev[1]["voice_listen_s"]) == (ONE_BREATH[10:], "early_voice", 1.7)
     assert early.pings == [m.HELPER_PING_S] and fake_live.calls == []  # the gate's ping; no live box in this mode
 
@@ -3100,10 +3110,17 @@ def test_s1d_counts_the_words_said_between_the_last_silence_check_and_the_unmute
     assert early_fields(early, "gap_words", "return_to_unmute_s") == {"gap_words": 2, "return_to_unmute_s": 0.3}
 
 
-def test_s1_never_opens_on_the_kws_alone(early):
+def test_s1_never_opens_on_the_kws_alone(early, monkeypatch):
+    early.sky.end_step = "visible_idle"
+    early.sky.hide_again = lambda cancel=None, icon=False: GONE
+    early.ctl.hider = SyncPool()
     early.go("Hello there", heard={3: "Hello", 6: "Hello there"})
-    assert early.sky.calls == [] and early.ctl.pool.jobs == []
-    assert [e["event"] for e in early.events()] == ["wake", "false_trigger"]
+    assert names(early.sky) == ["open", "ensure_composer", "clear_draft", "end_session"]
+    assert early.ctl.hiding is not None
+    poll(early, 4)
+    ev = [e for e in early.events()]
+    assert [e["event"] for e in ev] == ["wake", "false_trigger", "session_end"]
+    assert ev[1]["early_open"] is True and ev[1]["early_open_wasted"] is True
 
 
 @pytest.mark.parametrize("lag, micwatch, waited, seen, fed", [(0.4, True, 0.4, True, 17),  # capturing() read true
@@ -3310,7 +3327,8 @@ def test_s1_every_failure_mutes_and_ends(early, fail, step):
     early.unmutes = "none" if fail == "no_unmute" else "unmute"
     early.go(ONE_BREATH)
     cleanup = ["clear_draft"] if fail in ("not_typed", "no_return") else []
-    expected = ["ensure_typing", *cleanup, "end_session", "failsafe"]
+    expected = (["end_session"] if fail in ("no_composer", "not_listening")
+                else ["ensure_typing", *cleanup, "end_session", "failsafe"])
     assert names(early.sky)[-len(expected):] == expected
     assert not early.sky.mic
     errors = [e for e in early.events() if e["event"] == "skydive_error"]
@@ -3427,6 +3445,7 @@ def test_s1e_a_cancel_mid_connect_ends_the_mute_wait_at_once_and_types_nothing(e
     transcription raising) or a quit (1 s into the wait): the wait ends at once (no 8 s), nothing is typed or
     unmuted, no S1b; the existing end path closes the voice (ensure_typing)."""
     early.connect = 99
+    early.sky.visible = True  # test post-confirm cancel mid-connect (pre-confirm cancel is tested by item 9)
     said = {"stop": "Computah, stop", "false_trigger": "Hello there"}.get(comes, ONE_BREATH)
     if comes == "error":
         early.stt.transcribe = lambda audio: 1 / 0
@@ -3443,7 +3462,7 @@ def test_s1e_a_cancel_mid_connect_ends_the_mute_wait_at_once_and_types_nothing(e
     else:
         early.go(said, ready=12 if comes == "quit" else 99)  # 99: the job waits for _early_finish's cancel
     n = names(early.sky)
-    assert n[:5] == OPENED and not {"type_draft", "send_prefix", "submit_draft", "unmute"} & set(n)
+    assert n[:4] == OPENED[1:] and not {"type_draft", "send_prefix", "submit_draft", "unmute"} & set(n)
     assert "ensure_typing" in n and not early.sky.mic and early.chimes == [] and early.e.step == "mute"
     assert not early.e.mute_failed and early.e.connect_s == pytest.approx(1.0 if comes == "quit" else 0.0, abs=0.06)
     if comes in ("stop", "false_trigger"):
@@ -3478,12 +3497,13 @@ def test_s1e_logs_the_stage_timings_from_the_kws_trigger(early):
     """confirm_s: the KWS trigger to the stream's confirmation (block 5: 0.4 s); open_s: to the panel up (the pool
     from block 15, the open 0.2 s); voice_s: to ensure_voice True (0.3 s); mute_s: to the mute (1.5 s connecting)."""
     early.late, early.connect = 0.3, 1.5
-    early.sky.open = lambda: early.sky.calls.append(("open",)) or setattr(early.clock, "t", early.clock.t + 0.2)
+    early.sky.open = lambda cancelled=None: early.sky.calls.append(("open",)) or setattr(early.clock, "t", early.clock.t + 0.2)
     early.go(ONE_BREATH, ready=15, n=50)
     finish_pause(early)
-    assert early_fields(early, "confirm_s", "open_s", "voice_s", "mic_on_s", "connect_s", "mute_s",
-                        "first_box_s") == {"confirm_s": 0.4, "open_s": 1.3, "voice_s": 0.3, "mic_on_s": 1.6,
-                                           "connect_s": 1.5, "mute_s": 1.5, "first_box_s": None}  # box off
+    assert early_fields(early, "confirm_s", "open_s", "open_wait_s", "voice_s", "mic_on_s", "connect_s", "mute_s",
+                        "first_box_s", "early_open") == {
+        "confirm_s": 0.4, "open_s": 1.9, "open_wait_s": 1.3, "voice_s": 0.3, "mic_on_s": 1.8,
+        "connect_s": 1.5, "mute_s": 1.5, "first_box_s": None, "early_open": True}  # box off
 
 
 # --- S1f items 10-13 (A1's re-check of 4c7151d)
@@ -3994,3 +4014,284 @@ def test_shutdown_with_a_warm_in_flight_doesnt_hang(env):
         release.set()
         if env.ctl.warm_job is not None:
             env.ctl.warm_job.result(timeout=2)
+
+
+# --- S1f item 9: open Skydive at the KWS trigger (no ensure_voice until confirmation) ---
+
+def _record_open_and_clear(env, on_open=None, on_clear=None):
+    clears = []
+
+    def fake_open(cancelled=None):
+        env.sky.calls.append(("open",))
+        env.sky.visible = True
+        if on_open:
+            on_open(cancelled)
+
+    def fake_clear(owned=False):
+        clears.append(owned)
+        env.sky.calls.append(("clear_draft",))
+        if on_clear:
+            return on_clear(owned)
+        held, env.sky.draft = env.sky.draft, 0
+        return held
+
+    env.sky.open = fake_open
+    env.sky.clear_draft = fake_clear
+    return clears
+
+
+def _run_capture_with_early_pool(early, monkeypatch, texts, heard, run_at=0, n=30):
+    EarlyLive.heard = heard
+    said = early.words(99) if callable(early.words) else early.words
+    flags = [i == 0 or any(a < (i + 1) / 10 and b > i / 10 for _, a, b in said) for i in range(n + 1)]
+    early.snapshot = None
+
+    def capture(mic, vad, end_silence_s, max_s, on_block=None):
+        out, t0 = [], early.clock.t
+
+        def due():
+            while len(out) <= n and early.clock.t >= t0 + len(out) / 10 - 1e-6:
+                idx = len(out)
+                out.append(np.ones(1600, np.float32))
+                on_block(out[-1], bool(flags[idx]))
+                if idx == run_at:
+                    early.ctl.pool.run()
+                    early.snapshot = (list(early.sky.calls), early.e.opened, early.sky.mic)
+            if len(out) > n:
+                early.e.stop.set()
+        early.cap = due
+        while len(out) <= n:
+            early.clock.t = max(early.clock.t, t0 + len(out) / 10)
+            due()
+            if len(out) > run_at:
+                early.ctl.pool.run()
+        early.cap = None
+        return np.concatenate(out)
+    monkeypatch.setattr(m, "record_utterance", capture)
+    return early.run(list(texts), [])
+
+
+def test_s1f_early_open_starts_at_kws_trigger_before_confirmation(early, monkeypatch):
+    clears = _record_open_and_clear(early)
+    early.late = 0.25
+    _run_capture_with_early_pool(early, monkeypatch, [ONE_BREATH], {5: "Computah,"}, run_at=0)
+    calls_at_block0, opened_at_block0, mic_at_block0 = early.snapshot
+    assert opened_at_block0 is None and mic_at_block0 is False
+    assert calls_at_block0 == [("open",), ("ensure_composer",), ("clear_draft",)]
+    assert clears == [True]
+    finish_pause(early)
+    assert early_fields(early, "early_open", "open_s", "open_wait_s", "voice_s") == {
+        "early_open": True, "open_s": 0.0, "open_wait_s": 0.0, "voice_s": 0.25}
+
+
+def test_s1f_early_open_never_calls_ensure_voice_before_confirmation(early, monkeypatch):
+    _record_open_and_clear(early)
+    _run_capture_with_early_pool(early, monkeypatch, ["Hello there"], {3: "Hello", 6: "Hello there"}, run_at=0)
+    assert "ensure_voice" not in names(early.sky) and not early.sky.mic
+    assert early.snapshot[0] == [("open",), ("ensure_composer",), ("clear_draft",)]
+
+
+@pytest.mark.parametrize("mode", ["mute_ok", "mute_fails_fallback", "both_fail"])
+def test_s1f_early_open_mutes_at_once_if_panel_opens_listening(early, monkeypatch, mode):
+    order = []
+
+    def on_open(cancelled):
+        order.append("open")
+        early.sky.mic = True  # Skydive remembered voice mode
+
+    clears = _record_open_and_clear(early, on_open=on_open, on_clear=lambda owned: order.append("clear") or 0)
+    ensure_typing = early.sky.ensure_typing
+
+    def tracked_ensure_typing():
+        order.append("ensure_typing")
+        if mode == "both_fail":
+            early.sky.calls.append(("ensure_typing",))
+            return False  # stays listening despite both mute and ensure_typing failing
+        return ensure_typing()
+    early.sky.ensure_typing = tracked_ensure_typing
+    early.sky.quit = lambda: pytest.fail("pre-confirm early open must never quit Skydive")
+    early.sky.failsafe = lambda: pytest.fail("pre-confirm early open must never call failsafe")
+    early.mutes = True if mode == "mute_ok" else "no_button"
+    _run_capture_with_early_pool(early, monkeypatch, ["Hello there"], {3: "Hello"}, run_at=0)
+    assert clears == [True] and "ensure_voice" not in names(early.sky)
+    assert order.index("open") < order.index("clear")
+    if mode == "mute_ok":
+        assert "mute" in names(early.sky) and not early.sky.mic
+    elif mode == "mute_fails_fallback":
+        assert "mute" in names(early.sky) and "ensure_typing" in order and not early.sky.mic
+    else:
+        ev = next(e for e in early.events() if e["event"] == "false_trigger")
+        assert ev["mute_fail"] == "no_button" and ev["early_open"] is True and ev["early_open_wasted"] is True
+        assert ended(early)[-1]["end_reason"] == "false_trigger"
+
+
+def test_s1f_early_open_false_trigger_hides_via_p5_and_logs_wasted(early, monkeypatch):
+    _record_open_and_clear(early, on_open=lambda c: setattr(early.clock, "t", early.clock.t + 0.3))
+    early.sky.end_step = "visible_idle"
+    early.sky.last_hide = {"keyboard": "other", "hide_steps": ["app_hide"], "on_screen_after": True,
+                           "ax_hidden_after": True}
+    tries = []
+    early.sky.hide_again = lambda cancel=None, icon=False: tries.append("retry") or GONE
+    early.ctl.hider = SyncPool()
+    early.sky.quit = lambda: pytest.fail("never quit Skydive")
+    early.sky.failsafe = lambda: pytest.fail("never call failsafe")
+    _run_capture_with_early_pool(early, monkeypatch, ["Hello there"], {3: "Hello"}, run_at=0)
+    assert ("end_session", "minimize") in early.sky.calls
+    assert not any(c == ("end_session", "minimize_verified") for c in early.sky.calls)
+    poll(early, 4)
+    assert tries == ["retry"] and ended(early)[-1]["end_step"] == "minimize"
+    ft = next(e for e in early.events() if e["event"] == "false_trigger")
+    assert (ft["early_open"], ft["early_open_wasted"], ft["open_s"]) == (True, True, 0.3)
+
+
+@pytest.mark.parametrize("reason", ["false_trigger", "stop", "no_followup", "error"])
+def test_s1f_early_open_pre_confirm_exits_hide_via_p5_never_quit_or_failsafe(early, monkeypatch, reason):
+    def on_open(cancelled):
+        if reason == "error":
+            raise RuntimeError("open boom")
+    _record_open_and_clear(early, on_open=on_open)
+    early.sky.end_step = "visible_idle"
+    tries = []
+    early.sky.hide_again = lambda cancel=None, icon=False: tries.append("retry") or GONE
+    early.ctl.hider = SyncPool()
+    early.sky.quit = lambda: pytest.fail("never quit Skydive")
+    early.sky.failsafe = lambda: pytest.fail("never call failsafe")
+    if reason == "no_followup":
+        monkeypatch.setattr(early.ctl, "_listen", lambda followup=False, live_wake=None, early=None: None)
+        early.say()
+    elif reason == "stop":
+        _run_capture_with_early_pool(early, monkeypatch, ["Computah, stop"], {3: "Computah, stop"}, run_at=0)
+    else:
+        _run_capture_with_early_pool(early, monkeypatch, ["Hello there"], {3: "Hello"}, run_at=0)
+    assert ("end_session", "minimize") in early.sky.calls
+    assert "quit" not in names(early.sky) and "failsafe" not in names(early.sky)
+    poll(early, 4)
+    assert tries == ["retry"]
+    ev_name = {"false_trigger": "false_trigger", "stop": "session_end", "no_followup": "no_followup",
+               "error": "skydive_error"}[reason]
+    ev = next(e for e in early.events() if e["event"] == ev_name)
+    if reason != "stop":
+        assert ev["early_open"] is True
+    if reason in ("false_trigger", "no_followup"):
+        assert ev["early_open_wasted"] is True
+    else:
+        assert next(e for e in early.events() if e["event"] == "session_end")["end_reason"] == reason
+
+
+def test_s1f_confirmation_during_early_open_waits_then_calls_ensure_voice(early, monkeypatch):
+    early.ctl.pool = ThreadPoolExecutor(1, thread_name_prefix="skydive")
+    in_open, release = threading.Event(), threading.Event()
+    clears = _record_open_and_clear(early, on_open=lambda c: (in_open.set(), release.wait(5),
+                                                              setattr(early.clock, "t", early.clock.t + 0.6)))
+    early.late = 0.2
+    voice_started_while_blocked = []
+    voice_done = threading.Event()
+    ensure_voice = early.sky.ensure_voice
+
+    def tracked_voice():
+        if not release.is_set():
+            voice_started_while_blocked.append(True)
+        ok = ensure_voice()
+        voice_done.set()
+        return ok
+    early.sky.ensure_voice = tracked_voice
+    EarlyLive.heard = {5: "Computah,"}
+
+    def capture(mic, vad, end_silence_s, max_s, on_block=None):
+        out = []
+        for i in range(31):
+            early.clock.t += 0.1 if i else 0.0
+            out.append(np.ones(1600, np.float32))
+            on_block(out[-1], True)
+            if i == 0:
+                assert in_open.wait(2)
+            if i == 6:
+                assert early.e.opened is not None and not voice_started_while_blocked
+                release.set()
+                assert voice_done.wait(2)
+        early.e.stop.set()
+        return np.concatenate(out)
+    monkeypatch.setattr(m, "record_utterance", capture)
+    try:
+        early.run([ONE_BREATH], [])
+    finally:
+        release.set()
+        early.ctl.pool.shutdown(wait=True)
+    assert not voice_started_while_blocked and clears == [True]
+    assert names(early.sky)[:5] == OPENED
+    ev = early_fields(early, "early_open", "open_s", "open_wait_s", "voice_s")
+    assert ev["early_open"] is True and ev["open_wait_s"] > 0 and ev["voice_s"] == 0.2
+
+
+@pytest.mark.parametrize("gate", ["off", "whisper", "no_helper", "busy", "visible"])
+def test_s1f_no_early_open_when_s1_off_or_visible(early, monkeypatch, gate):
+    early.cfg.skydive.start_while_talking = gate != "off"
+    early.stt.backend = "whisper" if gate == "whisper" else "parakeet"
+    early.helper = None if gate == "no_helper" else "OK ready"
+    early.sky.working = gate == "busy"
+    early.sky.visible = gate == "visible"
+    if gate == "visible":
+        clears = _record_open_and_clear(early)
+        early.go(ONE_BREATH)
+        finish_pause(early)
+        assert early.e.preparing is None and early.e.early_open is False and clears == [True]
+        assert early_fields(early, "early_open", "open_wait_s") == {"early_open": False, "open_wait_s": None}
+    else:
+        monkeypatch.setattr(m, "record_utterance", lambda *a: BLOCK)
+        monkeypatch.setattr(m, "Live", FakeLive)
+        early.run(["Computah, open Safari", "open Safari"], VOICE_SPEECH)
+        assert early.ctl.pool.jobs == []
+
+
+def test_s1f_false_trigger_during_slow_open_cancels_within_one_step(early, monkeypatch):
+    early.ctl.pool = ThreadPoolExecutor(1, thread_name_prefix="skydive")
+    wait_calls, entered, end_utterance = [], threading.Event(), threading.Event()
+    monkeypatch.setattr(skydive, "_check_accessibility", lambda: None)
+    monkeypatch.setattr(skydive, "is_running", lambda: False)
+    monkeypatch.setattr(skydive, "is_visible", lambda: False)
+    monkeypatch.setattr(skydive, "_press", lambda *a: pytest.fail("cancelled open must not press Control+Space"))
+    monkeypatch.setattr(skydive, "NSWorkspace", SimpleNamespace(sharedWorkspace=lambda: SimpleNamespace(
+        URLForApplicationWithBundleIdentifier_=lambda bid: "url",
+        openApplicationAtURL_configuration_completionHandler_=lambda *a: None)))
+    monkeypatch.setattr(skydive, "NSWorkspaceOpenConfiguration", SimpleNamespace(configuration=lambda: "cfg"))
+
+    def fake_wait(pred, timeout_s, step_s=0.1):
+        wait_calls.append(timeout_s)
+        entered.set()
+        end_utterance.wait(2)
+        return pred()
+    monkeypatch.setattr(skydive, "_wait", fake_wait)
+    early.sky.open = skydive.open
+    early.sky.end_step = "visible_idle"
+    early.sky.hide_again = lambda cancel=None, icon=False: GONE
+    early.ctl.hider = SyncPool()
+
+    def capture(mic, vad, end_silence_s, max_s, on_block=None):
+        assert entered.wait(2)
+        threading.Timer(0.05, end_utterance.set).start()
+        return BLOCK
+    monkeypatch.setattr(m, "record_utterance", capture)
+    try:
+        early.run(["Hello there"], [])
+    finally:
+        end_utterance.set()
+        early.ctl.pool.shutdown(wait=True)
+    assert wait_calls == [10] and ("end_session", "minimize") in early.sky.calls
+
+
+def test_s1f_early_open_clear_draft_passes_owned_true_and_keeps_unowned_text(early, monkeypatch):
+    box, _ = real_field(early, monkeypatch)
+    box["text"] = "user note"
+    _run_capture_with_early_pool(early, monkeypatch, ["Hello there"], {3: "Hello"}, run_at=0)
+    assert box["text"] == "user note"  # never cleared unowned text
+    assert any(e["event"] == "voice_clear_failed" for e in early.events())
+
+
+def test_s1f_early_open_ledger_fields_open_wait_and_voice_s(early, monkeypatch):
+    # Case A: open finishes before confirm -> open_wait_s == 0.0, voice_s from t_confirm
+    _record_open_and_clear(early, on_open=lambda c: setattr(early.clock, "t", early.clock.t + 0.1))
+    early.late = 0.25
+    _run_capture_with_early_pool(early, monkeypatch, [ONE_BREATH], {5: "Computah,"}, run_at=0)
+    finish_pause(early)
+    assert early_fields(early, "early_open", "open_s", "open_wait_s", "voice_s") == {
+        "early_open": True, "open_s": 0.1, "open_wait_s": 0.0, "voice_s": 0.25}
