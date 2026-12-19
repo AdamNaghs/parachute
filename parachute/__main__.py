@@ -538,7 +538,11 @@ class Controller:
         e.connect_s, e.mute_presses = round(connect_s, 2), presses
         if fail or self.sky.mic_active():
             e.early_mute_fail = fail or "still_listening"
-            return bool(self.sky.ensure_typing()) and not self.sky.mic_active()
+            try:
+                return bool(self.sky.ensure_typing()) and not self.sky.mic_active()
+            except Exception as err:
+                debug(f"early: fallback mute failed: {type(err).__name__}")
+                return False
         return True
 
     def _schedule_late_watch(self, e: "_Early") -> None:

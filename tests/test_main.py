@@ -4364,6 +4364,52 @@ def test_a1_3_both_mute_attempts_failing_aborts_open_and_vetoes_confirmation(ear
     assert early.e.cancel is True and early.e.early_mute_fail == "no_button"
 
 
+def test_a1_3_fallback_mute_raising_hides_immediately_and_vetoes_confirmation(early, monkeypatch):
+    def on_open(cancelled):
+        early.sky.mic = True  # reopened listening
+    clears = _record_open_and_clear(early, on_open=on_open)
+    early.mutes = "no_button"
+    snap = {}
+
+    def raising_fallback():
+        early.sky.calls.append(("ensure_typing",))
+        raise RuntimeError("fallback boom")
+
+    early.sky.ensure_typing = raising_fallback
+    early.sky.end_step = "minimize"
+    early.sky.quit = lambda: pytest.fail("never quit")
+    early.sky.failsafe = lambda: pytest.fail("never failsafe")
+    early.ctl.pool = ThreadPoolExecutor(1, thread_name_prefix="skydive")
+    EarlyLive.heard = {5: "Computah,"}
+
+    def capture(mic, vad, end_silence_s, max_s, on_block=None):
+        out = []
+        for i in range(10):
+            early.clock.t += 0.1 if i else 0.0
+            out.append(np.ones(1600, np.float32))
+            on_block(out[-1], True)
+            if i == 1:
+                wait_done = threading.Event()
+                early.e.preparing.add_done_callback(lambda f: wait_done.set())
+                assert wait_done.wait(2)
+                snap["calls"] = list(early.sky.calls)
+                snap["cancel"] = early.e.cancel
+                snap["prep_failed"] = early.e.prep_failed
+                snap["mute_fail"] = early.e.early_mute_fail
+        early.e.stop.set()
+        return np.concatenate(out)
+
+    monkeypatch.setattr(m, "record_utterance", capture)
+    try:
+        early.run([ONE_BREATH], [])
+    finally:
+        early.ctl.pool.shutdown(wait=True)
+    assert ("end_session", "minimize") in snap["calls"]  # hidden immediately, not at capture end
+    assert snap["cancel"] is True and snap["prep_failed"] is True and snap["mute_fail"] == "no_button"
+    assert clears == [] and "ensure_voice" not in names(early.sky) and not early.chimes
+    assert ended(early)[-1]["end_reason"] == "error"
+
+
 @pytest.mark.parametrize("case", ["shutdown_expired", "deferred_busy"])
 def test_a1_4_shutdown_and_deferred_busy_keep_p5_only_with_single_end_owner(early, monkeypatch, case):
     early.sky.quit = lambda: pytest.fail("must never quit Skydive for unresolved speculative open")
