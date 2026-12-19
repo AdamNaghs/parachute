@@ -646,6 +646,20 @@ def _connecting(rows) -> bool:
             or any(lb.lower().startswith("starting voice") for lb in _ax_labels(rows)))
 
 
+def voice_state() -> str:
+    """S1f (A1 #6): one AX read of the voice panel after a failed mute: "muted" (Unmute shown), "connecting",
+    "listening" or "unknown" (none of those, or the read failed)."""
+    try:
+        rows = _ax_rows()
+    except (RuntimeError, PermissionError):
+        return "unknown"
+    if _ax_named(rows, UNMUTE) is not None:
+        return "muted"
+    if _connecting(rows):  # before listening: a chime over a voice that isn't capturing would lose the command
+        return "connecting"
+    return "listening" if _ax_listening(rows) else "unknown"
+
+
 def mute(timeout_s: float = 3.0, connect_cap_s: float = 8.0, cancelled=lambda: False,
          confirm_s: float = 2.0, max_presses: int = 3) -> tuple[str | None, float, int]:
     """S1c/S1e/S1f: AXPress "Mute microphone" (exact label) the moment it's there, then wait up to confirm_s for AX
@@ -726,28 +740,45 @@ def ensure_composer(timeout_s: float = 1.5) -> bool:
 
 
 def _field_text() -> str | None:
-    """The Instructions field's full text, read fresh (a stale AX element can't be trusted); None if absent."""
+    """The Instructions field's full text, read fresh (a stale AX element can't be trusted); None if absent or its
+    AXValue can't be read (unknown, never "")."""
     row = _ax_named(_ax_rows(), INSTRUCTIONS)
-    return None if row is None else str(_ax_attr(row[2], "AXValue") or "")
+    value = None if row is None else _ax_attr(row[2], "AXValue")
+    return None if value is None else str(value)
 
 
-def clear_draft(expect: str | None = None) -> int:
+_owned = None  # S1f: the field value Parachute last verified there (exact read-back), else None. To clear only
+# Parachute's own draft (S1, item 9's early open), call clear_draft(owned=True): never anyone else's text.
+_writing = None  # the text of a write that started against a verified field: its keys may have landed in part
+
+
+def _is_owned(held: str | None) -> bool:
+    """S1f: the field (held: read fresh; None: unknown) is Parachute's: exactly the verified value, or a start of
+    the write in flight (what its keys left)."""
+    return held is not None and (held == _owned or (_writing is not None and _writing.startswith(held)))
+
+
+def clear_draft(owned: bool = False) -> int:
     """AX-clear the Instructions field (drafts survive hide and open). Returns how many characters it held, never
-    the text; RuntimeError if the field is missing or won't clear. expect (S1's draft): clear only if the field
-    holds a start of it (what Parachute's keys left); else RuntimeError, the field left as it is: never clear text
-    Parachute didn't type."""
+    the text; RuntimeError if the field is missing or won't clear (removal needs a read of ""). owned (S1): only
+    Parachute's own value (_is_owned); an empty field is left as it is; unknown or anyone else's text →
+    RuntimeError, nothing cleared. Ownership goes only with a confirmed clear."""
+    global _owned, _writing, _draft_front
     field = _ax_named(_ax_rows(), INSTRUCTIONS)
     if field is None:  # e.g. the voice pill; ensure_typing() expands it
         raise RuntimeError("Skydive's Instructions field not found in its Accessibility tree")
-    held = str(_ax_attr(field[2], "AXValue") or "")
-    if expect is not None and not keyboard.normalize(expect).startswith(held):
-        raise RuntimeError("Skydive's field holds text Parachute didn't type; not cleared")
-    global _draft_front
-    held, _draft_front = len(held), None
+    held = _ax_attr(field[2], "AXValue")
+    held = None if held is None else str(held)
+    if owned and held == "":
+        _owned = _writing = None
+        return 0
+    if owned and not _is_owned(held):
+        raise RuntimeError("Skydive's field holds text Parachute didn't type, or can't be read; not cleared")
     err = _ax_set_value(field[2], "")
     if err or not _wait(lambda: _field_text() == "", 0.5):
         raise RuntimeError(f"couldn't clear Skydive's Instructions field (AX error {err})")
-    return held
+    _owned = _writing = _draft_front = None
+    return len(held or "")
 
 
 def _type_first(c: str) -> bool:
@@ -815,10 +846,12 @@ def send_command(text: str) -> None:
 def type_draft(text: str) -> None:
     """S1d (start_while_talking): make the Instructions field read `text`, with no Return, through the keyboard helper
     (TYPE only). Never a mode switch (ensure_typing / Command+D would turn the mic off), never Control+Space, never
-    the clipboard. If the field (read back fresh) already starts what `text` says and Skydive has the keyboard, only
-    the rest is typed; else (the first round, or a longer decode revised an earlier word) the field is AX-cleared
-    and retyped, its first char alone to prove the field has focus. The field must then match exactly; else
-    RuntimeError. Never clears on a failure: the caller's one clear does (S1: _early_clear, only text it typed)."""
+    the clipboard. The field (read back fresh) must be empty or Parachute's own (_is_owned); else RuntimeError,
+    nothing typed or cleared (unknown, or someone else's edit). If it already starts what `text` says and Skydive
+    has the keyboard, only the rest is typed; else (the first round, or a longer decode revised an earlier word) the
+    field is AX-cleared and retyped, its first char alone to prove the field has focus. The field must then match
+    exactly: then it is Parachute's (_owned); else RuntimeError. A refusal before any key claims nothing. Never
+    clears on a failure: the caller's one clear does (S1: _early_clear, only Parachute's own value)."""
     text = keyboard.normalize(text)
     if not text:
         raise RuntimeError("draft is empty after converting it to plain ASCII")
@@ -826,21 +859,25 @@ def type_draft(text: str) -> None:
         raise RuntimeError("Skydive is busy; not typing")
     if _ax_named(_ax_rows(), INSTRUCTIONS) is None:  # ensure_composer would mute a listening pill: never here
         raise NoComposer()
-    held = _field_text() or ""
-    if held == text:
+    global _owned, _writing, _draft_front
+    held = _field_text()
+    if held == text and _is_owned(held):
         return
+    if held != "" and not _is_owned(held):  # S1f: unknown, or someone else's text: never typed over or cleared
+        raise RuntimeError("Skydive's field holds text Parachute didn't type, or can't be read; not typing")
     if held and text.startswith(held) and _draft_keyboard() is None:  # T2: never keys for the user's own app
+        _writing = text
         keyboard.type_text(text[len(held):])
     else:
         focus_composer()  # AX only
-        if not _type_first(text[0]):  # clears the field first
+        if not _type_first(text[0]):  # clears the field (it's Parachute's) first
             raise RuntimeError("Skydive's composer didn't have keyboard focus")
-        global _draft_front
-        _draft_front = _frontmost_pid()  # S1f: the focus proof's frontmost app, for an "unknown" owner later
+        _writing, _draft_front = text, _frontmost_pid()  # S1f: the focus proof's frontmost app, for "unknown" later
         if len(text) > 1:
             keyboard.type_text(text[1:])
     if not _wait(lambda: _field_text() == text, 1.5):
         raise RuntimeError(f"draft ({len(text)} chars) didn't match Skydive's field")
+    _owned, _writing = text, None
 
 
 def submit_draft(text: str, ready=None) -> bool | None:
@@ -856,7 +893,9 @@ def submit_draft(text: str, ready=None) -> bool | None:
     if _busy(rows):
         raise RuntimeError("Skydive is busy; not submitted")
     field = _ax_named(rows, INSTRUCTIONS)
-    if field is None or str(_ax_attr(field[2], "AXValue") or "") != keyboard.normalize(text):
+    # shortcut: sequential AX reads (busy, value, owner), no atomic snapshot: a change in their ms gap still sends;
+    # re-validate through dispatch only if the ledger ever shows a Return on a changed field (A1 #5, accepted)
+    if field is None or _ax_attr(field[2], "AXValue") != keyboard.normalize(text):
         raise RuntimeError("Skydive's field changed before Return; not submitted")
     refused = _draft_keyboard()  # a Return must never land in another app
     if refused:
@@ -867,6 +906,8 @@ def submit_draft(text: str, ready=None) -> bool | None:
         keyboard.key("return")
     except RuntimeError:
         return False
+    global _owned, _writing
+    _owned = _writing = None  # sent: Skydive takes the field's text
     return True
 
 

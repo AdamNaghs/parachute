@@ -1649,7 +1649,7 @@ def voice(env, monkeypatch):
         env.sky.mic = False
         return True
 
-    def clear_draft(expect=None):  # expect: S1's draft (the real one clears only a start of it)
+    def clear_draft(owned=False):  # owned: S1's draft only (the real one clears only Parachute's verified value)
         env.sky.calls.append(("clear_draft",))
         held, env.sky.draft = env.sky.draft, 0
         return held
@@ -2584,6 +2584,7 @@ def early(voice, monkeypatch):
     voice.lag, voice.micwatch, voice.reads, voice.mic_on_t = 0.0, True, 0, None
     voice.stop_at, voice.chimes, voice.mutes, voice.unmutes, voice.connect = None, [], True, "unmute", 0.0
     voice.presses = 1  # S1f: the Mute presses a mute that reached the button reports
+    voice.after = "listening"  # S1f item 12: the panel read once more after a failed mute
     voice.typing_s, voice.unmute_s, voice.cap, voice.quiet_at_return = 0.0, 0.0, None, []
 
     def tick(dt):
@@ -2646,6 +2647,7 @@ def early(voice, monkeypatch):
         voice.sky.mic = voice.sky.mic or voice.unmutes != "none"
         return voice.unmutes, voice.unmutes != "none"
     voice.sky.mute, voice.sky.unmute = mute, unmute
+    voice.sky.voice_state = lambda: voice.after
 
     def type_draft(text):  # the composer holds text (its length: what clear_draft reports), no Return
         voice.sky.calls.append(("type_draft", text))
@@ -2870,14 +2872,14 @@ def test_s1d_a_draft_that_wont_clear_ends_muted_with_no_follow_up(early):
     early.words, clears = [W, ("a", 1.0, 1.1)], []
     clear = early.sky.clear_draft
 
-    def clear_draft(*a):
-        clears.append(a)
+    def clear_draft(**k):
+        clears.append(k)
         if len(clears) > 1:  # the open's clear works; the S1 draft's doesn't
             raise RuntimeError("couldn't clear Skydive's Instructions field (AX error -25200)")
         return clear()
     early.sky.clear_draft = clear_draft
     early.go("Computah, a", after=[0] * 60)
-    assert drafts(early) == ["a"] and sent(early) == [] and clears[1] == ("a",)
+    assert drafts(early) == ["a"] and sent(early) == [] and clears[1] == {"owned": True}
     assert "unmute" not in names(early.sky) and not early.chimes and not early.sky.mic
     assert ended(early)[-1]["end_reason"] == "error"
 
@@ -3482,6 +3484,140 @@ def test_s1e_logs_the_stage_timings_from_the_kws_trigger(early):
     assert early_fields(early, "confirm_s", "open_s", "voice_s", "mic_on_s", "connect_s", "mute_s",
                         "first_box_s") == {"confirm_s": 0.4, "open_s": 1.3, "voice_s": 0.3, "mic_on_s": 1.6,
                                            "connect_s": 1.5, "mute_s": 1.5, "first_box_s": None}  # box off
+
+
+# --- S1f items 10-13 (A1's re-check of 4c7151d)
+
+def real_field(early, monkeypatch):
+    """The real skydive type_draft / submit_draft / send_prefix / clear_draft on a fake Instructions field: box
+    text (readable False: AXValue unreadable), busy, stuck (an AX write is accepted but changes nothing and the value
+    turns unreadable); keys typed into the box; keys: the named keys pressed."""
+    box, keys = {"text": "", "busy": False, "readable": True, "stuck": False}, []
+    field = (1, {"Role": "AXTextArea", "Description": "Instructions"}, "field")
+
+    def set_value(el, v):
+        if box["stuck"]:
+            box["readable"] = False
+        else:
+            box["text"] = v
+        return 0
+
+    def key(k):
+        keys.append(k)
+        box["text"] = "" if k == "return" else box["text"][:-1] if k == "backspace" else box["text"]
+    for name, value in [("_ax_rows", lambda: [field]), ("_ax_set_value", set_value),
+                        ("_ax_attr", lambda el, name: box["text"] if box["readable"] else None),
+                        ("_busy", lambda rows: box["busy"]), ("is_visible", lambda: True),
+                        ("keyboard_owner", lambda: "skydive"), ("_frontmost_pid", lambda: 1),
+                        ("focus_composer", lambda: True), ("_wait", lambda pred, timeout_s, step_s=0.1: pred()),
+                        ("_owned", None), ("_writing", None), ("_draft_front", None)]:
+        monkeypatch.setattr(skydive, name, value, raising=False)
+    monkeypatch.setattr(keyboard, "type_text", lambda t: box.update(text=box["text"] + t))
+    monkeypatch.setattr(keyboard, "key", key)
+    for name in ("type_draft", "submit_draft", "send_prefix", "clear_draft"):
+        setattr(early.sky, name, getattr(skydive, name))
+    return box, keys
+
+
+@pytest.mark.parametrize("case", ["first_write_refused", "unreadable_field", "revision_refused",
+                                  "foreign_replacement", "shortened", "unreadable_after_clear"])
+def test_s1f_cleanup_clears_only_the_verified_owned_value(early, monkeypatch, case):
+    """Item 10 (A1 #1, #3, #4), A1's event orders through the real skydive calls:
+    - first_write_refused: after the opening clear the user types the start of the draft and busy blocks the first
+      write (zero keys): the old cleanup erased the user's text. Nothing was owned: it stays.
+    - unreadable_field: the same with AXValue unreadable: it read as "" and passed every prefix. Unknown: no clear.
+    - revision_refused: "often" landed, the revision "open Safari" is blocked by busy: the old prefix guard left
+      "often" behind. The last verified value is still owned: cleared.
+    - foreign_replacement: between rounds the user replaced the field: the old retype erased it and Return sent the
+      new decode. Not Parachute's: no keys over it, no Return; it stays.
+    - shortened: the user shortened the typed draft before the pause's Return: refused, and the old cleanup erased
+      the edit. Only an exact match with the owned value is cleared: it stays.
+    - unreadable_after_clear: a bare wake's clear is accepted by AX but leaves the draft, then AXValue is
+      unreadable: the old wait read "" and unmuted and chimed over it. Removal needs a read of "": no follow-up."""
+    box, keys = real_field(early, monkeypatch)
+    said, after = ONE_BREATH, None
+    if case in ("first_write_refused", "unreadable_field"):
+        mute = early.sky.mute
+
+        def user_then_busy(cancelled):  # after the opening clear (and ensure_voice), before the first round
+            box.update(text="open" if case == "first_write_refused" else "my note", busy=True,
+                       readable=case == "first_write_refused")
+            return mute(cancelled)
+        early.sky.mute = user_then_busy
+    elif case == "revision_refused":
+        early.words, said = lambda s: [W, ("often" if s < 1.65 else "open", 0.7, 0.9), ("Safari", 0.95, 1.3)], \
+            "Computah, open Safari"
+        after = lambda: box.update(busy=True)  # noqa: E731
+    elif case == "foreign_replacement":
+        after = lambda: box.update(text="hello")  # noqa: E731
+    elif case == "shortened":
+        early.words = PAUSED
+        monkeypatch.setattr(skydive, "is_visible", lambda: box["text"] != "open Safari" or
+                            not box.update(text="open Saf"))  # the first read of submit_draft
+    else:
+        early.words, said = [W, ("a", 1.0, 1.1)], "Computah, a"
+        after = lambda: box.update(stuck=True)  # noqa: E731
+    if after:
+        typed = early.sky.type_draft
+
+        def type_draft(text):
+            typed(text)
+            if not box.get("done"):
+                box["done"] = True
+                after()
+        early.sky.type_draft = type_draft
+    early.go(said, after=[0] * 60)
+    assert "return" not in keys and not early.chimes and "unmute" not in names(early.sky) and not early.sky.mic
+    assert box["text"] == {"first_write_refused": "open", "unreadable_field": "my note", "revision_refused": "",
+                           "foreign_replacement": "hello", "shortened": "open Saf",
+                           "unreadable_after_clear": "a"}[case]
+    assert ended(early)[-1]["end_reason"] == "error"
+
+
+def test_s1f_dry_run_never_prints_a_drafts_words_on_cleanup(early, capsys):
+    """Item 11 (A1 #2): the rounds drafted words (simulated), the final parse rejected the wake, and the cleanup's
+    clear_draft printed its argument: the words. Both clears (the opening one and the cleanup) print no words."""
+    dry = m.DryRun()
+    early.sky.type_draft, early.sky.clear_draft = dry.type_draft, dry.clear_draft
+    early.words = [W, ("open", 0.7, 0.9), ("Safari", 0.95, 1.3)]
+    early.go("Hello there", n=15)  # over 0.2 s after the last word: no pause, nothing sent
+    out = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[dry-run]")]
+    assert sum("clear_draft" in line for line in out) == 2 and any("type_draft" in line for line in out)
+    assert not any(word in line for line in out for word in ("open", "Safari"))
+
+
+@pytest.mark.parametrize("fail", ["no_button", "no_confirm"])
+@pytest.mark.parametrize("after", ["muted", "connecting", "unknown"])
+def test_s1f_a_failed_mute_reads_the_panel_once_more_before_the_fallback(early, fail, after):
+    """Item 12 (A1 #6): mute() ended no_button (still connecting at the cap) or no_confirm (Mute took, its
+    confirmation late). One more read: muted after all → the normal S1 path (rounds, handover); listening → the
+    voice fallback (test_s1b_*); still connecting or unknown → no chime, muted at once, nothing typed, ended (error)
+    with VOICE_REPEAT on the menu. mute_fail kept."""
+    early.mutes, early.after, early.words = fail, after, PAUSED
+    early.go(ONE_BREATH)
+    if after == "muted":
+        handed_over_in_order(early)
+        finish_pause(early)
+        assert early_fields(early, "mute_fail", "mute_failed", "fallback", "handover") == {
+            "mute_fail": fail, "mute_failed": False, "fallback": None, "handover": "pause"}
+    else:
+        assert not early.chimes and not early.sky.mic
+        assert not {"type_draft", "send_prefix", "submit_draft", "unmute"} & set(names(early.sky))
+        assert early.ctl.last_error == m.VOICE_REPEAT and ended(early)[-1]["end_reason"] == "error"
+        assert early_fields(early, "mute_fail", "mute_failed", "fallback") == {
+            "mute_fail": fail, "mute_failed": False, "fallback": None}
+
+
+def test_s1f_the_end_at_the_chime_helper_vetoes_the_chime_and_mutes(early):
+    """Item 13 (A1 #7): the unmute's checks passed; the utterance ended at entry to the chime helper, which read
+    only a quit: it chimed and finish put the mute off with Skydive listening. Now the helper reads the pause's
+    cancel where it commits to playing: no chime, muted at once, unmuted false, no deferred mute."""
+    early.words, chime = PAUSED, early.ctl._early_chime
+    early.ctl._early_chime = lambda e, *a, **k: (early.e.stop.set(), chime(e, *a, **k))[1]
+    early.go(ONE_BREATH)
+    assert sent(early) == ["open Safari"] and not early.chimes and not early.sky.mic
+    assert early.ctl.mute_at is None and early.ctl._pending_early is None
+    assert early_fields(early, "unmuted", "handover") == {"unmuted": False, "handover": "pause"}
 
 
 # --- S1f (0.4e live, 23:44): a failed mute never ends the session; the keyboard owner's "unknown"; Mute pressed again

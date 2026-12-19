@@ -522,11 +522,16 @@ class Controller:
         e.connect_s = round(connect_s, 2)
         if fail == "cancelled":  # a stop phrase, false trigger, error or quit while it connected: nothing typed;
             return  # _early_finish ends it (ensure_typing closes the voice, as ever)
-        if fail:  # S1b, logged as mute_failed (mute_fail: which), fallback "voice": no typing, no Return
-            e.mute_fail, e.mute_failed, e.step = fail, True, "voice"
-            if not e.stop.is_set():  # over already: _early_finish chimes if the session goes on
-                self._early_chime(e)
-            return
+        if fail:  # S1f (A1 #6): the panel read once more before the fallback; mute_fail kept
+            e.mute_fail, after = fail, self.sky.voice_state()
+            if after not in ("muted", "listening"):  # still connecting, or unknown: no chime; muted, ended (error)
+                self._voice_mute()  # with VOICE_REPEAT (_early_finish)
+                raise RuntimeError("Skydive's voice wasn't muted or listening")
+            if after == "listening":  # S1b, logged as mute_failed, fallback "voice": no typing, no Return
+                e.mute_failed, e.step = True, "voice"
+                if not e.stop.is_set():  # over already: _early_finish chimes if the session goes on
+                    self._early_chime(e)
+                return
         e.t_muted, e.step = self.clock(), "ready"
         e.mute_s = round(e.t_muted - e.t_mic_on, 2)
         self._ready_wait(e)
@@ -621,10 +626,10 @@ class Controller:
     def _early_clear(self, e: "_Early") -> bool:
         """S1d: a draft the rounds typed that nothing sent (a stop phrase, a false trigger, a bare wake, an error, a
         quit) is cleared with the existing clear (AX, no keys; its length is logged, never the text). The one layer
-        that clears an S1 draft (skydive's typing never does), and only text Parachute typed (expect: a field holding
-        anything but a start of e.drafted is left as it is). The marker goes once a clear worked: never a second
+        that clears an S1 draft (skydive's typing never does), and only Parachute's own value (owned: skydive._owned;
+        unknown or anyone else's text is left as it is). The marker goes once a clear worked: never a second
         clear. True: no S1 draft left."""
-        if e.drafted and self._clear_draft(e.drafted):
+        if e.drafted and self._clear_draft(owned=True):
             e.drafted = None
         return not e.drafted
 
@@ -667,14 +672,20 @@ class Controller:
         if cancelled():  # A1: the end came while it was timed: no chime over an utterance that's over
             self._voice_mute()
             return
+        if not self._early_chime(e, cancelled):  # S1f (A1 #7): the end came at the chime: muted, unmuted stays False
+            self._voice_mute()
+            return
         e.t_unmute, e.unmuted, e.unmute_at = t, True, at
-        self._early_chime(e)
 
-    def _early_chime(self, e: "_Early") -> None:
-        """S1: the chime (afplay, ~0.6 s), at most once a wake."""
-        if not e.chimed and not self._down:
+    def _early_chime(self, e: "_Early", cancelled=lambda: False) -> bool:
+        """S1: the chime (afplay, ~0.6 s), at most once a wake. False: vetoed (a quit, or cancelled() read where it
+        commits to playing); nothing played."""
+        if self._down or cancelled():
+            return False
+        if not e.chimed:
             e.chimed = True
             self.chime()
+        return True
 
     def _gap_words(self, e: "_Early") -> int | None:
         """S1d: how many words of the final transcript Skydive got neither typed nor heard: word midpoint at or after
@@ -781,6 +792,8 @@ class Controller:
             if self._shows_box() and not self._down:
                 self._hide_box()
             self._error(e.step, failed, **getattr(failed, "flags", {}))  # S1f: NoKeyboard's owner, frontmost_changed
+            if e.step == "mute" and e.mute_fail:  # S1f: Skydive's voice neither muted nor listening: say it again
+                self.last_error = VOICE_REPEAT
             return self._end("error")  # the fail-safe checks Skydive isn't left listening
         if self._down:  # Parachute is quitting: shutdown ends the session ("exit")
             return
@@ -913,11 +926,11 @@ class Controller:
                       f"{'yes' if capped else 'no'})")
         return round(speech, 2)
 
-    def _clear_draft(self, expect: str | None = None) -> bool:
+    def _clear_draft(self, owned: bool = False) -> bool:
         """A draft left in the field would be sent along with what the user says. Length only, never the text;
-        a failed clear is logged and the wake goes on (False). expect: S1's draft (skydive.clear_draft)."""
+        a failed clear is logged and the wake goes on (False). owned: only Parachute's own (skydive.clear_draft)."""
         try:
-            if held := (self.sky.clear_draft(expect) if expect else self.sky.clear_draft()):
+            if held := (self.sky.clear_draft(owned=True) if owned else self.sky.clear_draft()):
                 self.ledger.log("voice_cleared_draft", chars=held)
             debug(lambda: f"voice: draft cleared ({held} chars)" if held else "voice: no draft to clear")
             return True

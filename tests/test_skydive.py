@@ -73,7 +73,9 @@ class FakeSkydive:
                       ("connecting", "Cancel voice connection"): "typing",
                       ("muted", "Unmute microphone"): "listening", ("typing", "Speak to Skydive"): "listening"}
         self.minimize_stops_listening, self.set_value_err = minimize_stops_listening, set_value_err
-        self.keys, self.rows_calls, self.replayd_calls, self.value = [], 0, 0, None
+        self.keys, self.rows_calls, self.replayd_calls, self.value = [], 0, 0, ""  # S1f: None reads as unknown
+        for name in ("_owned", "_writing", "_draft_front"):  # S1f: no ownership left by another test
+            monkeypatch.setattr(skydive, name, None, raising=False)
         if panel == "hidden":
             self.last = "typing"
         monkeypatch.setattr(skydive, "is_visible", lambda: self.panel != "hidden")
@@ -1079,7 +1081,7 @@ def test_send_command_on_a_pill_that_stays_gives_up_once(monkeypatch, fast_clock
     with pytest.raises(skydive.NoComposer, match="voice pill"):
         skydive.send_command("secret plan")
     assert set(f.keys) == {"Expand voice input"}  # ensure_typing's cleanup tried too; no keys, no clipboard
-    assert not FORBIDDEN & set(f.keys) and f.value is None
+    assert not FORBIDDEN & set(f.keys) and f.value == ""
     err = capsys.readouterr().err
     assert "skydive: no_composer labels=[" in err and "Stop Skydive" in err and "secret" not in err
 
@@ -1370,7 +1372,6 @@ def test_send_prefix_types_then_presses_return_while_skydive_listens(monkeypatch
     """TYPE (the first char alone, to prove focus), TYPE the rest, KEY return. The mic stays on: no Mute, no
     Control+Space, no clipboard."""
     f = FakeSkydive(monkeypatch, "listening")
-    f.value = "stale draft"
     assert skydive.send_prefix(" open Safari’s and ") is True
     assert f.keys == REGRAB + [CLEAR, ("type", "o"), ("type", "pen Safari's and"), ("key", "return")]
     assert f.panel == "listening" and f.value == "open Safari's and"
@@ -1419,10 +1420,12 @@ def test_type_draft_appends_to_its_own_draft_and_retypes_a_revised_one(monkeypat
 def test_type_draft_leaves_a_field_that_doesnt_read_back_for_the_callers_clear(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "muted")
     f.value = "open"
+    monkeypatch.setattr(skydive, "_owned", "open")  # S1f: Parachute's verified draft
     monkeypatch.setattr(skydive.keyboard, "type_text", lambda t: f.keys.append(("type", t)))  # lands nowhere
     with pytest.raises(RuntimeError, match="didn't match"):
         skydive.type_draft("open Safari")
     assert f.keys == [("type", " Safari")] and f.value == "open"  # a start of the draft: _early_clear clears it
+    assert skydive.clear_draft(owned=True) == 4 and f.value == "" and skydive._owned is None
 
 
 @pytest.mark.parametrize("via", ["submit_draft", "send_prefix"])
@@ -1488,16 +1491,20 @@ def test_type_draft_stopped_by_busy_never_clears_what_the_field_held(monkeypatch
     assert f.keys == [] and f.value == "the user's own note"
 
 
-def test_clear_draft_with_expect_clears_only_text_parachute_typed(monkeypatch, fast_clock):
-    """S1's one clear (_early_clear): the field must hold a start of the draft Parachute was typing (what its keys
-    left); anything else is someone's edit: RuntimeError, left as it is. No expect: any draft, as before."""
+def test_clear_draft_owned_clears_only_parachutes_own_value(monkeypatch, fast_clock):
+    """S1's one clear (_early_clear), S1f item 10: owned=True clears only the value Parachute verified or a start of
+    its write in flight; anyone else's text or an unreadable field (unknown, never ""): RuntimeError, left as it is,
+    ownership kept. No owned: any draft, as before."""
     f = FakeSkydive(monkeypatch, "muted")
+    monkeypatch.setattr(skydive, "_writing", "open Safari's")
     f.value = "open Saf"
-    assert skydive.clear_draft(" open Safari’s ") == 8 and f.value == ""
+    assert skydive.clear_draft(owned=True) == 8 and f.value == "" and skydive._writing is None
+    monkeypatch.setattr(skydive, "_owned", "open Safari")
+    for f.value in ("open Safari, and my note", None):
+        with pytest.raises(RuntimeError, match="didn't type"):
+            skydive.clear_draft(owned=True)
+    assert f.keys == [CLEAR] and skydive._owned == "open Safari"
     f.value = "open Safari, and my note"
-    with pytest.raises(RuntimeError, match="didn't type"):
-        skydive.clear_draft("open Safari")
-    assert f.value == "open Safari, and my note" and f.keys == [CLEAR]
     assert skydive.clear_draft() == 24 and f.value == ""
 
 
