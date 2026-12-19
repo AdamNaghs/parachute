@@ -529,7 +529,10 @@ def open(cancelled=None) -> None:
         _wait(lambda: stopped() or is_visible(), 2)  # it may show its panel by itself on launch
     if stopped():
         return
-    if not is_visible() and _app_hidden():  # _hide_app hid it: show it the same way, then press only if needed
+    visible = is_visible()
+    if stopped():
+        return
+    if not visible and _app_hidden():  # _hide_app hid it: show it the same way, then press only if needed
         for app in _apps():
             if stopped():
                 return
@@ -537,9 +540,14 @@ def open(cancelled=None) -> None:
         _wait(lambda: stopped() or is_visible(), 1)
     if stopped():
         return
-    if not is_visible():
+    visible = is_visible()
+    if stopped():
+        return
+    if not visible:
         _press(_SPACE, _CTRL)
         if not _wait(lambda: stopped() or is_visible(), 2):
+            if stopped():
+                return
             print(f"skydive: open_failed {_ax_diagnostic()}", file=sys.stderr, flush=True)
             raise RuntimeError("Skydive panel did not appear after Control+Space")
     if stopped():
@@ -643,16 +651,21 @@ def _press_voice(rows, cancelled=None) -> str | None:
     return None
 
 
-def ensure_voice(timeout_s: float = 1.5) -> bool:
+def ensure_voice(timeout_s: float = 1.5, cancelled=None) -> bool:
     """If Skydive isn't listening, AXPress "Unmute microphone" (muted) or "Speak to Skydive" (typing)
-    and wait for AX to show it listening. True if listening."""
+    and wait for AX to show it listening. True if listening. cancelled(): stops before opening or pressing."""
+    stopped = cancelled or (lambda: False)
+    if stopped():
+        return False
     if mic_active():
         return True
     if not is_visible():
-        open()
-    if not _press_voice(_ax_rows()):
+        open(cancelled=stopped)
+    if stopped():
         return False
-    return _wait(lambda: _ax_listening(_ax_rows()), timeout_s)
+    if not _press_voice(_ax_rows(), stopped):
+        return False
+    return _wait(lambda: stopped() or _ax_listening(_ax_rows()), timeout_s) and not stopped()
 
 
 def _connecting(rows) -> bool:
@@ -768,13 +781,19 @@ _owned = None  # S1f: the field value Parachute last verified there (exact read-
 _writing = None  # the text of a write that started against a verified field: its keys may have landed in part
 
 
-def _is_owned(held: str | None) -> bool:
-    """S1f: the field (held: read fresh; None: unknown) is Parachute's: exactly the verified value, or a start of
-    the write in flight (what its keys left)."""
-    return held is not None and (held == _owned or (_writing is not None and _writing.startswith(held)))
+def _is_owned(held: str | None, exact: bool = False) -> bool:
+    """S1f: the field (held: read fresh; None: unknown) is Parachute's: exactly the verified value, or (unless exact)
+    a start of the write in flight (what its keys left)."""
+    return held is not None and (held == _owned or (not exact and _writing is not None and _writing.startswith(held)))
 
 
-def clear_draft(owned: bool = False) -> int:
+def drop_writing() -> None:
+    """S1f (A1 #6): expire any in-flight partial-write authority when a wake attempt exits."""
+    global _writing
+    _writing = None
+
+
+def clear_draft(owned: bool = False, exact: bool = False) -> int:
     """AX-clear the Instructions field (drafts survive hide and open). Returns how many characters it held, never
     the text; RuntimeError if the field is missing or won't clear (removal needs a read of ""). owned (S1): only
     Parachute's own value (_is_owned); an empty field is left as it is; unknown or anyone else's text →
@@ -788,7 +807,7 @@ def clear_draft(owned: bool = False) -> int:
     if owned and held == "":
         _owned = _writing = None
         return 0
-    if owned and not _is_owned(held):
+    if owned and not _is_owned(held, exact=exact):
         raise RuntimeError("Skydive's field holds text Parachute didn't type, or can't be read; not cleared")
     err = _ax_set_value(field[2], "")
     if err or not _wait(lambda: _field_text() == "", 0.5):
@@ -797,10 +816,10 @@ def clear_draft(owned: bool = False) -> int:
     return len(held or "")
 
 
-def _type_first(c: str) -> bool:
+def _type_first(c: str, owned: bool = False) -> bool:
     """AX-clear the Instructions field and type `c`. True if it landed there; else Backspace (it went to the
-    front app) and False."""
-    clear_draft()
+    front app) and False. owned (S1): exact-match owned clear only, aborting on foreign/unreadable text."""
+    clear_draft(owned=True, exact=True) if owned else clear_draft()
     keyboard.type_text(c)
     if _wait(lambda: _field_text() == c, 1):
         return True
@@ -877,7 +896,7 @@ def type_draft(text: str) -> None:
         raise NoComposer()
     global _owned, _writing, _draft_front
     held = _field_text()
-    if held == text and _is_owned(held):
+    if held == text and _is_owned(held, exact=True):
         return
     if held != "" and not _is_owned(held):  # S1f: unknown, or someone else's text: never typed over or cleared
         raise RuntimeError("Skydive's field holds text Parachute didn't type, or can't be read; not typing")
@@ -886,9 +905,14 @@ def type_draft(text: str) -> None:
         keyboard.type_text(text[len(held):])
     else:
         focus_composer()  # AX only
-        if not _type_first(text[0]):  # clears the field (it's Parachute's) first
+        before_front = _frontmost_pid()  # A1 #1: sample before the proof key, not only after read-back
+        if not _type_first(text[0], owned=True):  # A1 #6: exact owned clear after refocusing
             raise RuntimeError("Skydive's composer didn't have keyboard focus")
-        _writing, _draft_front = text, _frontmost_pid()  # S1f: the focus proof's frontmost app, for "unknown" later
+        after_front = _frontmost_pid()
+        if before_front is None or after_front != before_front:
+            _owned, _writing, _draft_front = text[0], None, None
+            raise RuntimeError("Skydive's composer lost focus during first-char proof; not typing")
+        _writing, _draft_front = text, before_front  # stable non-null baseline for "unknown" later
         if len(text) > 1:
             keyboard.type_text(text[1:])
     if not _wait(lambda: _field_text() == text, 1.5):

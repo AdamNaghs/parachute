@@ -1373,7 +1373,7 @@ def test_send_prefix_types_then_presses_return_while_skydive_listens(monkeypatch
     Control+Space, no clipboard."""
     f = FakeSkydive(monkeypatch, "listening")
     assert skydive.send_prefix(" open Safari’s and ") is True
-    assert f.keys == REGRAB + [CLEAR, ("type", "o"), ("type", "pen Safari's and"), ("key", "return")]
+    assert f.keys == REGRAB + [("type", "o"), ("type", "pen Safari's and"), ("key", "return")]
     assert f.panel == "listening" and f.value == "open Safari's and"
 
 
@@ -1401,7 +1401,7 @@ def test_type_draft_appends_to_its_own_draft_and_retypes_a_revised_one(monkeypat
     rest, when Skydive has the keyboard; a revised word: AX-clear and retype. Each ends on an exact read-back."""
     f = FakeSkydive(monkeypatch, "muted")
     skydive.type_draft("open")
-    assert f.keys == REGRAB + [CLEAR, ("type", "o"), ("type", "pen")] and f.value == "open"
+    assert f.keys == REGRAB + [("type", "o"), ("type", "pen")] and f.value == "open"
     f.keys.clear()
     skydive.type_draft("open Safari")
     assert f.keys == [("type", " Safari")] and f.value == "open Safari"  # appended: no clear, no focus
@@ -1756,3 +1756,74 @@ def test_open_stops_between_steps_when_cancelled(monkeypatch):
     monkeypatch.setattr(skydive, "_wait", fake_wait)
     skydive.open(cancelled=lambda: cancel["flag"])
     assert steps == ["launch", ("wait", 10)] and f.keys == []  # never reached unhide, Control+Space, or lazy wait
+
+
+# --- A1 0.4f recheck (#1, #5, #6) ---
+
+def test_a1_1_focus_switch_during_first_char_proof_stops_before_typing_rest(monkeypatch, fast_clock):
+    f = FakeSkydive(monkeypatch, "muted")
+    real_attr = skydive._ax_attr
+
+    def switch_on_readback(el, name):
+        if (el, name) == ("Instructions", "AXValue") and f.value == "o":
+            f.frontmost = 99  # user switched apps during first-char readback
+        return real_attr(el, name)
+    monkeypatch.setattr(skydive, "_ax_attr", switch_on_readback)
+    with pytest.raises(RuntimeError, match="focus"):
+        skydive.type_draft("open Safari")
+    assert skydive._draft_front is None and f.value == "o"  # never typed "pen Safari" or trusted pid 99
+    f2 = FakeSkydive(monkeypatch, "muted")
+    f2.frontmost = None
+    with pytest.raises(RuntimeError, match="focus"):
+        skydive.type_draft("open Safari")
+    assert skydive._draft_front is None and f2.value == "o"
+
+
+def test_a1_5_open_rechecks_cancel_after_visibility_walk_and_ensure_voice_carries_cancel(monkeypatch):
+    f = FakeSkydive(monkeypatch, "hidden")
+    cancel = {"flag": False}
+
+    def visible_then_cancel():
+        cancel["flag"] = True  # cancelled during the visibility walk itself
+        return False
+    monkeypatch.setattr(skydive, "is_visible", visible_then_cancel)
+    skydive.open(cancelled=lambda: cancel["flag"])
+    assert f.keys == []  # never pressed Control+Space or unhid after visibility walk saw cancel
+
+    f2 = FakeSkydive(monkeypatch, "hidden")
+    cancel2 = {"flag": False}
+
+    def cancel_in_open(cancelled=None):
+        cancel2["flag"] = True
+        assert cancelled is not None
+    monkeypatch.setattr(skydive, "open", cancel_in_open)
+    assert skydive.ensure_voice(cancelled=lambda: cancel2["flag"]) is False
+    assert f2.keys == []  # never pressed Speak after cancelled open
+
+
+def test_a1_6_retype_never_erases_foreign_edit_and_writing_expires(monkeypatch, fast_clock):
+    # 6a: foreign edit + app switch during owner retries before retype branch
+    f = FakeSkydive(monkeypatch, "muted")
+    skydive.type_draft("open")
+    f.keys.clear()
+    owners = iter(["unknown"] * 6)
+
+    def change_during_retry():
+        f.value = "user edit"
+        f.frontmost = 99
+        return next(owners, "other")
+    monkeypatch.setattr(skydive, "keyboard_owner", change_during_retry)
+    with pytest.raises(RuntimeError, match="didn't type"):
+        skydive.type_draft("open Safari")
+    assert f.value == "user edit" and not any(k[0] in ("type", "key", "set") for k in f.keys)
+
+    # 6b: partial-write recovery expires when drop_writing() runs (and exact=True rejects prefix)
+    monkeypatch.setattr(skydive, "_owned", "open")
+    monkeypatch.setattr(skydive, "_writing", "open Safari")
+    f.value = "op"
+    with pytest.raises(RuntimeError, match="didn't type"):
+        skydive.clear_draft(owned=True, exact=True)
+    skydive.drop_writing()
+    with pytest.raises(RuntimeError, match="didn't type"):
+        skydive.clear_draft(owned=True)
+    assert f.value == "op"
