@@ -331,7 +331,7 @@ class Controller:
         if self.cfg.skydive.prewarm and not early and not sky_busy and not self.active and not self.sky.is_visible():
             self._flush_mic()
             warm, warm_at = self.pool.submit(self._prewarm), self.clock()
-        busy_box = voice and busy == "listen"
+        busy_box = busy == "listen"
         live_wake = w if (not busy or busy_box) else None
         text = self._listen(live_wake=live_wake, early=early)
         if early and early.opened:  # S1: Skydive opened mid-speech and heard the rest itself

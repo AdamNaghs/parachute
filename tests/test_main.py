@@ -2402,6 +2402,33 @@ def test_voice_busy_listen_with_box_on_shows_and_finishes_and_stop_hides(voice, 
     assert fake_live.calls[-1] == ("hide",) and not [c for c in fake_live.calls if c[0] == "finish"]
 
 
+def test_typed_busy_listen_with_switch_off_shows_finishes_and_stop_hides(env, monkeypatch, fake_live):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    assert env.cfg.skydive.delivery == "text" and env.cfg.stt.live_transcript is False
+    env.sky.working, env.sky.visible, env.sky.frame = True, True, lambda: BOTH
+    env.cfg.skydive.busy_wake = "listen"
+    order = []
+    _record_overlay(fake_live, order)
+    ensure_voice = env.sky.ensure_voice
+    env.sky.ensure_voice = lambda: order.append("ensure_voice") or ensure_voice()
+    FakeLive.script = [("Computah, also open", " Fin")]
+    env.say("Computah, also open Finder")
+    assert order == ["ensure_voice", "show", "finish"]
+    assert fake_live.calls == [("show", "also open", " Fin", BOTH), ("finish", "also open Finder", 2.0)]
+
+    fake_live.calls.clear()
+    FakeLive.script = [("Computah, open", "")]
+    env.say("Computah stop")
+    assert fake_live.calls == [("show", "open", "", BOTH), ("hide",)]
+
+    fake_live.calls.clear()
+    FakeLive.made.clear()
+    env.cfg.skydive.busy_wake = "queue"  # Typed queue stays untouched: no box until typed
+    env.say("Computah, also open Notes")
+    assert FakeLive.made == [] and fake_live.calls == []
+
+
 @pytest.mark.parametrize("case", ["unmuted", "typed_all", "stop", "bare_wake"])
 def test_s1c_with_box_on_keeps_call_order_and_finishes_after_utterance(early, fake_live, case):
     early.cfg.stt.live_transcript = True
