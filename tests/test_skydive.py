@@ -1368,6 +1368,27 @@ def test_type_draft_clears_a_field_that_doesnt_read_back(monkeypatch, fast_clock
     assert f.keys[-1] == CLEAR and f.value == ""
 
 
+@pytest.mark.parametrize("via", ["submit_draft", "send_prefix"])
+@pytest.mark.parametrize("lost", ["other", "unknown", "busy", "hidden"])
+def test_s1_return_never_lands_without_skydive_holding_the_keyboard(monkeypatch, fast_clock, via, lost):
+    """#2: the draft is typed and reads back exactly, but by the Return another app has the keyboard (T2's owner
+    read), AX can't tell who does, Skydive turned busy, or it's hidden: no Return, the field cleared, an error."""
+    f = FakeSkydive(monkeypatch, "muted")
+    skydive.type_draft("sample")
+    f.keys.clear()
+    if lost == "other":
+        f.front = "TextEdit"
+    elif lost == "unknown":
+        monkeypatch.setattr(skydive, "_keyboard_pid", lambda: None)
+    elif lost == "busy":
+        f.panel = "working"
+    else:
+        monkeypatch.setattr(skydive, "is_visible", lambda: False)
+    with pytest.raises(RuntimeError):
+        getattr(skydive, via)("sample")
+    assert ("key", "return") not in f.keys and f.value == ""
+
+
 def test_submit_draft_presses_return_only_on_an_exact_read_back(monkeypatch, fast_clock):
     f = FakeSkydive(monkeypatch, "muted")
     f.value = "open Safari"

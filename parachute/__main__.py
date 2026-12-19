@@ -121,6 +121,7 @@ class Controller:
         self.mic_on = self.we_muted = False  # we_muted: our own ensure_typing since the last poll
         self.voice_window = False  # delivery=voice: from our ensure_voice to our mute, Skydive listening is ours
         self.mute_at = None  # S1: clock() when on_block mutes Skydive (the early_voice mute, put off); None: none
+        self._pending_early = None  # S1d: the _Early whose early_voice waits for the put-off mute (gap_words after it)
         self.voiced = False  # we turned Skydive's mic on in this session: the guard leaves it, _end turns it off
         self.notice = None  # fixed text for the menu's status line while it applies (VOICE_REPEAT), else None
         self.usage = None  # Skydive's last usage reading (status["usage"]); main() loads the saved one
@@ -340,9 +341,19 @@ class Controller:
             warm, warm_at = self.pool.submit(self._prewarm), self.clock()
         busy_box = busy == "listen"
         live_wake = w if (not busy or busy_box) else None
-        text = self._listen(live_wake=live_wake, early=early)
-        if early and early.opened:  # S1: Skydive opened mid-speech and heard the rest itself
-            return self._early_finish(early, text, w)
+        try:
+            text = self._listen(live_wake=live_wake, early=early)
+            if early and early.opened:
+                return self._early_finish(early, text, w)
+        except BaseException:  # S1d: the capture or the transcription failed: no draft or open mic outlives it
+            if early and early.opened:
+                try:
+                    early.opened.result()  # the rounds end at e.stop (_listen set it): wait for one in flight
+                except Exception:
+                    pass  # the open's own error: the one raised here is reported
+                self._voice_mute()
+                self._early_clear(early)
+            raise
         parsed = parse_command(text, w)
         if parsed == ("wake", "short_command"):  # "Compute a": a bare wake (reason only; the text is debug-only)
             self.ledger.log("short_command")
@@ -518,30 +529,55 @@ class Controller:
             said = said if paused else said[:-1]
             parsed = parse_command(" ".join(said), w, quiet=True)  # the final parse's rules: may it be sent?
             text = self._draft_text(said, parsed, w)
+            if e.stop.is_set() or self._down:  # over during the decode: _early_finish takes it from here
+                return
             if text and text != e.drafted:
-                e.step, t0 = "type_draft", self.clock()
+                e.step, t0, e.drafted = "type_draft", self.clock(), text  # before: a failed type may leave keys
                 self.sky.type_draft(text)  # RuntimeError: not typed (the field is cleared)
-                e.drafted, e.type_s = text, e.type_s + self.clock() - t0
+                e.type_s += self.clock() - t0
             if not paused:
                 continue
             tried = spoke
             if not (parsed and parsed[0] == "command" and text == parsed[1]):
                 continue  # a bare wake so far, a lone short word, a stop phrase: wait for more, or the end
-            if e.fed[2] != spoke:  # speech since the pause: never Return while the user talks
+            if e.stop.is_set() or self._down:  # over while it typed: _early_finish takes it from here
+                return
+            if e.fed[2] != spoke:  # speech since the pause (spares the AX reads; _early_ready checks it again)
                 e.resumed += 1
                 continue
-            if e.stop.is_set() or self._down:  # over meanwhile: _early_finish sends the final text, or clears it
-                return
-            e.check_at, e.step, t_return = e.fed[0], "return", self.clock()
-            e.prefix_typed, e.prefix_words = True, len(text.split())
-            e.return_ok = bool(self.sky.submit_draft(text))  # only if the field reads exactly that
-            if not e.return_ok:
+            e.step, t_return = "return", self.clock()
+            sent = self.sky.submit_draft(text, lambda: self._early_ready(e, spoke))
+            if sent is None:  # _early_ready said no: speech (the rounds go on), the end or a quit (the loop ends)
+                continue
+            e.prefix_typed, e.prefix_words, e.return_ok = True, len(text.split()), sent
+            if not sent:
                 return
             e.drafted, e.handover = None, "pause"
             if not (e.stop.is_set() or self._down):  # over during Return: Skydive would hear nothing more
                 self._early_unmute(e)
-                e.return_to_unmute_s = round(e.t_unmute - t_return, 2)
+                if e.unmuted:
+                    e.return_to_unmute_s = round(e.t_unmute - t_return, 2)
             return
+
+    def _early_ready(self, e: "_Early", spoke=None) -> bool:
+        """S1's last check before every Return (the pause's, the end's, S1b's). skydive.submit_draft calls it after
+        all of its AX reads (the field's text; busy, hidden; T2's keyboard owner), right before the key: memory reads
+        only. False, no Return: Parachute quitting; at a pause (spoke: where its last speech ended), the utterance
+        over (_early_finish sends the final text, or clears it) or speech since (resumed: the rounds go on). The end
+        path and S1b pass no spoke: only a quit applies (the end's capture is over; S1b sends mid-speech by design).
+        Left open: the key's own dispatch."""
+        if self._down:
+            return False
+        if spoke is None:
+            return True
+        n, _, latest = e.fed
+        if e.stop.is_set():
+            return False
+        if latest != spoke:
+            e.resumed += 1
+            return False
+        e.check_at = n
+        return True
 
     @staticmethod
     def _draft_text(said: list[str], parsed, w) -> str | None:
@@ -579,9 +615,19 @@ class Controller:
 
     def _early_unmute(self, e: "_Early") -> None:
         """S1c: AXPress Unmute, else Speak (while Skydive works on the typed start), then the chime ("Skydive hears
-        you now") only once AX shows it listening. t_unmute is after that."""
+        you now") only once AX shows it listening. t_unmute is after that. Cancelled (a quit; after a pause's Return,
+        the utterance's end too): checked before each press (sky.unmute) and before the chime; a press it raced is
+        muted again at once, with no chime and no error."""
         e.step = "unmute"
-        e.unmute_via, listening = self.sky.unmute()
+
+        def cancelled():
+            return self._down or (e.handover == "pause" and e.stop.is_set())
+
+        e.unmute_via, listening = self.sky.unmute(cancelled=cancelled)
+        if cancelled():
+            if e.unmute_via != "none":
+                self._voice_mute()
+            return
         if not listening:
             raise RuntimeError("Skydive didn't unmute")
         e.t_unmute, e.unmuted = self.clock(), True
@@ -613,16 +659,16 @@ class Controller:
 
     def _early_chime(self, e: "_Early") -> None:
         """S1: the chime (afplay, ~0.6 s), at most once a wake."""
-        if not e.chimed:
+        if not e.chimed and not self._down:
             e.chimed = True
             self.chime()
 
     def _early_prefix(self, e: "_Early", w) -> None:
         """S1b (the mute failed, Skydive listening), on the pool: type the command words said before its capture
         started (word midpoint before the cutoff), with Return. Nothing for a bare wake (a pause after the wake word:
-        Skydive heard all of it), a stop phrase or the start of one (the final parse handles it). One word of up to 2
-        letters ("go") only once a word after the cutoff shows it starts a command; alone it is S1c's short command (a
-        bare wake)."""
+        Skydive heard all of it), a stop phrase or the start of one (the final parse handles it), or once Parachute
+        quits. One word of up to 2 letters ("go") only once a word after the cutoff shows it starts a command; alone
+        it is S1c's short command (a bare wake)."""
         e.step = "prefix"
         cut = e.cut_at / SAMPLE_RATE
         audio = e.live.audio()[:round(e.cut_at + EARLY_MARGIN_S * SAMPLE_RATE)]
@@ -632,11 +678,13 @@ class Controller:
         if (parsed == ("wake", "short_command") and len(timed) > len(said) and sum(map(str.isalpha, said[-1])) <= 2
                 and parse_command(" ".join(said[:-1]), w, quiet=True) == ("wake", "")):  # the wake word, then it
             parsed = ("command", said[-1])
-        if not parsed or parsed[0] != "command" or stop_prefix(parsed[1], w):
+        if not parsed or parsed[0] != "command" or stop_prefix(parsed[1], w) or self._down:
             return
-        e.prefix_words, e.step = len(parsed[1].split()), "send_prefix"
-        e.return_ok = bool(self.sky.send_prefix(parsed[1]))  # RuntimeError: not typed (the field is cleared)
-        e.prefix_typed = True
+        e.step, e.drafted = "send_prefix", parsed[1]
+        sent = self.sky.send_prefix(parsed[1], lambda: self._early_ready(e))  # RuntimeError: cleared, not typed
+        if sent is not None:  # None: a quit at the last check (_early_finish clears the draft)
+            e.prefix_words, e.return_ok, e.prefix_typed = len(parsed[1].split()), sent, True
+            e.drafted = None if sent else e.drafted
 
     def _gap_words(self, e: "_Early") -> int | None:
         """S1d: how many words of the final transcript Skydive got neither typed nor heard: word midpoint at or after
@@ -648,6 +696,20 @@ class Controller:
             return sum(start <= (a + b) / 2 < end for _, a, b in self.stt.timed_words(e.audio))
         except Exception:
             return None
+
+    def _early_log(self, e: "_Early", count_gap=False, muted=False) -> None:
+        """S1's early_voice event, once Skydive's mic is off: from _early_finish, or for a pause handover (the mute
+        put off END_MUTE_S) from _late_mute. end_mute_s: the end of the capture to the confirmed mute, only if it was
+        unmuted. gap_words is decoded after the mute (count_gap), so it never delays it."""
+        end_mute_s = round(self.clock() - self.heard_at, 2) if muted and e.unmuted else None
+        gap = self._gap_words(e) if count_gap and muted and not self._down else None
+        if e.t_mic_on is not None:
+            self.ledger.log("early_voice", mic_on_s=round(e.t_mic_on - e.t_confirm, 2), ready_wait_s=e.ready_wait_s,
+                            captured_while_muted=e.captured_while_muted, prefix_words=e.prefix_words,
+                            typed_all=e.typed_all, unmuted=e.unmuted, unmute_via=e.unmute_via, gap_words=gap,
+                            return_ok=e.return_ok, mute_failed=e.mute_failed, handover=e.handover, rounds=e.rounds,
+                            decode_s=round(e.decode_s, 2), type_s=round(e.type_s, 2),
+                            return_to_unmute_s=e.return_to_unmute_s, resumed=e.resumed, end_mute_s=end_mute_s)
 
     def _early_finish(self, e: "_Early", text: str, w) -> None:
         """S1, on the audio loop after the whole utterance (e.stop is set: the pool types nothing more from it). S1d:
@@ -661,16 +723,21 @@ class Controller:
         does: an error (the open, NoComposer, Mute's wait, the prefix, Return, Unmute, anything unexpected), a stop
         phrase, a false trigger, or Parachute quitting (shutdown ends it)."""
         failed, parsed = None, parse_command(text, w)
+        command = bool(parsed and parsed[0] == "command")
         muted = lambda: not (self._down or e.mute_failed or e.unmuted or e.prefix_typed)  # noqa: E731
         try:
             e.opened.result()  # re-raises the open's error
             if e.mute_failed:  # S1b: the capture ended before the cutoff + the margin: all of its audio is there
-                e.typed = e.typed or self.pool.submit(self._early_prefix, e, w)
-                e.typed.result()
-            elif parsed and parsed[0] == "command" and muted():  # step 4: Skydive never hears it: all typed
-                e.step = "send_prefix"
-                e.return_ok, e.prefix_typed = bool(self.sky.send_prefix(parsed[1])), True
-                e.prefix_words, e.typed_all, e.handover = len(parsed[1].split()), True, "end"
+                if e.typed is None and command and not self._down:  # never for a final stop, false trigger, quit
+                    e.typed = self.pool.submit(self._early_prefix, e, w)
+                if e.typed is not None:
+                    e.typed.result()
+            elif command and muted():  # step 4: Skydive never hears it: all typed
+                e.step, e.drafted = "send_prefix", parsed[1]
+                sent = self.sky.send_prefix(parsed[1], lambda: self._early_ready(e))  # None: a quit at the check
+                if sent is not None:
+                    e.return_ok, e.prefix_typed, e.drafted = sent, True, None if sent else e.drafted
+                    e.prefix_words, e.typed_all, e.handover = len(parsed[1].split()), True, "end"
             elif parsed and parsed[0] == "wake" and muted():  # a pause after the wake word: it hears the command
                 self._early_clear(e)
                 self._early_unmute(e)
@@ -690,25 +757,17 @@ class Controller:
             off = max(off, self.heard_at + END_MUTE_S)
         elif command and e.t_cut is not None:
             off += min(e.t_cut - CAPTURE_OVERLAP_S - e.t_mic_on, MUTE_DELAY_CAP_S)
+        confirmed = False
         if not bare:
-            if off > self.clock():
+            if off > self.clock() and not self._down:
                 self.mute_at = off  # on_block mutes then; a new wake or the session's end, sooner
+                if e.unmuted:
+                    self._pending_early = e
             else:
-                self._voice_mute()  # a no-op if the mic never came on or stayed muted
-        if not e.prefix_typed:
-            self._early_clear(e)  # a stop phrase, false trigger, error or quit: nothing half-typed stays
-        gap = None
-        if command and e.handover == "pause" and not self._down:
-            gap = self._gap_words(e)
-            if self.mute_at is not None and self.clock() >= self.mute_at:
-                self._late_mute()  # it came due during the decode
-        if e.t_mic_on is not None:
-            self.ledger.log("early_voice", mic_on_s=round(e.t_mic_on - e.t_confirm, 2), ready_wait_s=e.ready_wait_s,
-                            captured_while_muted=e.captured_while_muted, prefix_words=e.prefix_words,
-                            typed_all=e.typed_all, unmuted=e.unmuted, unmute_via=e.unmute_via, gap_words=gap,
-                            return_ok=e.return_ok, mute_failed=e.mute_failed, handover=e.handover, rounds=e.rounds,
-                            decode_s=round(e.decode_s, 2), type_s=round(e.type_s, 2),
-                            return_to_unmute_s=e.return_to_unmute_s, resumed=e.resumed)
+                confirmed = self._voice_mute()
+        self._early_clear(e)  # whatever no Return sent: a stop phrase, false trigger, bare wake, error or quit
+        if self._pending_early is not e:
+            self._early_log(e, count_gap=command and e.handover == "pause", muted=confirmed)
         if bare:
             return self._voice_listen(w, e.t_unmute or e.t_mic_on, 0.0, 0.0, delivery="early_voice")
         listen_s = 0.0
@@ -895,22 +954,28 @@ class Controller:
               f"voice: no speech in {t - listen_at:.1f} s after listening")
         return np.concatenate(out), round(overlap, 2), heard
 
-    def _voice_mute(self) -> None:
+    def _voice_mute(self) -> bool:
         """AXPress Mute right away (probe C: Skydive still answers when muted at the end of speech)."""
         try:
             if self.sky.ensure_typing():
                 self.we_muted = True
+                return True
         except (RuntimeError, PermissionError) as e:
             self._error("mute", e)
         finally:
             self.voice_window = False
+        return False
 
     def _late_mute(self) -> None:
         """S1: the mute _early_finish put off (mute_at), now: it's due (on_block), a new wake word came, or the
         session ends. Never dropped: Skydive's mic must not stay on."""
         if self.mute_at is not None:
+            due = self.clock() >= self.mute_at
             self.mute_at = None
-            self._voice_mute()
+            pending, self._pending_early = self._pending_early, None
+            confirmed = self._voice_mute()
+            if pending is not None:
+                self._early_log(pending, count_gap=due, muted=confirmed)  # skip on an intervening wake or exit
 
     def _adopt(self) -> dict:
         """A busy Skydive outside our session (a task the user started by hand) that we just turned the mic on for,
@@ -1201,7 +1266,9 @@ class DryRun:
         if name in self.READS:
             return getattr(skydive, name)
 
-        def act(*args):
+        def act(*args, **kwargs):
+            if name in ("type_draft", "submit_draft", "send_prefix"):
+                args = f"({len(args[0])} chars)"
             print(f"[dry-run] skydive.{name}{args}", flush=True)
             return self.RESULTS.get(name)
         return act

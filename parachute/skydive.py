@@ -578,10 +578,15 @@ def ensure_typing(timeout_s: float = 4.0) -> bool:
     return not _ax_listening(_ax_rows())
 
 
-def _press_voice(rows) -> str | None:
+def _press_voice(rows, cancelled=None) -> str | None:
     """AXPress "Unmute microphone" (muted), else "Speak to Skydive" (typing, or working: busy_listen presses it
     there): the label pressed, else None."""
-    return next((name for name in (UNMUTE, SPEAK) if _press_named(rows, name)), None)
+    for name in (UNMUTE, SPEAK):
+        if cancelled and cancelled():
+            return None
+        if _press_named(rows, name):
+            return name
+    return None
 
 
 def ensure_voice(timeout_s: float = 1.5) -> bool:
@@ -604,18 +609,20 @@ def mute(timeout_s: float = 3.0) -> bool:
             and _wait(lambda: _ax_named(_ax_rows(), UNMUTE) is not None, 1.0))
 
 
-def unmute(timeout_s: float = 1.0) -> tuple[str, bool]:
+def unmute(timeout_s: float = 1.0, cancelled=lambda: False) -> tuple[str, bool]:
     """S1c, after the typed start's Return: ensure_voice's press (_press_voice) the moment a button shows, for up to
     timeout_s: "Unmute microphone", else "Speak to Skydive" (probe v2's working panel shows Speak, not Unmute; a new
     voice session). Then up to timeout_s for AX to show it listening. No keys, no Control+Space. Returns (the button
-    pressed: "unmute", "speak" or "none"; listening)."""
+    pressed: "unmute", "speak" or "none"; listening). cancelled(): read before each press and on each poll; once
+    true, no press and no more waiting (the caller checks it again and mutes what a press raced)."""
     pressed = None
 
     def press():
         nonlocal pressed
-        pressed = _press_voice(_ax_rows())
-        return pressed
-    listening = _wait(press, timeout_s, 0.05) and _wait(lambda: _ax_listening(_ax_rows()), timeout_s)
+        pressed = _press_voice(_ax_rows(), cancelled)
+        return pressed or cancelled()
+    listening = (_wait(press, timeout_s, 0.05) and pressed is not None
+                 and _wait(lambda: cancelled() or _ax_listening(_ax_rows()), timeout_s))
     return {UNMUTE: "unmute", SPEAK: "speak"}.get(pressed, "none"), listening
 
 
@@ -737,6 +744,7 @@ def type_draft(text: str) -> None:
     if not text:
         raise RuntimeError("draft is empty after converting it to plain ASCII")
     if busy():
+        _clear_after_failure()
         raise RuntimeError("Skydive is busy; not typing")
     if _ax_named(_ax_rows(), INSTRUCTIONS) is None:  # ensure_composer would mute a listening pill: never here
         raise NoComposer()
@@ -759,12 +767,24 @@ def type_draft(text: str) -> None:
         raise
 
 
-def submit_draft(text: str) -> bool:
-    """S1: press Return on the Instructions field, only if it reads exactly `text` (normalized; read back fresh):
-    else RuntimeError, nothing pressed. False if Return failed. Either way the field is cleared."""
-    if _field_text() != keyboard.normalize(text):
+def submit_draft(text: str, ready=None) -> bool | None:
+    """S1: press Return on the Instructions field, only if, read fresh right before the key, it reads exactly `text`
+    (normalized) and Skydive is up, not busy and gets the keyboard (T2's owner read; another app, or AX can't tell:
+    no. Not the field's AXFocused: probe run 1 read it False with the caret in the field). Else RuntimeError,
+    nothing pressed, the field cleared. Then ready(), the controller's last check after all of these reads: False →
+    None, nothing pressed, the draft left as it is. False if Return failed (the field is cleared)."""
+    try:
+        rows = _ax_rows()
+        field = _ax_named(rows, INSTRUCTIONS)
+        if field is None or str(_ax_attr(field[2], "AXValue") or "") != keyboard.normalize(text):
+            raise RuntimeError("Skydive's field changed before Return; not submitted")
+        if _busy(rows) or not is_visible() or not has_keyboard():  # a Return must never land in another app
+            raise RuntimeError("Skydive's composer doesn't have the keyboard; not submitted")
+    except Exception:
         _clear_after_failure()
-        raise RuntimeError("Skydive's field changed before Return; not submitted")
+        raise
+    if ready is not None and not ready():
+        return None
     try:
         keyboard.key("return")
     except RuntimeError:
@@ -773,12 +793,12 @@ def submit_draft(text: str) -> bool:
     return True
 
 
-def send_prefix(text: str) -> bool:
+def send_prefix(text: str, ready=None) -> bool | None:
     """S1: type_draft(text), then submit_draft(text): `text` typed (or what the field holds finished), then Return,
-    while Skydive listens or is muted. RuntimeError (no text in the field) if it couldn't be typed; False if Return
-    failed (the field is cleared)."""
+    while Skydive listens or is muted. RuntimeError (no text in the field) if it couldn't be typed or submitted;
+    None if ready() said no; False if Return failed (the field is cleared)."""
     type_draft(text)
-    return submit_draft(text)
+    return submit_draft(text, ready)
 
 
 def _clear_after_failure() -> None:
