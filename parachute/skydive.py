@@ -178,6 +178,44 @@ def keyboard_owner() -> str:
     return "unknown" if pid is None else "skydive" if pid in {a.processIdentifier() for a in _apps()} else "other"
 
 
+def _frontmost_pid() -> int | None:
+    """S1f: the frontmost app's pid (NSWorkspace; a passive read). None if there's none."""
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    return None if app is None else app.processIdentifier()
+
+
+_draft_front = None  # S1f: _frontmost_pid() right after this draft's first char proved focus (type_draft); a clear
+# ends the draft
+OWNER_REREADS = 5  # S1f: an "unknown" keyboard owner is read again this many times, 50 ms apart (~0.25 s)
+
+
+class NoKeyboard(RuntimeError):
+    """S1f: a draft's keys or Return refused: Skydive may not get them. Why, in fixed words (the message and
+    .flags, for the ledger): owner "other" | "unknown", frontmost_changed True | False."""
+
+    def __init__(self, owner: str, frontmost_changed: bool):
+        super().__init__(f"Skydive's composer doesn't have the keyboard (owner {owner}, frontmost_changed "
+                         f"{str(frontmost_changed).lower()}); not submitted")
+        self.flags = {"owner": owner, "frontmost_changed": frontmost_changed}
+
+
+def _draft_keyboard() -> NoKeyboard | None:
+    """S1f, before a draft's appended keys or its Return: None if Skydive gets them. T2's owner read: "skydive" → yes;
+    "other" → no; "unknown" (AX often can't tell: 12 of 22 live session ends) → read again up to OWNER_REREADS times;
+    still unknown → yes only if the frontmost app is the one recorded right after this draft's first char proved
+    focus (_draft_front: switching apps changes it). No: the refusal, its reason in fixed words."""
+    owner = keyboard_owner()
+    for _ in range(OWNER_REREADS):
+        if owner != "unknown":
+            break
+        time.sleep(0.05)
+        owner = keyboard_owner()
+    if owner == "skydive":
+        return None
+    changed = _draft_front is None or _frontmost_pid() != _draft_front
+    return None if owner == "unknown" and not changed else NoKeyboard(owner, changed)
+
+
 def has_keyboard() -> bool:
     """True if Skydive gets the user's next keystroke. False when another app does, or AX can't tell (T2: then
     Control+Space would first take the keyboard from the user's app)."""
@@ -608,28 +646,40 @@ def _connecting(rows) -> bool:
             or any(lb.lower().startswith("starting voice") for lb in _ax_labels(rows)))
 
 
-def mute(timeout_s: float = 3.0, connect_cap_s: float = 8.0, cancelled=lambda: False) -> tuple[str | None, float]:
-    """S1c/S1e: AXPress "Mute microphone" (exact label) the moment it's there, then wait up to 1 s for AX to show
-    "Unmute microphone". Polled every 50 ms until min(connect_cap_s after the start, timeout_s after the last read
-    that showed Skydive connecting (_connecting; never connecting: the start)): a slow voice connection isn't
-    capturing, so waiting through it loses nothing. Never presses "Cancel voice connection" (it ends the voice session).
-    cancelled(): read before each poll; once true, nothing more is pressed. Returns (fail, connect_s): fail None
-    (muted), "no_button" (Mute never showed), "no_confirm" (pressed, Unmute never showed) or "cancelled"; connect_s:
-    the start to the last read that showed it connecting. No keys, no Control+Space."""
+def mute(timeout_s: float = 3.0, connect_cap_s: float = 8.0, cancelled=lambda: False,
+         confirm_s: float = 2.0, max_presses: int = 3) -> tuple[str | None, float, int]:
+    """S1c/S1e/S1f: AXPress "Mute microphone" (exact label) the moment it's there, then wait up to confirm_s for AX
+    to show "Unmute microphone"; "Mute microphone" still shown: pressed again (Skydive ignored it), at most
+    max_presses presses, each before connect_cap_s after the start (the last one's wait may run up to confirm_s past
+    it). Polled every 50 ms until min(connect_cap_s after the start, timeout_s after the last read that showed
+    Skydive connecting (_connecting; never connecting: the start)): a slow voice connection isn't capturing, so
+    waiting through it loses nothing. Never presses "Cancel voice connection" (it ends the voice session).
+    cancelled(): read before each poll and press and during each wait; once true, nothing more is pressed. Returns
+    (fail, connect_s, presses): fail None (muted), "no_button" (Mute never showed), "no_confirm" (pressed, Unmute
+    never showed) or "cancelled"; connect_s: the start to the last read that showed it connecting. No keys, no
+    Control+Space."""
     start = time.monotonic()
-    seen = start  # the last read that showed it connecting
+    seen, presses = start, 0  # the last read that showed it connecting; Mute presses
     while not cancelled():
         rows = _ax_rows()
         now = time.monotonic()
         if _press_named(rows, MUTE):
-            confirmed = _wait(lambda: _ax_named(_ax_rows(), UNMUTE) is not None, 1.0)
-            return (None if confirmed else "no_confirm"), seen - start
+            presses += 1
+            confirmed = _wait(lambda: cancelled() or _ax_named(_ax_rows(), UNMUTE) is not None, confirm_s)
+            if cancelled():
+                break
+            if confirmed:
+                return None, seen - start, presses
+            if (presses >= max_presses or time.monotonic() >= start + connect_cap_s
+                    or _ax_named(_ax_rows(), MUTE) is None):
+                return "no_confirm", seen - start, presses
+            continue  # Mute still shown: press it again
         if _connecting(rows):
             seen = now
         if now >= min(start + connect_cap_s, seen + timeout_s):
-            return "no_button", seen - start
+            return "no_button", seen - start, presses
         time.sleep(0.05)
-    return "cancelled", seen - start
+    return "cancelled", seen - start, presses
 
 
 def unmute(timeout_s: float = 1.0, cancelled=lambda: False) -> tuple[str, bool]:
@@ -692,7 +742,8 @@ def clear_draft(expect: str | None = None) -> int:
     held = str(_ax_attr(field[2], "AXValue") or "")
     if expect is not None and not keyboard.normalize(expect).startswith(held):
         raise RuntimeError("Skydive's field holds text Parachute didn't type; not cleared")
-    held = len(held)
+    global _draft_front
+    held, _draft_front = len(held), None
     err = _ax_set_value(field[2], "")
     if err or not _wait(lambda: _field_text() == "", 0.5):
         raise RuntimeError(f"couldn't clear Skydive's Instructions field (AX error {err})")
@@ -778,12 +829,14 @@ def type_draft(text: str) -> None:
     held = _field_text() or ""
     if held == text:
         return
-    if held and text.startswith(held) and has_keyboard():  # T2: never keys for the user's own app
+    if held and text.startswith(held) and _draft_keyboard() is None:  # T2: never keys for the user's own app
         keyboard.type_text(text[len(held):])
     else:
         focus_composer()  # AX only
         if not _type_first(text[0]):  # clears the field first
             raise RuntimeError("Skydive's composer didn't have keyboard focus")
+        global _draft_front
+        _draft_front = _frontmost_pid()  # S1f: the focus proof's frontmost app, for an "unknown" owner later
         if len(text) > 1:
             keyboard.type_text(text[1:])
     if not _wait(lambda: _field_text() == text, 1.5):
@@ -792,8 +845,8 @@ def type_draft(text: str) -> None:
 
 def submit_draft(text: str, ready=None) -> bool | None:
     """S1: press Return on the Instructions field, only if Skydive is up, not busy, the field reads exactly `text`
-    (normalized) and Skydive gets the keyboard (T2's owner read; another app, or AX can't tell: no. Not the field's
-    AXFocused: probe run 1 read it False with the caret in the field). The slow window walk (is_visible) first, then
+    (normalized) and Skydive gets the keyboard (S1f's _draft_keyboard: else NoKeyboard, its reason in fixed words.
+    Not the field's AXFocused: probe run 1 read it False with the caret in the field). The slow window walk (is_visible) first, then
     as late as AX allows: a fresh busy read, the full field value, the owner, then ready() (the controller's
     in-memory veto), then the key. AX has no atomic snapshot: any change seen → RuntimeError, nothing pressed. ready()
     False → None, nothing pressed. False if Return failed. Never clears: the caller's one clear does."""
@@ -805,8 +858,9 @@ def submit_draft(text: str, ready=None) -> bool | None:
     field = _ax_named(rows, INSTRUCTIONS)
     if field is None or str(_ax_attr(field[2], "AXValue") or "") != keyboard.normalize(text):
         raise RuntimeError("Skydive's field changed before Return; not submitted")
-    if not has_keyboard():  # a Return must never land in another app
-        raise RuntimeError("Skydive's composer doesn't have the keyboard; not submitted")
+    refused = _draft_keyboard()  # a Return must never land in another app
+    if refused:
+        raise refused
     if ready is not None and not ready():
         return None
     try:

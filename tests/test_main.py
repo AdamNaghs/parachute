@@ -2570,7 +2570,7 @@ def early(voice, monkeypatch):
     (e.stop, as _listen sets it). early.words: what a decode hears (seconds into the capture), or a function of the
     audio's length (a revision); early.cuts: how much audio each decode got. early.mutes: True (Mute works) or
     skydive.mute's fail label ("no_button", "no_confirm"), after Skydive reads as connecting for early.connect s (S1e);
-    early.unmutes: the button the unmute presses ("unmute", "speak"; "none": neither shows). Skydive's capture starts
+    early.presses: the Mute presses it reports (S1f). early.unmutes: the button the unmute presses ("unmute", "speak"; "none": neither shows). Skydive's capture starts
     early.lag s after ensure_voice (None: never; early.micwatch False: no signal); early.reads counts the reads (the
     ready wait's). early.e: the wake's _Early. early.stop_at: s after the mic when the utterance ends while
     a wait runs. early.chimes: when each chime played, in s after the mic came on. early.quiet_at_return: samples of
@@ -2583,6 +2583,7 @@ def early(voice, monkeypatch):
     voice.words, voice.cuts, voice.late, voice.listens = list(S1_WORDS), [], 0.05, True
     voice.lag, voice.micwatch, voice.reads, voice.mic_on_t = 0.0, True, 0, None
     voice.stop_at, voice.chimes, voice.mutes, voice.unmutes, voice.connect = None, [], True, "unmute", 0.0
+    voice.presses = 1  # S1f: the Mute presses a mute that reached the button reports
     voice.typing_s, voice.unmute_s, voice.cap, voice.quiet_at_return = 0.0, 0.0, None, []
 
     def tick(dt):
@@ -2634,10 +2635,10 @@ def early(voice, monkeypatch):
         while not cancelled():
             if waited >= voice.connect - 1e-9:
                 voice.sky.mic = voice.sky.mic and voice.mutes is not True
-                return (None if voice.mutes is True else voice.mutes), waited
+                return (None if voice.mutes is True else voice.mutes), waited, (voice.mutes != "no_button") * voice.presses
             tick(0.05)
             waited = round(waited + 0.05, 2)
-        return "cancelled", waited
+        return "cancelled", waited, 0
 
     def unmute(cancelled):  # early.unmutes: the button it presses, "unmute", "speak" or "none" (then not listening)
         voice.sky.calls.append(("unmute",))
@@ -2748,7 +2749,7 @@ def real_return(early, monkeypatch, read):
     monkeypatch.setattr(skydive, "clear_draft", early.sky.clear_draft)
     monkeypatch.setattr(skydive, "_busy", lambda rows: False)
     monkeypatch.setattr(skydive, "is_visible", lambda: True)
-    monkeypatch.setattr(skydive, "has_keyboard", lambda: True)
+    monkeypatch.setattr(skydive, "keyboard_owner", lambda: "skydive")  # T2's owner read (S1f: _draft_keyboard)
     monkeypatch.setattr(keyboard, "key", lambda k: keys.append((k, early.e.fed[0] - early.e.fed[2]))
                         or setattr(early.sky, "draft", 0))  # Return sends the field's text
     return keys
@@ -2790,7 +2791,7 @@ def test_s1d_a_quit_or_a_lost_keyboard_before_return_sends_nothing(early, monkey
         return drafts(early)[-1]
     keys = real_return(early, monkeypatch, read)
     if when == "keyboard":
-        monkeypatch.setattr(skydive, "has_keyboard", lambda: False)  # the user clicked another app
+        monkeypatch.setattr(skydive, "keyboard_owner", lambda: "other")  # the user clicked another app
     early.go(ONE_BREATH, ready=99 if when == "end_typing" else 12)
     assert not keys and not early.sky.draft and not early.sky.mic and not early.chimes
     assert "unmute" not in names(early.sky) and bool(drafts(early)) == (when != "decode")
@@ -2850,7 +2851,7 @@ def test_s1d_a_rejected_return_is_cleared_once_and_never_erases_a_fresh_edit(ear
     monkeypatch.setattr(skydive, "_ax_set_value", lambda el, v: box.update(text=v) or 0)
     monkeypatch.setattr(skydive, "_busy", lambda rows: False)
     monkeypatch.setattr(skydive, "is_visible", lambda: True)
-    monkeypatch.setattr(skydive, "has_keyboard", lambda: False)  # lost before the Return
+    monkeypatch.setattr(skydive, "keyboard_owner", lambda: "other")  # lost before the Return
     monkeypatch.setattr(keyboard, "key", lambda k: pytest.fail("a key was pressed"))
     typed, mute = early.sky.type_draft, early.sky.ensure_typing
     early.sky.type_draft = lambda text: typed(text) or box.update(text=text)
@@ -3005,7 +3006,7 @@ def test_s1d_types_as_it_hears_then_at_a_pause_returns_unmutes_and_chimes(early,
                      "handover": "pause", "rounds": 3, "decode_s": 0.0, "type_s": 0.0, "return_to_unmute_s": 0.0,
                      "resumed": 0, "end_mute_s": 0.31, "mute_fail": None, "connect_s": 0.0, "mute_s": 0.0,
                      "confirm_s": 0.4, "open_s": 0.8, "voice_s": 0.05,  # S1e: the stages, from the KWS trigger
-                     "first_box_s": None, "fallback": None}  # counts, times, booleans and fixed labels: never the words
+                     "first_box_s": None, "fallback": None, "mute_presses": 1}  # counts, times, booleans and fixed labels: never the words
     assert (ev[1]["text"], ev[1]["delivery"], ev[1]["voice_listen_s"]) == (ONE_BREATH[10:], "early_voice", 1.7)
     assert early.pings == [m.HELPER_PING_S] and fake_live.calls == []  # the gate's ping; no live box in this mode
 
@@ -3459,7 +3460,7 @@ def test_s1e_the_mute_wait_runs_on_the_pool_thread_and_ends_mid_wait_on_cancel(e
         waiting.set()
         while not cancelled():
             time.sleep(0.01)
-        return "cancelled", 0.5
+        return "cancelled", 0.5, 0
     env.sky.mute = mute
     e = m._Early()
     e.t_confirm = env.clock()
@@ -3481,6 +3482,47 @@ def test_s1e_logs_the_stage_timings_from_the_kws_trigger(early):
     assert early_fields(early, "confirm_s", "open_s", "voice_s", "mic_on_s", "connect_s", "mute_s",
                         "first_box_s") == {"confirm_s": 0.4, "open_s": 1.3, "voice_s": 0.3, "mic_on_s": 1.6,
                                            "connect_s": 1.5, "mute_s": 1.5, "first_box_s": None}  # box off
+
+
+# --- S1f (0.4e live, 23:44): a failed mute never ends the session; the keyboard owner's "unknown"; Mute pressed again
+
+@pytest.mark.parametrize("fail", ["no_button", "no_confirm"])
+def test_s1f_a_failed_mute_never_ends_the_session_with_an_error(s1b, monkeypatch, fail):
+    """0.4e: no_confirm, S1b typed the command, submit_draft refused the Return (owner unknown) and _end("error")
+    dismissed Skydive, which was listening and had heard the command. S1b now types nothing, so a failed mute never
+    errors or ends the session: Skydive keeps listening and gets the command by voice. The typing calls here refuse
+    as live; none is made."""
+    ends = []
+    monkeypatch.setattr(s1b.ctl, "_end", ends.append)
+    s1b.sky.type_draft = s1b.sky.submit_draft = s1b.sky.send_prefix = helper_fails
+    s1b.mutes = fail
+    s1b.go(ONE_BREATH, n=30)
+    finish_pause(s1b)
+    assert ends == [] and "skydive_error" not in [e["event"] for e in s1b.events()] and not s1b.sky.mic
+    assert s1b.events()[-1]["event"] == "early_voice" and s1b.events()[-2]["event"] == "command"
+
+
+def test_s1f_a_refused_return_logs_why_as_fixed_words(early, monkeypatch):
+    """The pause's Return through the real submit_draft: AX can't tell who has the keyboard (unknown on every
+    re-read) and the frontmost app isn't the one at the draft's first char: no Return; skydive_error carries owner
+    and frontmost_changed (fixed words), never the text."""
+    early.words = PAUSED
+    keys = real_return(early, monkeypatch, lambda: drafts(early)[-1])
+    monkeypatch.setattr(skydive, "keyboard_owner", lambda: "unknown")
+    monkeypatch.setattr(skydive, "_draft_front", 7, raising=False)  # the frontmost pid at the first char's proof
+    monkeypatch.setattr(skydive, "_frontmost_pid", lambda: 8, raising=False)  # the user switched apps since
+    early.go(ONE_BREATH)
+    err = [e for e in early.events() if e["event"] == "skydive_error"]
+    assert not keys and len(err) == 1 and (err[0]["step"], err[0]["owner"], err[0]["frontmost_changed"]) == (
+        "return", "unknown", True)
+    assert "Safari" not in json.dumps(err[0]) and ended(early)[-1]["end_reason"] == "error"
+
+
+def test_s1f_logs_how_many_mute_presses_it_took(early):
+    early.words, early.presses = PAUSED, 2  # the first press ignored, the second worked (skydive.mute)
+    early.go(ONE_BREATH)
+    finish_pause(early)
+    assert early_fields(early, "mute_presses", "mute_fail") == {"mute_presses": 2, "mute_fail": None}
 
 
 # --- S1b, only when the mute still fails (mute_failed): nothing typed; Skydive, listening anyway, hears the rest by

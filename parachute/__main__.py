@@ -50,6 +50,7 @@ class _Early:
         # stages: the KWS trigger, the stream's confirmation, the panel up, ensure_voice True, the mute, the unmute
         self.mute_fail = self.connect_s = self.mute_s = None  # S1e: skydive.mute()'s fail label; how long it read
         # Skydive connecting; ensure_voice to the confirmed mute
+        self.mute_presses = None  # S1f: Mute presses (Skydive may ignore one)
         self.cancel = False  # S1e: _early_finish (a stop phrase or false trigger) or an error: the mute wait ends now
         self.t_box = None  # S1e: the first box shown for this wake (clock); None: off or never shown
         self.check_at = self.unmute_at = None  # S1d: the last silence check before Return, the unmute: in samples
@@ -517,7 +518,7 @@ class Controller:
             raise RuntimeError("Skydive didn't start listening")
         e.t_mic_on, self.voice_window = self.clock(), True
         e.step = "mute"  # S1e: waits through a slow voice connection (skydive.mute), on this thread
-        fail, connect_s = self.sky.mute(cancelled=lambda: self._down or e.cancel)
+        fail, connect_s, e.mute_presses = self.sky.mute(cancelled=lambda: self._down or e.cancel)
         e.connect_s = round(connect_s, 2)
         if fail == "cancelled":  # a stop phrase, false trigger, error or quit while it connected: nothing typed;
             return  # _early_finish ends it (ensure_typing closes the voice, as ever)
@@ -710,7 +711,7 @@ class Controller:
                             mute_fail=e.mute_fail, connect_s=e.connect_s, mute_s=e.mute_s,
                             confirm_s=span(e.t_confirm, e.t_kws), open_s=span(e.t_open, e.t_confirm),
                             voice_s=span(e.t_mic_on, e.t_open), first_box_s=span(e.t_box, e.t_kws),
-                            fallback="voice" if e.mute_failed else None)
+                            fallback="voice" if e.mute_failed else None, mute_presses=e.mute_presses)
 
     def _early_finish(self, e: "_Early", text: str, w) -> None:
         """S1, on the audio loop after the whole utterance (e.stop is set: the pool types nothing more from it). S1d:
@@ -779,7 +780,7 @@ class Controller:
         if failed is not None:
             if self._shows_box() and not self._down:
                 self._hide_box()
-            self._error(e.step, failed)
+            self._error(e.step, failed, **getattr(failed, "flags", {}))  # S1f: NoKeyboard's owner, frontmost_changed
             return self._end("error")  # the fail-safe checks Skydive isn't left listening
         if self._down:  # Parachute is quitting: shutdown ends the session ("exit")
             return
@@ -1272,7 +1273,7 @@ class DryRun:
     READS = {"is_running", "is_visible", "mic_active", "capturing", "busy", "state", "reply_on_screen", "last_send",
              "usage", "launcher_on_screen", "last_hide"}
     RESULTS = {"ensure_typing": True, "ensure_voice": True, "ensure_composer": True, "end_session": "dry-run",
-               "clear_draft": 0, "send_prefix": True, "mute": (None, 0.0),
+               "clear_draft": 0, "send_prefix": True, "mute": (None, 0.0, 1),
                "unmute": ("unmute", True), "submit_draft": True}
 
     def __getattr__(self, name):

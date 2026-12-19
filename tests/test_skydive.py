@@ -82,6 +82,8 @@ class FakeSkydive:
                                                                           hide=self.hide_app, unhide=self.unhide)]
                             if self.running else [])
         monkeypatch.setattr(skydive, "_keyboard_pid", lambda: 4242 if self.front == "skydive" else 77)  # never AX
+        self.frontmost = 4242  # S1f: NSWorkspace's frontmost app (pid); never the real one
+        monkeypatch.setattr(skydive, "_frontmost_pid", lambda: self.frontmost, raising=False)
         monkeypatch.setattr(skydive, "AXUIElementCreateApplication", lambda pid: "app")
         monkeypatch.setattr(skydive, "AXUIElementSetAttributeValue", self.ax_set)  # focus_composer's AX writes
         monkeypatch.setattr(skydive, "_windows", lambda: [{skydive.Quartz.kCGWindowLayer: n} for n in self.layers])
@@ -335,9 +337,10 @@ def test_mute_waits_through_a_slow_connection_up_to_8_s(monkeypatch, ends, then,
     f = FakeSkydive(monkeypatch, "connecting")
     t = sim_clock(monkeypatch)
     connects_until(monkeypatch, f, t, ends, then)
-    got, seen = skydive.mute()
+    got, seen, presses = skydive.mute()
     poll = 0.06  # one 50 ms poll, either way (the clock sums 0.05 s steps)
     assert got == fail and seen == pytest.approx(connect_s, abs=poll) and t[0] == pytest.approx(took, abs=poll)
+    assert presses == (fail is None)
     assert f.keys == (["Mute microphone"] if fail is None else []) and "Cancel voice connection" not in f.keys
     assert f.panel == ("muted" if fail is None else then or "connecting")
 
@@ -349,22 +352,28 @@ def test_mute_reads_starting_voice_with_three_dots_as_connecting(monkeypatch):
     f = FakeSkydive(monkeypatch, "connecting")
     t = sim_clock(monkeypatch)
     connects_until(monkeypatch, f, t, 5.0, "listening")
-    assert skydive.mute() == (None, pytest.approx(4.95, abs=0.06)) and f.keys == ["Mute microphone"]
+    assert skydive.mute() == (None, pytest.approx(4.95, abs=0.06), 1) and f.keys == ["Mute microphone"]
 
 
-def test_mute_pressed_without_unmute_showing_is_no_confirm(monkeypatch):
-    f = FakeSkydive(monkeypatch, "listening")
-    f.moves[("listening", "Mute microphone")] = "listening"  # the press lands, AX never shows Unmute
+@pytest.mark.parametrize("mute_at, presses, took", [(0.0, 3, 6.0),  # 3 presses, 2 s each
+                                                    (5.0, 2, 9.0)])  # Mute at 5 s: presses at 5 and 7 s, not 9
+def test_mute_pressed_without_unmute_showing_is_no_confirm(monkeypatch, mute_at, presses, took):
+    """S1f: each press waits up to 2 s for Unmute; "Mute microphone" still shown: pressed again, at most 3 presses,
+    each inside the 8 s cap. Never Cancel voice connection."""
+    f = FakeSkydive(monkeypatch, "connecting")
+    f.moves[("listening", "Mute microphone")] = "listening"  # every press lands, AX never shows Unmute
     t = sim_clock(monkeypatch)
-    assert skydive.mute() == ("no_confirm", 0.0) and f.keys == ["Mute microphone"]
-    assert t[0] == pytest.approx(1.0, abs=0.11)  # the 1 s wait for Unmute
+    connects_until(monkeypatch, f, t, mute_at, "listening")
+    fail, _, n = skydive.mute()
+    assert (fail, n) == ("no_confirm", presses) and f.keys == ["Mute microphone"] * presses
+    assert t[0] == pytest.approx(took, abs=0.3)  # each 2 s wait polls in 0.1 s steps: up to ~2.1 s
 
 
 def test_mute_cancelled_mid_connect_presses_nothing(monkeypatch):
     f = FakeSkydive(monkeypatch, "connecting")
     t = sim_clock(monkeypatch)
     connects_until(monkeypatch, f, t, 99, None)
-    assert skydive.mute(cancelled=lambda: t[0] >= 1.0) == ("cancelled", pytest.approx(0.95, abs=0.06))
+    assert skydive.mute(cancelled=lambda: t[0] >= 1.0) == ("cancelled", pytest.approx(0.95, abs=0.06), 0)
     assert f.keys == [] and t[0] == pytest.approx(1.0, abs=0.06) and f.panel == "connecting"
 
 
@@ -1427,8 +1436,9 @@ def test_s1_return_never_lands_without_skydive_holding_the_keyboard(monkeypatch,
     f.keys.clear()
     if lost == "other":
         f.front = "TextEdit"
-    elif lost == "unknown":
+    elif lost == "unknown":  # S1f: AX can't tell, and the frontmost app changed since the first char
         monkeypatch.setattr(skydive, "_keyboard_pid", lambda: None)
+        f.frontmost = 99
     elif lost == "busy":
         f.panel = "working"
     else:
@@ -1489,6 +1499,74 @@ def test_clear_draft_with_expect_clears_only_text_parachute_typed(monkeypatch, f
         skydive.clear_draft("open Safari")
     assert f.value == "open Safari, and my note" and f.keys == [CLEAR]
     assert skydive.clear_draft() == 24 and f.value == ""
+
+
+@pytest.mark.parametrize("reads, frontmost, sent, why", [
+    (["skydive"], 4242, True, None),
+    (["unknown"], 4242, True, None),  # AX can't tell; the frontmost app is the one at the first char's proof
+    (["unknown"], 99, False, ("unknown", True)),  # ...but the frontmost app changed since: no Return
+    (["other"], 4242, False, ("other", False)),  # another app has the keyboard: no Return, as before
+    (["unknown", "unknown", "skydive"], 99, True, None)])  # a transient unknown: re-read, Skydive has it
+def test_s1f_an_unknown_keyboard_owner_returns_only_with_the_same_frontmost_app(monkeypatch, fast_clock, reads,
+                                                                                frontmost, sent, why):
+    """S1f (0.4e live: keyboard_owner() read "unknown" in 12 of 22 session ends, and a typed command was refused).
+    "skydive": Return. "other": none. "unknown": re-read up to 5 times over ~0.25 s; still unknown: Return only if
+    the frontmost app's pid is the one recorded right after this draft's first-char focus proof. A refusal says why
+    in fixed words (NoKeyboard.flags, and its message)."""
+    f = FakeSkydive(monkeypatch, "muted")
+    skydive.type_draft("open Safari")  # the first char's proof: the frontmost pid is recorded (4242)
+    f.keys.clear()
+    owners, asked = iter(reads), []
+    monkeypatch.setattr(skydive, "keyboard_owner", lambda: asked.append(1) or next(owners, reads[-1]))
+    f.frontmost = frontmost
+    if sent:
+        assert skydive.submit_draft("open Safari") is True and f.keys == [("key", "return")]
+    else:
+        with pytest.raises(skydive.NoKeyboard, match=f"owner {why[0]}, frontmost_changed {str(why[1]).lower()}") as e:
+            skydive.submit_draft("open Safari")
+        assert e.value.flags == {"owner": why[0], "frontmost_changed": why[1]} and f.keys == []
+    assert len(asked) == (6 if reads == ["unknown"] else len(reads))  # 1 read + up to 5 re-reads
+
+
+def test_s1f_type_draft_appends_on_an_unknown_owner_with_the_same_frontmost_app(monkeypatch, fast_clock):
+    """The append's T2 check is the same: unknown with the same frontmost app appends; a changed one retypes from
+    scratch (clear, its first char alone as the new focus proof)."""
+    f = FakeSkydive(monkeypatch, "muted")
+    skydive.type_draft("open")
+    f.keys.clear()
+    monkeypatch.setattr(skydive, "_keyboard_pid", lambda: None)  # AX can't tell
+    skydive.type_draft("open Safari")
+    assert f.keys == [("type", " Safari")]  # appended: no clear, no refocus
+    f.keys.clear()
+    f.frontmost = 99  # the user switched apps since the first char
+    skydive.type_draft("open Safari and")
+    assert f.keys[:3] == REGRAB + [CLEAR] and f.value == "open Safari and"
+
+
+def test_s1f_mute_presses_again_when_skydive_ignores_the_first_press(monkeypatch):
+    """0.4e live: mute_fail "no_confirm". Each press now waits up to 2 s for "Unmute microphone"; with "Mute
+    microphone" still shown it is pressed again: here the second press works."""
+    f = FakeSkydive(monkeypatch, "listening")
+    f.moves[("listening", "Mute microphone")] = "listening"  # the first press is ignored
+    t = sim_clock(monkeypatch)
+    press = skydive._ax_press
+
+    def ax_press(el, action="AXPress"):
+        out = press(el, action)
+        f.moves[("listening", "Mute microphone")] = "muted"  # the next one works
+        return out
+    monkeypatch.setattr(skydive, "_ax_press", ax_press)
+    assert skydive.mute() == (None, 0.0, 2) and f.keys == ["Mute microphone"] * 2 and f.panel == "muted"
+    assert t[0] == pytest.approx(2.0, abs=0.11)  # the first press's 2 s wait for Unmute
+
+
+def test_s1f_a_cancel_between_mute_presses_stops_them(monkeypatch):
+    """A stop phrase, false trigger, error or quit during a press's wait for Unmute: no more presses."""
+    f = FakeSkydive(monkeypatch, "listening")
+    f.moves[("listening", "Mute microphone")] = "listening"
+    t = sim_clock(monkeypatch)
+    assert skydive.mute(cancelled=lambda: t[0] >= 1.0) == ("cancelled", 0.0, 1)
+    assert f.keys == ["Mute microphone"] and t[0] == pytest.approx(1.0, abs=0.11)
 
 
 def test_send_prefix_never_expands_the_pill(monkeypatch, fast_clock):
