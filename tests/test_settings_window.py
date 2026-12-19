@@ -52,8 +52,8 @@ def test_every_setting_control_writes_a_whitelisted_key_with_the_values_it_offer
         assert [v for v, _ in sw.OPTIONS[key]] == list(values)
     assert [label for _, label in sw.OPTIONS["capture.end_silence_s"]] == ["0.5 s", "0.8 s", "1.2 s", "1.6 s"]
     assert ("switch", "log.debug", "Debug logging (records what you say)", None) in sw.rows()
-    assert ("switch", "stt.live_transcript", "Show what you say",  # T1, draft wording
-            "While Parachute transcribes a command, a box below Skydive shows what it hears.") in sw.rows()
+    assert ("switch", "stt.live_transcript", "Show what you say",  # V1
+            "A box below Skydive shows your words as you speak. Typed mode always shows it.") in sw.rows()
 
 
 def test_values_for_the_defaults(tmp_path):
@@ -69,7 +69,7 @@ def test_values_for_the_defaults(tmp_path):
         "skydive.done_grace_s": 1, "skydive.reply_linger_s": 2, "wake.word": "computah"}
     assert v["wake.aliases"] == Config().wake.aliases and v["wake.stop_phrases"] == Config().wake.stop_phrases
     assert v["stt.initial_prompt"] == ["Skydive", "Safari", "Brave", "Finder", "Slack", "Gmail"]
-    assert v["stt.live_transcript"] is True
+    assert v["stt.live_transcript"] is False
     assert v["delivery_note"].startswith("Say “Computah”, wait for the chime, then speak:")
     assert (v["language_note"], v["helper"]) == ("", "Not installed")
 
@@ -121,7 +121,8 @@ def test_values_follow_the_settings_and_grey_out_what_doesnt_apply(tmp_path):
     assert v["stt.language"] == 1
     assert v["language_note"] == "Parakeet picks the language by itself (English and 24 European languages)"
     assert v["disabled"] == {"login", "stt.language", "skydive.busy_wake", "skydive.delivery=text",
-                             "skydive.start_while_talking"}  # Typed
+                             "skydive.start_while_talking", "stt.live_transcript"}  # Typed
+    assert v["stt.live_transcript"] is True
     assert v["delivery_note"] == TYPED + BUSY_ON and v["helper"] == "Installed"  # Typed, mic on while busy
 
 
@@ -351,3 +352,39 @@ def test_the_start_while_talking_switch_writes_the_setting_and_greys_out_live_fo
     assert not switch.isEnabled() and switch.state() and settings.load()["skydive.start_while_talking"] is True
     window._choose("skydive.delivery", 0)  # back to Voice
     assert switch.isEnabled() and switch.state()
+
+
+def test_live_transcript_is_off_in_voice_and_on_disabled_in_typed(tmp_path):
+    cfg = Config()
+    assert cfg.stt.live_transcript is False
+    v = sw.values(cfg, {"state": "idle"}, fake_setup(), report(tmp_path))
+    assert v["stt.live_transcript"] is False and "stt.live_transcript" not in v["disabled"]
+    cfg.skydive.delivery = "text"
+    v = sw.values(cfg, {"state": "idle"}, fake_setup(), report(tmp_path))
+    assert v["stt.live_transcript"] is True and "stt.live_transcript" in v["disabled"]
+    assert cfg.stt.live_transcript is False  # stored value untouched
+
+
+def test_live_transcript_switch_refreshes_live_across_delivery_changes_without_saving(window, monkeypatch):
+    window.ctl.apply_settings = lambda: settings.apply_overrides(window.ctl.cfg)
+    saved = []
+    real_save = settings.save
+    monkeypatch.setattr(settings, "save", lambda key, value: (saved.append((key, value)), real_save(key, value))[1])
+    show_tab(window, 0)
+    switch = window.controls["stt.live_transcript"]
+    assert switch.isEnabled() and not switch.state()
+    window._choose("skydive.delivery", 1)  # Typed: forced on and greyed, never saved
+    assert not switch.isEnabled() and switch.state()
+    assert "stt.live_transcript" not in settings.load() and window.ctl.cfg.stt.live_transcript is False
+    assert saved == [("skydive.delivery", "text")]
+    window._choose("skydive.delivery", 0)  # back to Voice: shows stored False again
+    assert switch.isEnabled() and not switch.state()
+    saved.clear()
+    window._switch("stt.live_transcript", True)  # user turns it on for Voice
+    assert switch.isEnabled() and switch.state() and settings.load()["stt.live_transcript"] is True
+    saved.clear()
+    window._choose("skydive.delivery", 1)  # Typed: greyed and on; delivery only is saved
+    assert not switch.isEnabled() and switch.state()
+    assert saved == [("skydive.delivery", "text")]
+    window._choose("skydive.delivery", 0)  # back to Voice: stored True stays
+    assert switch.isEnabled() and switch.state() and settings.load()["stt.live_transcript"] is True

@@ -62,7 +62,7 @@ TABS = (
                        "word, and Parachute types the first words it missed. Skydive may start on those words before "
                        "it hears the rest. Needs the keyboard helper and Parakeet."),
                       ("switch", "stt.live_transcript", "Show what you say",
-                       "While Parachute transcribes a command, a box below Skydive shows what it hears."))),
+                       "A box below Skydive shows your words as you speak. Typed mode always shows it."))),
         ("This week", (("bars", "week", None, None), ("allowance", "usage", "Skydive allowance", None))),
     )),
     ("Wake Word", "mic", (
@@ -185,10 +185,12 @@ def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True, 
             out[key] = (value in (True, "on") if kind == "switch" else
                         options.index(value) if value in options else -1 if options else value)
     shown = setup.view()
+    typed = cfg.skydive.delivery == "text"
     return {**out,
             "login": setup.login == LOGIN_ENABLED,
             "paused": status["state"] == "paused",
             "stt.initial_prompt": prompt_words(cfg.stt.initial_prompt),
+            **({"stt.live_transcript": True} if typed else {}),  # V1: Typed mode always shows the box
             **({} if supports_language else {"stt.language": 1}),  # Parakeet: always "Automatic"
             "delivery_note": delivery_note(cfg),
             "language_note": "" if supports_language else (menubar.MODELS.get(cfg.stt.model, {}).get("language") or ""),
@@ -200,6 +202,7 @@ def values(cfg, status: dict, setup, rep: dict, supports_language: bool = True, 
                 ("login", setup.login is None), ("stt.language", not supports_language),
                 ("skydive.busy_wake", cfg.skydive.mic_while_busy == "on"),  # mic on: there's no wake word to handle
                 ("skydive.start_while_talking", cfg.skydive.delivery != "voice"),  # Voice mode only
+                ("stt.live_transcript", typed),  # V1: always on in Typed mode
                 ("skydive.delivery=text", not menubar.typed_item(setup)[1])) if off}}
 
 
