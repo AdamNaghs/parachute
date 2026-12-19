@@ -46,7 +46,12 @@ class _Early:
         # end of its last block the VAD called speech): one tuple, so a reader never sees half an update
         self.live = self.opened = self.typed = self.audio = None  # the Live worker; the pool's job (S1c steps 1-3);
         # S1b's prefix job (the mute failed); the whole utterance (_listen)
-        self.t_confirm = self.t_mic_on = self.t_muted = self.t_unmute = None
+        self.t_kws = self.t_confirm = self.t_open = self.t_mic_on = self.t_muted = self.t_unmute = None  # S1e: the
+        # stages: the KWS trigger, the stream's confirmation, the panel up, ensure_voice True, the mute, the unmute
+        self.mute_fail = self.connect_s = self.mute_s = None  # S1e: skydive.mute()'s fail label; how long it read
+        # Skydive connecting; ensure_voice to the confirmed mute
+        self.cancel = False  # S1e: _early_finish (a stop phrase or false trigger) or an error: the mute wait ends now
+        self.t_box = None  # S1e: the first box shown for this wake (clock); None: off or never shown
         self.check_at = self.unmute_at = None  # S1d: the last silence check before Return, the unmute: in samples
         self.drafted = None  # S1d: what the rounds put in the composer and nothing has sent yet (memory only)
         self.handover = None  # S1d: "pause" (Return at a pause, then the unmute) or "end" (the rest typed, Return)
@@ -225,9 +230,10 @@ class Controller:
         the chime counts (the lookback still holds the wake word), and None if nobody speaks within
         capture.followup_wait_s. live_wake (T1b; the running wake config): show what's heard while it's said, if
         the box is on (_shows_box) and the model is Parakeet (T1b-2: Whisper shows only the final text, via finish).
-        early (S1, an _Early): the live stream confirms the wake word instead, and Skydive opens mid-speech; no
-        preview while _early_confirm ends the stream for the prefix decode (when the box is on, _early_finish shows
-        the whole command after the utterance)."""
+        early (S1, an _Early): the live stream confirms the wake word instead, and Skydive opens mid-speech. With the
+        box on (S1e): the confirmed partial shows at once (_early_confirm), then each typing round's draft
+        (_early_rounds), then _early_finish shows the whole command; the stream itself ends at the confirmation (the
+        rounds' decodes need the model)."""
         c = self.cfg.capture
         if followup:
             self.mic.drain()
@@ -314,6 +320,7 @@ class Controller:
             self._live_off()
 
     def _wake_flow(self) -> None:
+        t_kws = self.clock()  # S1e: the KWS trigger (after _on_wake's P5 cancel and any put-off S1 mute)
         # word + aliases: the ones the spotter was built with (a restart applies new ones); the rest is live
         w = dataclasses.replace(self.cfg.wake, word=self.wake.word, aliases=self.wake.aliases)
         self.ledger.log("wake")
@@ -339,6 +346,8 @@ class Controller:
             elif not listening:
                 busy = "queue"
         early = _Early() if self._starts_while_talking(voice, sky_busy) else None  # S1
+        if early:
+            early.t_kws = t_kws  # S1e: confirm_s and first_box_s count from the KWS trigger
         warm = warm_at = None
         if self.cfg.skydive.prewarm and not early and not sky_busy and not self.active and not self.sky.is_visible():
             self._flush_mic()
@@ -351,6 +360,7 @@ class Controller:
                 return self._early_finish(early, text, w)
         except BaseException:  # S1d: the capture or the transcription failed: no draft or open mic outlives it
             if early and early.opened:
+                early.cancel = True  # S1e: a mute still waiting for Skydive's connection ends now
                 try:
                     early.opened.result()  # the rounds end at e.stop (_listen set it): wait for one in flight
                 except Exception:
@@ -458,13 +468,25 @@ class Controller:
         """S1, on the live worker: the first partial that parse_command accepts with the wake word first (a bare
         wake or a command; never a stop phrase or the start of one) confirms the wake word, and Skydive opens now, on
         the pool. Stage 1 (the KWS) alone never opens it: a false trigger never starts billed listening. True ends
-        the stream (no box in this mode; the prefix decode needs the model). The text is never logged."""
+        the stream (the rounds' decodes need the model). S1e: the box (when on) shows the partial, the wake word
+        stripped (empty for the wake word alone). The text is never logged."""
         parsed = parse_command(text.strip(), w, quiet=True)
         if not parsed or parsed[0] == "stop" or (parsed[0] == "command" and stop_prefix(parsed[1], w)):
             return False
         e.t_confirm = self.clock()
         e.opened = self.pool.submit(self._early_open, e, w)
+        self._early_box(e, parsed[1] if parsed[0] == "command" else "")
         return True
+
+    def _early_box(self, e: "_Early", text: str) -> None:
+        """S1e: with the box on, show what's heard so far (the wake word stripped): the confirmed partial, then each
+        round's draft. overlay.show is async on main, and no AX read here (the box sits at the run's last spot until
+        _live_finish places it below Skydive): nothing on the pool waits for it. Never logged."""
+        if not self._shows_box() or self.live_shown == (text, ""):
+            return
+        e.t_box = e.t_box or self.clock()
+        self.live_shown = (text, "")
+        overlay.show(text, "", self.live_anchor)
 
     def _early_feed(self, e: "_Early", w, block, speech: bool) -> None:
         """S1, the capture's on_block: feeds the stream, counts the capture's samples (the timebase) and where the
@@ -489,7 +511,7 @@ class Controller:
             self._flush_mic()
         if not self.sky.is_visible():
             self.sky.open()
-        e.step = "ensure_composer"
+        e.t_open, e.step = self.clock(), "ensure_composer"
         if not self.sky.ensure_composer():  # the voice pill that won't expand: no field for the prefix
             raise skydive.NoComposer()
         self._clear_draft()
@@ -497,14 +519,19 @@ class Controller:
         if not self.sky.ensure_voice():
             raise RuntimeError("Skydive didn't start listening")
         e.t_mic_on, self.voice_window = self.clock(), True
-        e.step = "mute"
-        if not self.sky.mute():  # S1b, logged as mute_failed: the cutoff is when Skydive's capture starts
-            e.mute_failed, e.step = True, "capture"
+        e.step = "mute"  # S1e: waits through a slow voice connection (skydive.mute), on this thread
+        fail, connect_s = self.sky.mute(cancelled=lambda: self._down or e.cancel)
+        e.connect_s = round(connect_s, 2)
+        if fail == "cancelled":  # a stop phrase, false trigger, error or quit while it connected: nothing typed;
+            return  # _early_finish ends it (ensure_typing closes the voice, as ever)
+        if fail:  # S1b, logged as mute_failed (mute_fail: which): the cutoff is when Skydive's capture starts
+            e.mute_fail, e.mute_failed, e.step = fail, True, "capture"
             t_capture = self._capture_start(e)
             e.t_cut = (e.t_mic_on + CAPTURE_FALLBACK_S if t_capture is None else t_capture) + CAPTURE_OVERLAP_S
             e.cut_at = e.sample_at(e.t_cut)
             return
         e.t_muted, e.step = self.clock(), "ready"
+        e.mute_s = round(e.t_muted - e.t_mic_on, 2)
         self._ready_wait(e)
         self._early_rounds(e, w)
 
@@ -536,6 +563,7 @@ class Controller:
             if e.stop.is_set() or self._down:  # over during the decode: _early_finish takes it from here
                 return
             if text and text != e.drafted:
+                self._early_box(e, text)  # S1e: async on main, before the keys
                 e.step, t0, e.drafted = "type_draft", self.clock(), text  # before: a failed type may leave keys
                 self.sky.type_draft(text)  # RuntimeError: not typed (the field is cleared)
                 e.type_s += self.clock() - t0
@@ -704,16 +732,23 @@ class Controller:
     def _early_log(self, e: "_Early", count_gap=False, muted=False) -> None:
         """S1's early_voice event, once Skydive's mic is off: from _early_finish, or for a pause handover (the mute
         put off END_MUTE_S) from _late_mute. end_mute_s: the end of the capture to the confirmed mute, only if it was
-        unmuted. gap_words is decoded after the mute (count_gap), so it never delays it."""
+        unmuted. gap_words is decoded after the mute (count_gap), so it never delays it. S1e's stages: confirm_s (the
+        KWS trigger to the stream's confirmation), open_s (to the panel up), voice_s (to ensure_voice True), then
+        mute_s (to the confirmed mute; connect_s of it read Skydive connecting) and first_box_s (the KWS trigger to
+        the first box shown). Numbers and fixed labels only."""
         end_mute_s = round(self.clock() - self.heard_at, 2) if muted and e.unmuted else None
         gap = self._gap_words(e) if count_gap and muted and not self._down else None
+        span = lambda a, b: None if a is None or b is None else round(a - b, 2)  # noqa: E731
         if e.t_mic_on is not None:
             self.ledger.log("early_voice", mic_on_s=round(e.t_mic_on - e.t_confirm, 2), ready_wait_s=e.ready_wait_s,
                             captured_while_muted=e.captured_while_muted, prefix_words=e.prefix_words,
                             typed_all=e.typed_all, unmuted=e.unmuted, unmute_via=e.unmute_via, gap_words=gap,
                             return_ok=e.return_ok, mute_failed=e.mute_failed, handover=e.handover, rounds=e.rounds,
                             decode_s=round(e.decode_s, 2), type_s=round(e.type_s, 2),
-                            return_to_unmute_s=e.return_to_unmute_s, resumed=e.resumed, end_mute_s=end_mute_s)
+                            return_to_unmute_s=e.return_to_unmute_s, resumed=e.resumed, end_mute_s=end_mute_s,
+                            mute_fail=e.mute_fail, connect_s=e.connect_s, mute_s=e.mute_s,
+                            confirm_s=span(e.t_confirm, e.t_kws), open_s=span(e.t_open, e.t_confirm),
+                            voice_s=span(e.t_mic_on, e.t_open), first_box_s=span(e.t_box, e.t_kws))
 
     def _early_finish(self, e: "_Early", text: str, w) -> None:
         """S1, on the audio loop after the whole utterance (e.stop is set: the pool types nothing more from it). S1d:
@@ -729,6 +764,8 @@ class Controller:
         failed, parsed = None, parse_command(text, w)
         command = bool(parsed and parsed[0] == "command")
         muted = lambda: not (self._down or e.mute_failed or e.unmuted or e.prefix_typed)  # noqa: E731
+        if not command and not (parsed and parsed[0] == "wake"):
+            e.cancel = True  # S1e: a stop phrase or false trigger: a mute still waiting for Skydive's connection ends
         try:
             e.opened.result()  # re-raises the open's error
             if e.mute_failed:  # S1b: the capture ended before the cutoff + the margin: all of its audio is there
@@ -801,7 +838,7 @@ class Controller:
             self.last_command, self.busy_seen = self.clock(), False
             self.ledger.log("command", text=parsed[1], delivery="early_voice", voice_listen_s=listen_s,
                             stt_s=round(self.stt_s, 2))
-            if self._shows_box():  # V1 (d): no preview during S1c; show the whole command once muted/unmuted
+            if self._shows_box():  # S1e: the previews were the confirm's and the rounds'; now the whole command
                 self._live_finish(parsed[1])
             return
         if self._shows_box():
@@ -1275,7 +1312,7 @@ class DryRun:
     READS = {"is_running", "is_visible", "mic_active", "capturing", "busy", "state", "reply_on_screen", "last_send",
              "usage", "launcher_on_screen", "last_hide"}
     RESULTS = {"ensure_typing": True, "ensure_voice": True, "ensure_composer": True, "end_session": "dry-run",
-               "clear_draft": 0, "send_prefix": True, "mute": True,
+               "clear_draft": 0, "send_prefix": True, "mute": (None, 0.0),
                "unmute": ("unmute", True), "submit_draft": True}
 
     def __getattr__(self, name):

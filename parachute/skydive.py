@@ -601,12 +601,35 @@ def ensure_voice(timeout_s: float = 1.5) -> bool:
     return _wait(lambda: _ax_listening(_ax_rows()), timeout_s)
 
 
-def mute(timeout_s: float = 3.0) -> bool:
-    """S1c: AXPress "Mute microphone" (exact label) the moment it's there, then wait for AX to show the mic muted.
-    True if muted. While the voice session connects only "Cancel voice connection" shows, which ends the session:
-    never pressed here (ensure_typing would). No keys, no Control+Space."""
-    return (_wait(lambda: _press_named(_ax_rows(), MUTE), timeout_s, 0.05)
-            and _wait(lambda: _ax_named(_ax_rows(), UNMUTE) is not None, 1.0))
+def _connecting(rows) -> bool:
+    """S1e: Skydive's voice session still connecting: "Cancel voice connection" (exact label), or a label starting
+    "Starting voice" (its ellipsis, "…" or "...", may vary). Not capturing yet; Mute isn't there."""
+    return (_ax_named(rows, CANCEL) is not None
+            or any(lb.lower().startswith("starting voice") for lb in _ax_labels(rows)))
+
+
+def mute(timeout_s: float = 3.0, connect_cap_s: float = 8.0, cancelled=lambda: False) -> tuple[str | None, float]:
+    """S1c/S1e: AXPress "Mute microphone" (exact label) the moment it's there, then wait up to 1 s for AX to show
+    "Unmute microphone". Polled every 50 ms until min(connect_cap_s after the start, timeout_s after the last read
+    that showed Skydive connecting (_connecting; never connecting: the start)): a slow voice connection isn't
+    capturing, so waiting through it loses nothing. Never presses "Cancel voice connection" (it ends the voice session).
+    cancelled(): read before each poll; once true, nothing more is pressed. Returns (fail, connect_s): fail None
+    (muted), "no_button" (Mute never showed), "no_confirm" (pressed, Unmute never showed) or "cancelled"; connect_s:
+    the start to the last read that showed it connecting. No keys, no Control+Space."""
+    start = time.monotonic()
+    seen = start  # the last read that showed it connecting
+    while not cancelled():
+        rows = _ax_rows()
+        now = time.monotonic()
+        if _press_named(rows, MUTE):
+            confirmed = _wait(lambda: _ax_named(_ax_rows(), UNMUTE) is not None, 1.0)
+            return (None if confirmed else "no_confirm"), seen - start
+        if _connecting(rows):
+            seen = now
+        if now >= min(start + connect_cap_s, seen + timeout_s):
+            return "no_button", seen - start
+        time.sleep(0.05)
+    return "cancelled", seen - start
 
 
 def unmute(timeout_s: float = 1.0, cancelled=lambda: False) -> tuple[str, bool]:

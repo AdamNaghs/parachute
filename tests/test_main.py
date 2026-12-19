@@ -2429,33 +2429,54 @@ def test_typed_busy_listen_with_switch_off_shows_finishes_and_stop_hides(env, mo
     assert FakeLive.made == [] and fake_live.calls == []
 
 
-@pytest.mark.parametrize("case", ["unmuted", "typed_all", "stop", "bare_wake"])
-def test_s1c_with_box_on_keeps_call_order_and_finishes_after_utterance(early, fake_live, case):
+@pytest.mark.parametrize("case", ["unmuted", "typed_all", "stop", "bare_wake", "s1b"])
+def test_s1e_with_box_on_shows_the_confirm_then_each_draft_then_the_finish(early, fake_live, case):
+    """S1e (replaces V1 d): the box shows the confirmed partial (wake word stripped: empty here), then each typing
+    round's draft (before its keys; at the run's last spot, no AX read), then the whole command below Skydive. The
+    order mute, type, Return, unmute is unchanged. S1b (the mute failed): the confirm, then the final."""
     early.cfg.stt.live_transcript = True
     early.sky.frame = lambda: BOTH
     for name in ("show", "hide", "finish"):
         setattr(fake_live, name, lambda *a, name=name: (early.sky.calls.append((name,)),
                                                         fake_live.calls.append((name, *a))))
+    confirm = ("show", "", "", None)
     if case == "unmuted":
         early.go(ONE_BREATH, heard={2: "Comp", 3: "Hello", 5: "Computah,"})
-        assert untyped(early) == OPENED + ["submit_draft", "unmute", "chime", "show", "finish"]
-        assert fake_live.calls == [("show", ONE_BREATH[10:], "", BOTH), ("finish", ONE_BREATH[10:], 2.0)]
+        shows = [c for c in fake_live.calls if c[0] == "show"]
+        assert shows[0] == confirm and [c[1:] for c in shows[1:-1]] == [(d, "", None) for d in drafts(early)]
+        assert fake_live.calls[-2:] == [("show", ONE_BREATH[10:], "", BOTH), ("finish", ONE_BREATH[10:], 2.0)]
+        n = names(early.sky)
+        assert all(n[i - 1] == "show" for i, x in enumerate(n) if x == "type_draft")  # the box first, then the keys
+        handed_over_in_order(early)
         assert early.ctl.mute_at == pytest.approx(early.ctl.heard_at + m.END_MUTE_S)
+        finish_pause(early)  # early_voice comes with the put-off mute
     elif case == "typed_all":
         early.lag = None
         early.go("Computah, open Safari", ready=99, n=10)
-        assert names(early.sky) == OPENED + ["send_prefix", "ensure_typing", "show", "finish"]
-        assert fake_live.calls == [("show", "open Safari", "", BOTH), ("finish", "open Safari", 2.0)]
+        assert names(early.sky) == ["show"] + OPENED + ["send_prefix", "ensure_typing", "show", "finish"]
+        assert fake_live.calls == [confirm, ("show", "open Safari", "", BOTH), ("finish", "open Safari", 2.0)]
     elif case == "stop":
         early.words = [W, ("stop", 0.7, 1.0)]
         early.go("Computah, stop", ready=12)
         assert names(early.sky)[-4:] == ["ensure_typing", "hide", "stop_task", "end_session"]
-        assert fake_live.calls == [("hide",)]
-    else:
+        assert fake_live.calls == [confirm, ("hide",)]
+    elif case == "bare_wake":
         early.words = [W]
         early.go("Computah", "open Safari", after=[0] * 3 + [1] * 10 + [0] * 10)
-        assert names(early.sky) == OPENED + ["unmute", "chime", "ensure_typing", "show", "finish"]
-        assert fake_live.calls == [("show", "open Safari", "", BOTH), ("finish", "open Safari", 2.0)]
+        assert names(early.sky) == ["show"] + OPENED + ["unmute", "chime", "ensure_typing", "show", "finish"]
+        assert fake_live.calls == [confirm, ("show", "open Safari", "", BOTH), ("finish", "open Safari", 2.0)]
+    else:
+        early.mutes, early.feeding = "no_button", False
+        early.go(ONE_BREATH)
+        assert fake_live.calls == [confirm, ("show", ONE_BREATH[10:], "", BOTH), ("finish", ONE_BREATH[10:], 2.0)]
+    assert early_fields(early, "first_box_s") == {"first_box_s": 0.4}  # the KWS trigger to the confirm's show
+
+
+def test_s1e_the_confirmed_partial_shows_its_words_and_a_stop_phrase_never_shows(early, fake_live):
+    early.cfg.stt.live_transcript = True
+    early.go(ONE_BREATH, heard={4: "Computah, never", 5: "Computah, open"})  # "never" (of "never mind"): no confirm
+    assert fake_live.calls[0] == ("show", "open", "", None)
+    assert [c[1] for c in fake_live.calls if c[0] == "show"].count("open") == 1  # the first round's "open": no repeat
 
 
 # --- S1: start while talking (skydive.start_while_talking): Skydive's mic goes on once the wake word is confirmed
@@ -2546,7 +2567,8 @@ def early(voice, monkeypatch):
     `late` s after the newest block. S1d: while the pool waits (e.stop.wait) or types (typing_s a type_draft) or
     unmutes (unmute_s), the clock moves on and the blocks due by then are fed; the last one ends the utterance
     (e.stop, as _listen sets it). early.words: what a decode hears (seconds into the capture), or a function of the
-    audio's length (a revision); early.cuts: how much audio each decode got. early.mutes: whether Mute works;
+    audio's length (a revision); early.cuts: how much audio each decode got. early.mutes: True (Mute works) or
+    skydive.mute's fail label ("no_button", "no_confirm"), after Skydive reads as connecting for early.connect s (S1e);
     early.unmutes: the button the unmute presses ("unmute", "speak"; "none": neither shows). Skydive's capture starts
     early.lag s after ensure_voice (None: never; early.micwatch False: no signal); early.reads counts the reads (the
     ready wait's; S1b's poll). early.e: the wake's _Early. early.stop_at: s after the mic when the utterance ends while
@@ -2559,7 +2581,7 @@ def early(voice, monkeypatch):
     voice.ctl.pool = LazyPool()
     voice.words, voice.cuts, voice.late, voice.listens = list(S1_WORDS), [], 0.05, True
     voice.lag, voice.micwatch, voice.reads, voice.mic_on_t = 0.0, True, 0, None
-    voice.stop_at, voice.chimes, voice.mutes, voice.unmutes = None, [], True, "unmute"
+    voice.stop_at, voice.chimes, voice.mutes, voice.unmutes, voice.connect = None, [], True, "unmute", 0.0
     voice.typing_s, voice.unmute_s, voice.feeding, voice.cap, voice.quiet_at_return = 0.0, 0.0, True, None, []
 
     def tick(dt):
@@ -2605,10 +2627,16 @@ def early(voice, monkeypatch):
         return voice.listens and ensure_voice()
     voice.sky.ensure_voice = slow_voice
 
-    def mute():
-        voice.sky.calls.append(("mute",))
-        voice.sky.mic = voice.sky.mic and not voice.mutes
-        return voice.mutes
+    def mute(cancelled):  # S1e: reads Skydive connecting for early.connect s (the clock moves on, blocks come),
+        voice.sky.calls.append(("mute",))  # cancelled() read every 50 ms; then early.mutes (True, or the fail label)
+        waited = 0.0
+        while not cancelled():
+            if waited >= voice.connect - 1e-9:
+                voice.sky.mic = voice.sky.mic and voice.mutes is not True
+                return (None if voice.mutes is True else voice.mutes), waited
+            tick(0.05)
+            waited = round(waited + 0.05, 2)
+        return "cancelled", waited
 
     def unmute(cancelled):  # early.unmutes: the button it presses, "unmute", "speak" or "none" (then not listening)
         voice.sky.calls.append(("unmute",))
@@ -2672,7 +2700,7 @@ def early(voice, monkeypatch):
 def s1b(early):
     """S1c's Mute press fails: that command runs as S1b (0.4a) did, Skydive listening on, the prefix cut at its
     capture."""
-    early.mutes, early.feeding = False, False
+    early.mutes, early.feeding = "no_button", False
     return early
 
 
@@ -2917,7 +2945,9 @@ def test_s1d_types_as_it_hears_then_at_a_pause_returns_unmutes_and_chimes(early,
                      "captured_while_muted": True, "prefix_words": 2, "typed_all": False, "unmuted": True,
                      "unmute_via": "unmute", "gap_words": 0, "return_ok": True, "mute_failed": False,
                      "handover": "pause", "rounds": 3, "decode_s": 0.0, "type_s": 0.0, "return_to_unmute_s": 0.0,
-                     "resumed": 0, "end_mute_s": 0.31}  # counts, times and booleans: never the words
+                     "resumed": 0, "end_mute_s": 0.31, "mute_fail": None, "connect_s": 0.0, "mute_s": 0.0,
+                     "confirm_s": 0.4, "open_s": 0.8, "voice_s": 0.05,  # S1e: the stages, from the KWS trigger
+                     "first_box_s": None}  # counts, times, booleans and fixed labels: never the words
     assert (ev[1]["text"], ev[1]["delivery"], ev[1]["voice_listen_s"]) == (ONE_BREATH[10:], "early_voice", 1.7)
     assert early.pings == [m.HELPER_PING_S] and fake_live.calls == []  # the gate's ping; no live box in this mode
 
@@ -3302,6 +3332,95 @@ def test_s1d_a_lone_short_word_is_a_bare_wake_never_sent(early):
     assert drafts(early) == ["a"] and sent(early) == []
     assert untyped(early)[5:8] == ["clear_draft", "unmute", "chime"]  # cleared, then it listens: S1c's bare wake
     assert ended(early)[-1]["end_reason"] == "no_speech"
+
+
+# --- S1e: the mute waits through a slow voice connection; stage timings
+
+def test_s1e_a_slow_connection_is_waited_through_then_muted_not_s1b(early):
+    """Skydive connects for 4 s after ensure_voice (not capturing): the mute waits on the pool, then the rounds type
+    everything said meanwhile; the handover as ever."""
+    early.words, early.connect = PAUSED, 4.0
+    early.go(ONE_BREATH, n=70)
+    assert sent(early) == [ONE_BREATH[10:]] and "send_prefix" not in names(early.sky)
+    handed_over_in_order(early)
+    finish_pause(early)
+    assert early_fields(early, "mute_fail", "mute_failed", "connect_s", "mute_s", "handover") == {
+        "mute_fail": None, "mute_failed": False, "connect_s": 4.0, "mute_s": 4.0, "handover": "pause"}
+
+
+@pytest.mark.parametrize("fail, connect", [("no_button", 8.0),  # still connecting at the 8 s cap
+                                           ("no_confirm", 0.0)])  # pressed, Unmute never showed
+def test_s1e_a_mute_that_still_fails_logs_why_and_runs_s1b(s1b, fail, connect):
+    s1b.mutes, s1b.connect = fail, connect
+    s1b.go(ONE_BREATH, n=30)
+    assert "type_draft" not in names(s1b.sky) and "unmute" not in names(s1b.sky)  # S1b: no rounds
+    assert early_fields(s1b, "mute_fail", "mute_failed", "connect_s", "mute_s", "handover") == {
+        "mute_fail": fail, "mute_failed": True, "connect_s": connect, "mute_s": None, "handover": None}
+
+
+@pytest.mark.parametrize("comes", ["stop", "false_trigger", "error", "quit"])
+def test_s1e_a_cancel_mid_connect_ends_the_mute_wait_at_once_and_types_nothing(early, comes):
+    """Skydive never stops connecting. A final stop phrase or false trigger (_early_finish), an error (the final
+    transcription raising) or a quit (1 s into the wait): the wait ends at once (no 8 s), nothing is typed or
+    unmuted, no S1b; the existing end path closes the voice (ensure_typing)."""
+    early.connect = 99
+    said = {"stop": "Computah, stop", "false_trigger": "Hello there"}.get(comes, ONE_BREATH)
+    if comes == "error":
+        early.stt.transcribe = lambda audio: 1 / 0
+    if comes == "quit":
+        fake = early.sky.mute
+
+        def mute(cancelled):
+            t0 = early.clock.t
+            return fake(lambda: setattr(early.ctl, "_down", early.clock.t - t0 >= 1.0) or cancelled())
+        early.sky.mute = mute
+    if comes == "error":
+        with pytest.raises(ZeroDivisionError):
+            early.go(said, ready=99)
+    else:
+        early.go(said, ready=12 if comes == "quit" else 99)  # 99: the job waits for _early_finish's cancel
+    n = names(early.sky)
+    assert n[:5] == OPENED and not {"type_draft", "send_prefix", "submit_draft", "unmute"} & set(n)
+    assert "ensure_typing" in n and not early.sky.mic and early.chimes == [] and early.e.step == "mute"
+    assert not early.e.mute_failed and early.e.connect_s == pytest.approx(1.0 if comes == "quit" else 0.0, abs=0.06)
+    if comes in ("stop", "false_trigger"):
+        assert ended(early)[-1]["end_reason"] == comes
+    if comes == "quit":
+        assert ended(early) == []  # shutdown ends it
+
+
+def test_s1e_the_mute_wait_runs_on_the_pool_thread_and_ends_mid_wait_on_cancel(env):
+    """Real threads: the open runs on Controller.pool ("skydive_0"); the mute wait there ends within a poll of
+    _early_finish setting e.cancel. Nothing after the mute runs."""
+    waiting, seen = threading.Event(), []
+
+    def mute(cancelled):
+        seen.append(threading.current_thread().name)
+        waiting.set()
+        while not cancelled():
+            time.sleep(0.01)
+        return "cancelled", 0.5
+    env.sky.mute = mute
+    e = m._Early()
+    e.t_confirm = env.clock()
+    job = env.ctl.pool.submit(env.ctl._early_open, e, None)
+    assert waiting.wait(2) and not job.done()
+    e.cancel = True
+    assert job.result(timeout=1) is None
+    assert seen == ["skydive_0"] and e.t_muted is None and e.connect_s == 0.5 and e.mute_fail is None
+    assert "type_draft" not in names(env.sky) and "capturing" not in names(env.sky)
+
+
+def test_s1e_logs_the_stage_timings_from_the_kws_trigger(early):
+    """confirm_s: the KWS trigger to the stream's confirmation (block 5: 0.4 s); open_s: to the panel up (the pool
+    from block 15, the open 0.2 s); voice_s: to ensure_voice True (0.3 s); mute_s: to the mute (1.5 s connecting)."""
+    early.late, early.connect = 0.3, 1.5
+    early.sky.open = lambda: early.sky.calls.append(("open",)) or setattr(early.clock, "t", early.clock.t + 0.2)
+    early.go(ONE_BREATH, ready=15, n=50)
+    finish_pause(early)
+    assert early_fields(early, "confirm_s", "open_s", "voice_s", "mic_on_s", "connect_s", "mute_s",
+                        "first_box_s") == {"confirm_s": 0.4, "open_s": 1.3, "voice_s": 0.3, "mic_on_s": 1.6,
+                                           "connect_s": 1.5, "mute_s": 1.5, "first_box_s": None}  # box off
 
 
 # --- S1b, only when S1c's Mute press fails (mute_failed): the cutoff is when Skydive's capture starts

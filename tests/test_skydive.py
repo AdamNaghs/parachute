@@ -303,23 +303,69 @@ def test_ensure_voice(monkeypatch, fast_clock, panel, pressed):
     assert skydive.ensure_voice() and f.keys == [pressed]  # already listening: nothing more
 
 
-def test_mute_waits_through_connecting_presses_mute_at_once_and_never_cancels(monkeypatch, fast_clock):
-    """S1c: ensure_voice returns while Skydive still connects ("Cancel voice connection" only: it would end the
-    session); Mute is pressed the moment it shows."""
-    f = FakeSkydive(monkeypatch, "connecting")
+def sim_clock(monkeypatch):
+    """S1e: a clock only sleep() moves (skydive's time.monotonic and time.sleep): each wait takes its stated time.
+    Call it after FakeSkydive (which makes sleep a no-op)."""
+    t = [0.0]
+    monkeypatch.setattr(skydive.time, "monotonic", lambda: t[0])
+    monkeypatch.setattr(skydive.time, "sleep", lambda s: t.__setitem__(0, t[0] + s))
+    return t
+
+
+def connects_until(monkeypatch, f, t, at, then):
+    """Skydive reads "connecting" until t >= at, then `then` (listening: Mute shows; typing: no Mute)."""
     rows = f.rows
 
-    def connects():
-        if f.rows_calls == 3:
-            f.panel = "listening"
+    def read():
+        if t[0] >= at - 1e-9 and f.panel == "connecting":
+            f.panel = then
         return rows()
-    monkeypatch.setattr(skydive, "_ax_rows", connects)
-    assert skydive.mute() is True and f.keys == ["Mute microphone"] and f.panel == "muted"
+    monkeypatch.setattr(skydive, "_ax_rows", read)
 
 
-def test_mute_is_false_when_mute_never_shows(monkeypatch, fast_clock):
+@pytest.mark.parametrize("ends, then, fail, connect_s, took", [
+    (4.0, "listening", None, 3.95, 3.95),  # connecting 4 s, then Mute: pressed at once, muted (not S1b)
+    (99, None, "no_button", 8.0, 8.0),  # still connecting at 8 s: the cap, nothing pressed
+    (0.0, "typing", "no_button", 0.0, 3.0),  # never connecting, no Mute: 3 s, as before S1e
+    (2.0, "typing", "no_button", 1.95, 4.95),  # connected at 2 s, no Mute: 3 s after its last connecting read
+    (6.0, "typing", "no_button", 5.95, 8.0)])  # connected at 6 s: the 8 s cap comes first
+def test_mute_waits_through_a_slow_connection_up_to_8_s(monkeypatch, ends, then, fail, connect_s, took):
+    """S1e: Mute is waited for until min(8 s after the start, 3 s after the last read showing "Starting voice…" or
+    "Cancel voice connection"); polled every 50 ms. Never presses Cancel voice connection (it ends the session)."""
     f = FakeSkydive(monkeypatch, "connecting")
-    assert skydive.mute() is False and f.keys == [] and f.panel == "connecting"
+    t = sim_clock(monkeypatch)
+    connects_until(monkeypatch, f, t, ends, then)
+    got, seen = skydive.mute()
+    poll = 0.06  # one 50 ms poll, either way (the clock sums 0.05 s steps)
+    assert got == fail and seen == pytest.approx(connect_s, abs=poll) and t[0] == pytest.approx(took, abs=poll)
+    assert f.keys == (["Mute microphone"] if fail is None else []) and "Cancel voice connection" not in f.keys
+    assert f.panel == ("muted" if fail is None else then or "connecting")
+
+
+def test_mute_reads_starting_voice_with_three_dots_as_connecting(monkeypatch):
+    """The label is matched as a prefix, "Starting voice": "…" or "..." alike. Without the Cancel button, 5 s of it
+    is still waited through (else: no_button at 3 s)."""
+    monkeypatch.setitem(PANELS, "connecting", [text("Starting voice..."), FIELD, STOP])
+    f = FakeSkydive(monkeypatch, "connecting")
+    t = sim_clock(monkeypatch)
+    connects_until(monkeypatch, f, t, 5.0, "listening")
+    assert skydive.mute() == (None, pytest.approx(4.95, abs=0.06)) and f.keys == ["Mute microphone"]
+
+
+def test_mute_pressed_without_unmute_showing_is_no_confirm(monkeypatch):
+    f = FakeSkydive(monkeypatch, "listening")
+    f.moves[("listening", "Mute microphone")] = "listening"  # the press lands, AX never shows Unmute
+    t = sim_clock(monkeypatch)
+    assert skydive.mute() == ("no_confirm", 0.0) and f.keys == ["Mute microphone"]
+    assert t[0] == pytest.approx(1.0, abs=0.11)  # the 1 s wait for Unmute
+
+
+def test_mute_cancelled_mid_connect_presses_nothing(monkeypatch):
+    f = FakeSkydive(monkeypatch, "connecting")
+    t = sim_clock(monkeypatch)
+    connects_until(monkeypatch, f, t, 99, None)
+    assert skydive.mute(cancelled=lambda: t[0] >= 1.0) == ("cancelled", pytest.approx(0.95, abs=0.06))
+    assert f.keys == [] and t[0] == pytest.approx(1.0, abs=0.06) and f.panel == "connecting"
 
 
 @pytest.mark.parametrize("panel, via, ok, after", [
