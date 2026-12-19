@@ -86,6 +86,7 @@ class Sky:
         self.usage_reads, self.usage_shown = 0, None  # usage(): how often it was read, what the panel shows
         self.last_send = {"focus_retry": False, "paste_fallback": False, "clipboard_restore_failed": False}
         self.last_hide = {"keyboard": "unknown", "hide_steps": [], "on_screen_after": False, "ax_hidden_after": False}
+        self.last_mute_buttons = None
 
     def mic_active(self):
         return self.mic
@@ -4408,6 +4409,30 @@ def test_a1_3_fallback_mute_raising_hides_immediately_and_vetoes_confirmation(ea
     assert snap["cancel"] is True and snap["prep_failed"] is True and snap["mute_fail"] == "no_button"
     assert clears == [] and "ensure_voice" not in names(early.sky) and not early.chimes
     assert ended(early)[-1]["end_reason"] == "error"
+
+
+# --- S1g (0.4f live 01:02): muted without Unmute; mute_buttons on early_voice; 3 presses → fallback ---
+
+def test_s1g_mute_without_unmute_runs_rounds_and_logs_mute_buttons(early):
+    early.sky.last_mute_buttons = ["Mic off", "Stop Skydive"]
+    early.words = PAUSED
+    early.go(ONE_BREATH)
+    handed_over_in_order(early)
+    finish_pause(early)
+    assert early_fields(early, "mute_buttons", "handover", "fallback") == {
+        "mute_buttons": ["Mic off", "Stop Skydive"], "handover": "pause", "fallback": None}
+
+
+def test_s1g_still_listening_after_three_presses_takes_voice_fallback(s1b):
+    s1b.sky.last_mute_buttons = ["Mute microphone", "Stop Skydive"]
+    s1b.mutes, s1b.connect = "no_confirm", 0.0
+    s1b.sky.mute = lambda cancelled=lambda: False: ("no_confirm", 0.0, 3)
+    s1b.go(ONE_BREATH, n=30)
+    assert not {"type_draft", "send_prefix", "unmute"} & set(names(s1b.sky))
+    finish_pause(s1b)
+    assert early_fields(s1b, "mute_fail", "mute_failed", "mute_presses", "fallback", "mute_buttons") == {
+        "mute_fail": "no_confirm", "mute_failed": True, "mute_presses": 3, "fallback": "voice",
+        "mute_buttons": ["Mute microphone", "Stop Skydive"]}
 
 
 @pytest.mark.parametrize("case", ["shutdown_expired", "deferred_busy"])

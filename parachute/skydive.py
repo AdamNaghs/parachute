@@ -83,6 +83,7 @@ USAGE = "usage"  # the AXStaticText "Weekly usage · 10%" (help "Resets Tue 9:03
 # Pressed in this order until AX stops showing "listening": pill -> Expand, then composer -> Mute.
 STOP_LISTENING = (MUTE, CANCEL, EXPAND)
 LISTENING_VALUES = ("listening", "starting voice")  # prefix of a non-text node's Value; the ellipsis varies
+MUTED_VALUES = ("microphone muted",)  # prefix of a non-text node's Value (probe bc: "Microphone muted…")
 NEVER_PRESS = (STOP_SKYDIVE, DISMISS, STOP_AND_HIDE)  # _press_named refuses these (the probe may press Stop and hide)
 assert not any("unmute" in x or x in NEVER_PRESS + (SPEAK, UNMUTE) for x in STOP_LISTENING)
 REPLAYD = "com.apple.replayd"
@@ -91,6 +92,7 @@ last_send = {"regrab_failed": False, "focus_retry": False, "paste_fallback": Fal
              "clipboard_restore_failed": False}  # the last send_command; no text
 last_hide = {"keyboard": "unknown", "hide_steps": [], "on_screen_after": False,
              "ax_hidden_after": False}  # P5: the last end_session's hide; fixed labels and booleans only
+last_mute_buttons = None  # S1g: AXButton descriptions from Mute's enclosing group when Unmute wasn't seen
 _status_label_logged = False
 
 
@@ -462,6 +464,44 @@ def _ax_listening(rows) -> bool:
                for _, n, _ in rows if n["Role"] not in _TEXT_ROLES)
 
 
+def _ax_muted(rows) -> bool:
+    return (_ax_named(rows, UNMUTE) is not None
+            or any(str(n.get("Value") or "").lower().startswith(MUTED_VALUES)
+                   for _, n, _ in rows if n["Role"] not in _TEXT_ROLES))
+
+
+def _voice_group(rows, target):
+    """S1g: enclosing non-window container of the pressed Mute button (never AXWindow/AXApplication)."""
+    idx = next((i for i, r in enumerate(rows) if r is target), -1)
+    if idx < 0:
+        return None
+    depth = rows[idx][0]
+    for i in range(idx - 1, -1, -1):
+        if rows[i][0] == depth - 1:
+            return rows[i][2] if rows[i][1]["Role"] not in ("AXWindow", "AXApplication") else None
+    return None
+
+
+def _mute_buttons(group) -> list[str]:
+    """S1g: AXButton descriptions only from the voice-controls group (never values, text or whole window)."""
+    if group is None:
+        return []
+    try:
+        rows = _ax_walk([group], max_depth=2, limit=100)
+    except (RuntimeError, PermissionError):
+        return []
+    out = []
+    for _, n, _ in rows:
+        if n["Role"] != "AXButton":
+            continue
+        desc = str(n.get("Description") or "").strip()[:60]
+        if desc:
+            out.append(desc)
+            if len(out) >= 20:
+                break
+    return out
+
+
 def _busy(rows) -> bool:
     """Planning ('Working' / 'Stop and hide composer' in AX) or acting (agent windows on screen). 'Working' alone
     misses acting: live it dropped 0.2 s before the agent windows came up, and some tasks never showed it."""
@@ -676,13 +716,13 @@ def _connecting(rows) -> bool:
 
 
 def voice_state() -> str:
-    """S1f (A1 #6): one AX read of the voice panel after a failed mute: "muted" (Unmute shown), "connecting",
+    """S1f/S1g: one AX read of the voice panel after a failed mute: "muted" (Unmute or MUTED_VALUES), "connecting",
     "listening" or "unknown" (none of those, or the read failed)."""
     try:
         rows = _ax_rows()
     except (RuntimeError, PermissionError):
         return "unknown"
-    if _ax_named(rows, UNMUTE) is not None:
+    if _ax_muted(rows):
         return "muted"
     if _connecting(rows):  # before listening: a chime over a voice that isn't capturing would lose the command
         return "connecting"
@@ -691,30 +731,56 @@ def voice_state() -> str:
 
 def mute(timeout_s: float = 3.0, connect_cap_s: float = 8.0, cancelled=lambda: False,
          confirm_s: float = 2.0, max_presses: int = 3) -> tuple[str | None, float, int]:
-    """S1c/S1e/S1f: AXPress "Mute microphone" (exact label) the moment it's there, then wait up to confirm_s for AX
-    to show "Unmute microphone"; "Mute microphone" still shown: pressed again (Skydive ignored it), at most
-    max_presses presses, each before connect_cap_s after the start (the last one's wait may run up to confirm_s past
-    it). Polled every 50 ms until min(connect_cap_s after the start, timeout_s after the last read that showed
-    Skydive connecting (_connecting; never connecting: the start)): a slow voice connection isn't capturing, so
-    waiting through it loses nothing. Never presses "Cancel voice connection" (it ends the voice session).
-    cancelled(): read before each poll and press and during each wait; once true, nothing more is pressed. Returns
-    (fail, connect_s, presses): fail None (muted), "no_button" (Mute never showed), "no_confirm" (pressed, Unmute
-    never showed) or "cancelled"; connect_s: the start to the last read that showed it connecting. No keys, no
-    Control+Space."""
+    """S1c/S1e/S1f/S1g: AXPress "Mute microphone" (exact label) the moment it's there, then wait up to confirm_s
+    for AX to show muted (_ax_muted: Unmute or MUTED_VALUES); "Mute microphone" still shown: pressed again (Skydive
+    ignored it), at most max_presses presses, each before connect_cap_s after the start (the last one's wait may run
+    up to confirm_s past it). If confirm expires with Mute gone (or max_presses/cap reached), a successful non-empty
+    read showing neither listening nor connecting counts as muted; an exception stays "no_confirm". When Unmute wasn't
+    seen, last_mute_buttons records AXButton descriptions from Mute's enclosing non-window group. Polled every 50 ms
+    until min(connect_cap_s after the start, timeout_s after the last read that showed Skydive connecting (_connecting;
+    never connecting: the start)): a slow voice connection isn't capturing, so waiting through it loses nothing. Never
+    presses "Cancel voice connection" (it ends the voice session). cancelled(): read before each poll and press and
+    during each wait; once true, nothing more is pressed. Returns (fail, connect_s, presses): fail None (muted),
+    "no_button" (Mute never showed), "no_confirm" (pressed, not confirmed) or "cancelled"; connect_s: the start to
+    the last read that showed it connecting. No keys, no Control+Space."""
+    global last_mute_buttons
+    last_mute_buttons = None
     start = time.monotonic()
     seen, presses = start, 0  # the last read that showed it connecting; Mute presses
     while not cancelled():
         rows = _ax_rows()
         now = time.monotonic()
+        mute_row = _ax_named(rows, MUTE)
+        group = _voice_group(rows, mute_row) if mute_row is not None else None
         if _press_named(rows, MUTE):
             presses += 1
-            confirmed = _wait(lambda: cancelled() or _ax_named(_ax_rows(), UNMUTE) is not None, confirm_s)
+            seen_rows = []
+
+            def muted_now():
+                if cancelled():
+                    return True
+                cur = _ax_rows()
+                seen_rows[:] = cur
+                return _ax_muted(cur)
+
+            confirmed = _wait(muted_now, confirm_s)
             if cancelled():
                 break
             if confirmed:
+                if _ax_named(seen_rows, UNMUTE) is None:
+                    last_mute_buttons = _mute_buttons(group)
                 return None, seen - start, presses
+            try:
+                after = _ax_rows()
+            except (RuntimeError, PermissionError):
+                last_mute_buttons = _mute_buttons(group)
+                return "no_confirm", seen - start, presses
             if (presses >= max_presses or time.monotonic() >= start + connect_cap_s
-                    or _ax_named(_ax_rows(), MUTE) is None):
+                    or _ax_named(after, MUTE) is None):
+                if _ax_named(after, UNMUTE) is None:
+                    last_mute_buttons = _mute_buttons(group)
+                if after and not _ax_listening(after) and not _connecting(after):
+                    return None, seen - start, presses
                 return "no_confirm", seen - start, presses
             continue  # Mute still shown: press it again
         if _connecting(rows):

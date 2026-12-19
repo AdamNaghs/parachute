@@ -1827,3 +1827,76 @@ def test_a1_6_retype_never_erases_foreign_edit_and_writing_expires(monkeypatch, 
     with pytest.raises(RuntimeError, match="didn't type"):
         skydive.clear_draft(owned=True)
     assert f.value == "op"
+
+
+# --- S1g (0.4f live 01:02): muted without Unmute; non-listening read = muted; mute_buttons ---
+
+def test_s1g_mute_confirms_on_microphone_muted_value_without_unmute(monkeypatch):
+    monkeypatch.setitem(PANELS, "muted_no_label", [
+        text("Control computer"), FIELD, btn("Toggle mic", "Microphone muted…"), STOP])
+    f = FakeSkydive(monkeypatch, "listening")
+    f.moves[("listening", "Mute microphone")] = "muted_no_label"
+    sim_clock(monkeypatch)
+    assert skydive.mute() == (None, 0.0, 1)
+    assert skydive.voice_state() == "muted"
+
+
+def test_s1g_mute_treats_non_listening_non_connecting_read_as_muted(monkeypatch):
+    monkeypatch.setitem(PANELS, "quiet_unknown", [
+        text("Ready"), FIELD, btn("Audio button", "Paused"), STOP])
+    f = FakeSkydive(monkeypatch, "listening")
+    f.moves[("listening", "Mute microphone")] = "quiet_unknown"
+    sim_clock(monkeypatch)
+    assert skydive.mute() == (None, 0.0, 1)
+    assert f.keys == ["Mute microphone"]
+
+
+def test_s1g_mute_read_exception_stays_no_confirm_and_voice_state_unknown(monkeypatch):
+    monkeypatch.setitem(PANELS, "quiet_unknown", [
+        text("Ready"), FIELD, btn("Audio button", "Paused"), STOP])
+    f = FakeSkydive(monkeypatch, "listening")
+    f.moves[("listening", "Mute microphone")] = "quiet_unknown"
+    sim_clock(monkeypatch)
+    real_rows, real_wait, after = f.rows, skydive._wait, {"flag": False}
+
+    def mark_wait(*a, **k):
+        res = real_wait(*a, **k)
+        after["flag"] = True
+        return res
+
+    def failing_rows():
+        if after["flag"]:
+            raise RuntimeError("AX read failed")
+        return real_rows()
+
+    monkeypatch.setattr(skydive, "_wait", mark_wait)
+    monkeypatch.setattr(skydive, "_ax_rows", failing_rows)
+    assert skydive.mute() == ("no_confirm", 0.0, 1)
+    assert skydive.voice_state() == "unknown"
+
+
+def test_s1g_mute_buttons_collects_only_voice_group_descriptions_capped(monkeypatch, fake_ax):
+    sim_clock(monkeypatch)
+    extra = [ax("AXButton", actions=["AXPress"], Description=f"Btn {i}", Value=f"val-{i}") for i in range(25)]
+    group = ax("AXGroup", [
+        ax("AXButton", actions=["AXPress"], Description="Mute microphone", Value="Listening"),
+        ax("AXButton", actions=["AXPress"], Description="Stop Skydive", Value="Stop"),
+    ])
+    window = ax("AXWindow", [
+        ax("AXButton", Description="Private chat title", Value="secret"),
+        group,
+    ], Title="Skydive Launcher")
+    after_children = [
+        ax("AXButton", actions=["AXPress"], Description="D" * 80, Value="Microphone muted…"),
+        ax("AXButton", actions=["AXPress"], Description="   ", Value="hidden"),
+        ax("AXStaticText", Value="Talk or type secret"),
+        *extra,
+    ]
+    monkeypatch.setattr(skydive, "_ax_rows", lambda: skydive._ax_walk([window]))
+    monkeypatch.setattr(skydive, "_ax_press",
+                        lambda el, action="AXPress": group.__setitem__("AXChildren", after_children) or 0)
+    assert skydive.mute() == (None, 0.0, 1)
+    got = skydive.last_mute_buttons
+    assert len(got) == 20 and got[0] == "D" * 60 and got[1] == "Btn 0"
+    assert "Private chat title" not in got
+    assert not any("val-" in x or "secret" in x or "muted" in x.lower() for x in got)

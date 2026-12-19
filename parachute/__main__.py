@@ -54,6 +54,7 @@ class _Early:
         self.mute_fail = self.connect_s = self.mute_s = None  # S1e: skydive.mute()'s fail label; how long it read
         # Skydive connecting; ensure_voice to the confirmed mute
         self.mute_presses = None  # S1f: Mute presses (Skydive may ignore one)
+        self.mute_buttons = None  # S1g: voice-group AXButton descriptions when confirm didn't see Unmute
         self.cancel = False  # S1e: _early_finish (a stop phrase or false trigger) or an error: the mute wait ends now
         self.t_box = None  # S1e: the first box shown for this wake (clock); None: off or never shown
         self.check_at = self.unmute_at = None  # S1d: the last silence check before Return, the unmute: in samples
@@ -671,6 +672,8 @@ class Controller:
         e.step = "mute"  # S1e: waits through a slow voice connection (skydive.mute), on this thread
         fail, connect_s, e.mute_presses = self.sky.mute(cancelled=lambda: self._down or e.cancel)
         e.connect_s = round(connect_s, 2)
+        buttons = getattr(self.sky, "last_mute_buttons", None)
+        e.mute_buttons = buttons if isinstance(buttons, list) else None
         if fail == "cancelled":  # a stop phrase, false trigger, error or quit while it connected: nothing typed;
             return  # _early_finish ends it (ensure_typing closes the voice, as ever)
         if fail:  # S1f (A1 #6): the panel read once more before the fallback; mute_fail kept
@@ -880,7 +883,8 @@ class Controller:
                             confirm_s=span(e.t_confirm, e.t_kws), open_s=span(e.t_open, open_from),
                             open_wait_s=e.open_wait_s, voice_s=span(e.t_mic_on, voice_from),
                             first_box_s=span(e.t_box, e.t_kws), early_open=e.early_open,
-                            fallback="voice" if e.mute_failed else None, mute_presses=e.mute_presses)
+                            fallback="voice" if e.mute_failed else None, mute_presses=e.mute_presses,
+                            **({"mute_buttons": e.mute_buttons} if e.mute_buttons is not None else {}))
 
     def _early_finish(self, e: "_Early", text: str, w) -> None:
         """S1, on the audio loop after the whole utterance (e.stop is set: the pool types nothing more from it). S1d:
