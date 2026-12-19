@@ -3604,3 +3604,125 @@ def test_a_wake_word_between_retries_leaves_zero_presses_after_it(env):
     poll(env, 5)  # under idle_timeout_s: the new session is still on (its own end would start its own tries)
     assert env.tries == [0, 1] and ended(env)[-1]["hide_stopped"] == "wake" and len(ended(env)) == 1
     assert env.ctl.active and env.ctl.hiding is None
+
+
+# --- K1: keep the speech model warm while idle ---
+
+def warm_env(env):
+    env.warms = []
+    env.stt.last_used = env.clock()
+    transcribe = env.stt.transcribe
+
+    def tracked_transcribe(audio):
+        env.stt.last_used = env.clock()
+        return transcribe(audio)
+
+    def warm():
+        env.warms.append((threading.current_thread().name, env.clock()))
+        env.stt.last_used = env.clock()
+
+    env.stt.transcribe = tracked_transcribe
+    env.stt.warm = warm
+    return env
+
+
+def test_keep_warm_runs_once_after_300_s_idle_on_stt_warm_thread(env):
+    warm_env(env)
+    caller = threading.current_thread().name
+    poll(env, m.KEEP_WARM_S - 1)
+    assert env.warms == [] and env.ctl.warm_job is None
+    poll(env, 1)
+    env.ctl.warm_job.result(timeout=2)
+    assert len(env.warms) == 1
+    thread_name, _ = env.warms[0]
+    assert thread_name.startswith("stt-warm") and thread_name != caller
+    poll(env, m.KEEP_WARM_S - 1)
+    assert len(env.warms) == 1
+
+
+@pytest.mark.parametrize("flag", ["active", "paused", "loading", "mute_at", "pending_early"])
+def test_keep_warm_skips_when_active_paused_loading_or_early(env, flag):
+    warm_env(env)
+    if flag == "loading":
+        env.ctl.loading = "Loading speech model…"
+    elif flag == "mute_at":
+        env.ctl.mute_at = env.clock() + m.KEEP_WARM_S + 10.0
+    elif flag == "pending_early":
+        env.ctl._pending_early = m._Early()
+    elif flag == "active":
+        env.ctl.active, env.sky.working = True, True
+    else:
+        setattr(env.ctl, flag, True)
+    poll(env, m.KEEP_WARM_S)
+    assert env.warms == [] and env.ctl.warm_job is None
+
+
+def test_keep_warm_resets_after_a_command(env):
+    warm_env(env)
+    poll(env, 200)
+    env.say("Computah, open Safari")
+    env.ctl._end("done")
+    poll(env, m.KEEP_WARM_S - 1)
+    assert env.warms == [] and env.ctl.warm_job is None
+    poll(env, 1)
+    env.ctl.warm_job.result(timeout=2)
+    assert len(env.warms) == 1
+
+
+def test_keep_warm_starts_no_second_warm_while_one_is_in_flight(env):
+    warm_env(env)
+    started, release = threading.Event(), threading.Event()
+
+    def slow_warm():
+        env.warms.append((threading.current_thread().name, env.clock()))
+        started.set()
+        release.wait(5)
+        env.stt.last_used = env.clock()
+
+    env.stt.warm = slow_warm
+    try:
+        poll(env, m.KEEP_WARM_S)
+        assert started.wait(2)
+        job = env.ctl.warm_job
+        poll(env, m.KEEP_WARM_S * 2)
+        assert env.ctl.warm_job is job and len(env.warms) == 1
+    finally:
+        release.set()
+        if env.ctl.warm_job is not None:
+            env.ctl.warm_job.result(timeout=2)
+
+
+def test_keep_warm_swallows_errors_and_debug_logs_type_only(env, capsys, debug_on):
+    warm_env(env)
+
+    def failing_warm():
+        env.stt.last_used = env.clock()
+        raise RuntimeError("secret transcript text")
+
+    env.stt.warm = failing_warm
+    poll(env, m.KEEP_WARM_S)
+    env.ctl.warm_job.result(timeout=2)
+    out = capsys.readouterr().out
+    assert "debug: stt: keep-warm failed (RuntimeError)\n" in out
+    assert "secret" not in out and env.events() == []
+
+
+def test_shutdown_with_a_warm_in_flight_doesnt_hang(env):
+    warm_env(env)
+    started, release = threading.Event(), threading.Event()
+
+    def blocked_warm():
+        started.set()
+        release.wait(5)
+
+    env.stt.warm = blocked_warm
+    try:
+        poll(env, m.KEEP_WARM_S)
+        assert started.wait(2)
+        t0 = time.monotonic()
+        env.ctl.shutdown()
+        assert time.monotonic() - t0 < 1.0 and not env.ctl.warm_job.done()
+    finally:
+        release.set()
+        if env.ctl.warm_job is not None:
+            env.ctl.warm_job.result(timeout=2)

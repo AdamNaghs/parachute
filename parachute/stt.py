@@ -159,6 +159,7 @@ class Transcriber:
         self.supports_language = self.backend == "whisper"  # Parakeet v3 detects the language itself: no parameter
         self._prompt_key = self._parakeet = self._decoding = self._path = None
         self.lock = threading.Lock()  # T1b: every model use (warm, batch, Parakeet's live stream) holds it
+        self.last_used = time.monotonic()  # K1: updated inside self.lock on every model use
         if self.backend == "parakeet" and cfg.language and cfg.language not in PARAKEET_LANGUAGES:  # kept: no switch
             print(f"stt: Parakeet doesn't support language {cfg.language[:10]!r}; choose Whisper in Speech Model "
                   "for it", flush=True)
@@ -186,18 +187,21 @@ class Transcriber:
         """16 kHz mono float32 audio -> stripped text."""
         t0 = time.monotonic()
         with self.lock:
-            if self.backend == "parakeet":
-                text, language = self._parakeet_text(audio), "n/a"
-            else:
-                # mlx-whisper caches the loaded model per repo, so repeated calls don't reload weights.
-                result = mlx_whisper.transcribe(
-                    audio.astype(np.float32, copy=False),
-                    path_or_hf_repo=self._model_path(),
-                    initial_prompt=self._prompt() or None,
-                    language=self.cfg.language or None,  # "" = auto-detect
-                    condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
-                )
-                text, language = result["text"].strip(), result.get("language")
+            try:
+                if self.backend == "parakeet":
+                    text, language = self._parakeet_text(audio), "n/a"
+                else:
+                    # mlx-whisper caches the loaded model per repo, so repeated calls don't reload weights.
+                    result = mlx_whisper.transcribe(
+                        audio.astype(np.float32, copy=False),
+                        path_or_hf_repo=self._model_path(),
+                        initial_prompt=self._prompt() or None,
+                        language=self.cfg.language or None,  # "" = auto-detect
+                        condition_on_previous_text=False,  # one-shot clips: no window may be primed by an earlier guess
+                    )
+                    text, language = result["text"].strip(), result.get("language")
+            finally:
+                self.last_used = time.monotonic()
         debug(lambda: f"stt[{self.backend}]: {text!r} (language {language}, {time.monotonic() - t0:.2f} s, "
                       f"{len(audio) / 16000:.2f} s of audio)")
         return text
@@ -216,9 +220,16 @@ class Transcriber:
         with self._load_parakeet().transcribe_stream(keep_original_attention=True,
                                                      decoding_config=self._parakeet_decoding()) as s:
             def add(audio: np.ndarray) -> tuple[str, str]:
-                s.add_audio(mx.array(audio.astype(np.float32, copy=False)))
-                return text(s.finalized_tokens), text(s.draft_tokens)
-            yield types.SimpleNamespace(add=add)
+                try:
+                    s.add_audio(mx.array(audio.astype(np.float32, copy=False)))
+                    return text(s.finalized_tokens), text(s.draft_tokens)
+                finally:
+                    self.last_used = time.monotonic()
+            self.last_used = time.monotonic()
+            try:
+                yield types.SimpleNamespace(add=add)
+            finally:
+                self.last_used = time.monotonic()
 
     def _load_parakeet(self):
         from parakeet_mlx import from_pretrained
@@ -260,7 +271,10 @@ class Transcriber:
         batch decode (its token times; the live stream pauses in silence and decodes 0.5 s chunks only, so it may
         never reach a given point). Takes self.lock. Never logged."""
         with self.lock:
-            tokens = [t for s in self._parakeet_result(audio).sentences for t in s.tokens]
+            try:
+                tokens = [t for s in self._parakeet_result(audio).sentences for t in s.tokens]
+            finally:
+                self.last_used = time.monotonic()
         words: list[list] = []
         for t in tokens:
             piece = t.text.replace("<unk>", " ")  # a token it couldn't spell: a word break, as in _parakeet_text

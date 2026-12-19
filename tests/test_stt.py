@@ -557,3 +557,55 @@ def test_parakeet_timed_words_on_a_clip():
     assert [w.lower().strip(",.") for w, _, _ in words][1:4] == ["open", "safari", "and"]
     assert all(start < end <= nxt + 1e-6 for (_, start, end), (_, nxt, _) in zip(words, words[1:]))
     assert words[-1][2] <= len(audio) / 16000
+
+
+# --- K1: last_used timestamp inside stt.lock for every decode path and both backends ---
+
+def test_last_used_updates_inside_lock_for_every_whisper_and_parakeet_path(monkeypatch):
+    import parakeet_mlx
+
+    import parachute.stt as stt
+    ticks = iter([float(i) for i in range(1, 50)])
+    monkeypatch.setattr(stt.time, "monotonic", lambda: next(ticks))
+
+    # Whisper: transcribe, warm, and failing transcribe
+    w_locked = []
+    wt = stt.Transcriber(Stt(model=WHISPER, app_vocab=False), "computah")
+    monkeypatch.setattr(stt.mlx_whisper, "transcribe",
+                        lambda audio, **kw: (w_locked.append(wt.lock.locked()), {"text": "hi"})[1])
+    t0 = wt.last_used
+    wt.transcribe(np.zeros(160, np.float32))
+    t1 = wt.last_used
+    wt.warm()
+    t2 = wt.last_used
+    monkeypatch.setattr(stt.mlx_whisper, "transcribe",
+                        lambda audio, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        wt.transcribe(np.zeros(160, np.float32))
+    t3 = wt.last_used
+    assert w_locked == [True, True] and t0 < t1 < t2 < t3
+
+    # Parakeet: transcribe, warm, timed_words, and stream (enter, add, exit)
+    events = []
+    monkeypatch.setattr(parakeet_mlx, "from_pretrained", lambda repo: StreamingFake(events))
+    monkeypatch.setattr(parakeet_mlx.audio, "get_logmel", lambda x, cfg: "mel")
+    pt = stt.Transcriber(Stt(model=PARAKEET, app_vocab=False), "computah")
+    gen = pt._load_parakeet().generate
+    p_locked = []
+    monkeypatch.setattr(pt._parakeet, "generate",
+                        lambda mel, decoding_config: (p_locked.append(pt.lock.locked()), gen(mel, decoding_config))[1])
+    monkeypatch.setattr(pt, "_parakeet_result",
+                        lambda audio: (p_locked.append(pt.lock.locked()), types.SimpleNamespace(text="ok", sentences=[]))[1])
+    p0 = pt.last_used
+    pt.transcribe(np.zeros(160, np.float32))
+    p1 = pt.last_used
+    pt.warm()
+    p2 = pt.last_used
+    pt.timed_words(np.zeros(160, np.float32))
+    p3 = pt.last_used
+    with pt.lock, pt.stream() as s:
+        p4 = pt.last_used
+        s.add(np.zeros(1600, np.float32))
+        p5 = pt.last_used
+    p6 = pt.last_used
+    assert p_locked == [True, True, True] and p0 < p1 < p2 < p3 < p4 < p5 < p6

@@ -22,6 +22,7 @@ from parachute.ledger import Ledger, report
 from parachute.wake import LOOP_RUN, WakeSpotter, loop_counts, parse_command, stop_prefix
 
 POLL_S = 1.0
+KEEP_WARM_S = 300  # K1: silent warm decode after this long idle so model pages aren't swapped out
 HIDE_RETRY_EVERY_S = 1.0  # P5: a panel end_session left on screen is hidden again this often (start to start)...
 HIDE_RETRY_FOR_S = 6.0  # ...this long (live: Skydive ignored a hide right after a stop, not 8 s later); then its icon
 REWAKE_MAX = 2  # L1b: re-chimes in a row for a follow-up that is only the wake word, then no_followup
@@ -132,6 +133,8 @@ class Controller:
         # transcribes; S1: steps 1-3 while the user talks
         self.hiding = None  # P5: the tries at a panel left on screen (_Hiding), else None
         self.hider = ThreadPoolExecutor(1, thread_name_prefix="hide")  # P5: runs those tries off the audio loop
+        self.warm_job = None  # K1: in-flight keep-warm future, at most one
+        self.warmer = ThreadPoolExecutor(1, thread_name_prefix="stt-warm")  # K1: never self.pool or the audio loop
 
     def on_block(self, block) -> None:
         if self.vad.is_speech(block):
@@ -172,6 +175,7 @@ class Controller:
         if self.thread and self.thread is not threading.current_thread():
             # shortcut: if the loop is stuck past 10 s (e.g. mid-transcription) we end the session alongside it
             self.thread.join(10)
+        self.warmer.shutdown(wait=False, cancel_futures=True)  # K1: never wait on an idle warm decode
         self._cancel_hide("exit")
         if self.active:
             self._end("exit")
@@ -1238,6 +1242,18 @@ class Controller:
             if ok:
                 self.we_muted = True
             self.ledger.log("guard", mic_on_s=round(now - self.mic_on_since, 1))
+        last_used = getattr(self.stt, "last_used", None)
+        if (last_used is not None and not self.active and not self.paused and not self.loading and not self._down
+                and self.mute_at is None and self._pending_early is None
+                and now - last_used >= KEEP_WARM_S
+                and (self.warm_job is None or self.warm_job.done())):
+            self.warm_job = self.warmer.submit(self._keep_warm)
+
+    def _keep_warm(self) -> None:
+        try:
+            self.stt.warm()
+        except Exception as e:
+            debug(lambda: f"stt: keep-warm failed ({type(e).__name__})")  # type only; no ledger event
 
 
 def _prewarm_wasted(path: str, now: float | None = None) -> dict[str, int]:
