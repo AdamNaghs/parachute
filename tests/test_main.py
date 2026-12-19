@@ -2201,14 +2201,15 @@ def test_live_box_hides_when_the_command_isnt_typed(env, monkeypatch, fake_live)
     assert [c[0] for c in fake_live.calls] == ["show", "hide"]
 
 
-def test_live_box_off_and_busy_skydive_get_no_live_worker(env, monkeypatch, fake_live):
-    live_env(env, monkeypatch)
-    env.cfg.stt.live_transcript = False
-    env.say("Computah, open Safari")
-    assert FakeLive.made == [] and fake_live.calls == []  # off: no worker, no box (not even the typed text)
-    env.cfg.stt.live_transcript, env.cfg.skydive.busy_wake, env.sky.working = True, "queue", True
-    env.say("Computah, open Finder")
-    assert FakeLive.made == []  # Skydive is busy: nothing is typed now
+def test_live_box_off_and_busy_skydive_get_no_live_worker(voice, monkeypatch, fake_live):
+    live_env(voice, monkeypatch)
+    voice.cfg.stt.live_transcript = False
+    voice.run(["Computah, open Safari", "open Safari"], VOICE_SPEECH)
+    assert FakeLive.made == [] and fake_live.calls == []  # Voice off: no worker, no box
+    voice.cfg.skydive.delivery, voice.cfg.stt.live_transcript = "text", True
+    voice.cfg.skydive.busy_wake, voice.sky.working = "queue", True
+    voice.say("Computah, open Finder")
+    assert FakeLive.made == [] and fake_live.calls == []  # Typed busy queue: nothing is typed now
 
 
 def test_whisper_never_previews_the_box_shows_only_the_typed_text(env, monkeypatch, fake_live):
@@ -2235,10 +2236,17 @@ def test_live_box_follow_up_after_a_bare_wake(env, monkeypatch, fake_live):
 def test_voice_mode_hides_the_box_before_skydive_listens(voice, monkeypatch, fake_live):
     from parachute.wake import parse_command
     monkeypatch.setattr(m, "parse_command", parse_command)
+    voice.cfg.stt.live_transcript = True
     FakeLive.script = [("Computah, open Safari", "")]
     monkeypatch.setattr(m.Controller, "_helper_answers", lambda self: False)  # no helper: Skydive hears it again
+    order = []
+    ensure_voice = voice.sky.ensure_voice
+    voice.sky.ensure_voice = lambda: order.append("ensure_voice") or ensure_voice()
+    for name in ("show", "hide", "finish"):
+        setattr(fake_live, name, lambda *a, name=name: (order.append(name), fake_live.calls.append((name, *a))))
     voice.run(["Computah, open Safari", "open Safari"], VOICE_SPEECH)
-    assert [c[0] for c in fake_live.calls] == ["show", "hide"]
+    assert order[:3] == ["show", "hide", "ensure_voice"]  # wake-stage box hidden before Skydive listens
+    assert fake_live.calls == [("show", "open Safari", "", None), ("hide",), ("finish", "open Safari", 2.0)]
 
 
 def test_the_live_text_is_never_logged(env, monkeypatch, fake_live, capsys, debug_on):
@@ -2247,6 +2255,180 @@ def test_the_live_text_is_never_logged(env, monkeypatch, fake_live, capsys, debu
     assert "secret" not in capsys.readouterr().out
     assert "secret" not in env.path.read_text()
     assert [e["event"] for e in env.events()] == ["wake", "command"]  # the ledger is unchanged
+
+
+# --- V1: box per delivery mode (Typed always on; Voice follows stt.live_transcript) ---
+
+def _record_overlay(box, order):
+    for name in ("show", "hide", "finish"):
+        def call(*a, name=name):
+            order.append(name)
+            box.calls.append((name, *a))
+        setattr(box, name, call)
+
+
+def test_typed_mode_shows_and_finishes_the_box_even_with_the_switch_off(env, monkeypatch, fake_live):
+    live_env(env, monkeypatch, ("Computah, open", ""))
+    env.cfg.skydive.delivery, env.cfg.stt.live_transcript = "text", False
+    env.sky.frame = lambda: BOTH
+    env.say("Computah, open Safari")
+    assert len(FakeLive.made) == 1
+    assert fake_live.calls == [("show", "open", "", BOTH), ("finish", "open Safari", 2.0)]
+    fake_live.calls.clear()
+    FakeLive.made.clear()
+    env.stt.backend = "whisper"
+    env.say("Computah, open Notes")
+    assert FakeLive.made == [] and fake_live.calls == [("show", "open Notes", "", BOTH), ("finish", "open Notes", 2.0)]
+
+
+def test_voice_box_off_makes_no_live_worker_and_no_overlay_calls(voice, monkeypatch, fake_live):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    assert voice.cfg.stt.live_transcript is False
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
+    assert FakeLive.made == [] and fake_live.calls == []
+    monkeypatch.setattr(m.Controller, "_helper_answers", lambda self: False)  # one-breath repeat asked
+    voice.run(["Computah, open Safari", "open Safari"], VOICE_SPEECH)
+    assert FakeLive.made == [] and fake_live.calls == []
+    voice.sky.working, voice.sky.visible, voice.cfg.skydive.busy_wake = True, True, "listen"
+    voice.say("Computah, also open Finder")
+    assert FakeLive.made == [] and fake_live.calls == []
+
+
+def test_voice_box_on_parakeet_feeds_from_listen_at_mutes_first_and_finishes(voice, monkeypatch, fake_live):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    voice.cfg.stt.live_transcript = True
+    frames = iter([LAUNCHER_ONLY, BOTH])  # wake capture saw launcher; voice capture must re-read Skydive's frame
+    voice.sky.frame = lambda: next(frames)
+    order, fed = [], []
+    _record_overlay(fake_live, order)
+    ensure_typing = voice.sky.ensure_typing
+    voice.sky.ensure_typing = lambda: order.append("mute") or ensure_typing()
+    voice.sky.usage = lambda: order.append("usage") or WEEKLY
+
+    class RecordingLive:
+        def __init__(self, stt, on_text):
+            self.on_text, self.sent = on_text, False
+            fed.append(self)
+
+        def feed(self, block, speech):
+            self.blocks = getattr(self, "blocks", []) + [block]
+            if not self.sent and speech:
+                self.sent = True
+                self.on_text("open", " Saf")
+
+        def close(self):
+            order.append("close")
+
+    monkeypatch.setattr(m, "Live", RecordingLive)
+    voice.run(["Computah", "Computah, open Safari"], VOICE_SPEECH)
+    end = 5 + 10 + int(voice.cfg.capture.end_silence_s * 10)  # stops at end_silence_s
+    assert len(fed) == 2 and len(fed[1].blocks) == end and voice.ctl.mic.read == len(QUIET) + end  # from listen_at
+    assert order == ["close", "show", "mute", "usage", "close", "show", "finish"]  # wake close; voice: mute before close/finish
+    assert fake_live.calls == [("show", "open", " Saf", LAUNCHER_ONLY), ("show", "open Safari", "", BOTH),
+                               ("finish", "open Safari", 2.0)]
+
+
+def test_voice_box_on_whisper_shows_only_finish_after_mute(voice, monkeypatch, fake_live):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    voice.cfg.stt.live_transcript, voice.stt.backend = True, "whisper"
+    voice.sky.frame = lambda: BOTH
+    order = []
+    _record_overlay(fake_live, order)
+    ensure_typing = voice.sky.ensure_typing
+    voice.sky.ensure_typing = lambda: order.append("mute") or ensure_typing()
+    voice.run(["Computah", "open Safari"], VOICE_SPEECH)
+    assert FakeLive.made == [] and order == ["mute", "show", "finish"]
+    assert fake_live.calls == [("show", "open Safari", "", BOTH), ("finish", "open Safari", 2.0)]
+
+
+@pytest.mark.parametrize("outcome", ["stop", "no_speech", "unparsed"])
+def test_voice_box_on_stop_or_no_speech_hides_and_never_finishes(voice, monkeypatch, fake_live, outcome):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    voice.cfg.stt.live_transcript = True
+    order = []
+    _record_overlay(fake_live, order)
+    ensure_typing = voice.sky.ensure_typing
+    voice.sky.ensure_typing = lambda: order.append("mute") or ensure_typing()
+    if outcome == "no_speech":
+        voice.run(["Computah"], [0] * 80)
+        assert order == ["mute", "hide"]
+    else:
+        transcribe = voice.stt.transcribe
+
+        def with_voice_preview(audio):
+            FakeLive.script = [("open", "")]  # loaded before _voice_listen's Live closes
+            return transcribe(audio)
+        voice.stt.transcribe = lambda audio: (
+            setattr(voice.stt, "transcribe", transcribe), with_voice_preview(audio))[1]
+        if outcome == "stop":
+            voice.run(["Computah", "stop"], VOICE_SPEECH)
+        else:
+            voice.run(["Computah", "Computah"], VOICE_SPEECH)
+        assert order == ["mute", "show", "hide"]  # mute first; shown preview hidden, never finished
+    assert not [c for c in fake_live.calls if c[0] == "finish"]
+
+
+def test_voice_busy_listen_with_box_on_shows_and_finishes_and_stop_hides(voice, monkeypatch, fake_live):
+    from parachute.wake import parse_command
+    monkeypatch.setattr(m, "parse_command", parse_command)
+    voice.cfg.stt.live_transcript = True
+    voice.sky.working, voice.sky.visible, voice.sky.frame = True, True, lambda: BOTH
+    voice.cfg.skydive.busy_wake = "listen"
+    order = []
+    _record_overlay(fake_live, order)
+    ensure_voice = voice.sky.ensure_voice
+    voice.sky.ensure_voice = lambda: order.append("ensure_voice") or ensure_voice()
+    FakeLive.script = [("Computah, also open", " Fin")]
+    voice.say("Computah, also open Finder")
+    assert order == ["ensure_voice", "show", "finish"]
+    assert fake_live.calls[0] == ("show", "also open", " Fin", BOTH)
+    assert fake_live.calls[-1] == ("finish", "also open Finder", 2.0)
+
+    fake_live.calls.clear()
+    FakeLive.made.clear()
+    voice.cfg.skydive.busy_wake, voice.stt.backend = "queue", "whisper"  # Voice turns queue into listen
+    voice.say("Computah, also open Notes")
+    assert FakeLive.made == [] and fake_live.calls == [("show", "also open Notes", "", BOTH),
+                                                       ("finish", "also open Notes", 2.0)]
+
+    fake_live.calls.clear()
+    voice.stt.backend = "parakeet"
+    FakeLive.script = [("Computah, open", "")]
+    voice.say("Computah stop")
+    assert fake_live.calls[-1] == ("hide",) and not [c for c in fake_live.calls if c[0] == "finish"]
+
+
+@pytest.mark.parametrize("case", ["unmuted", "typed_all", "stop", "bare_wake"])
+def test_s1c_with_box_on_keeps_call_order_and_finishes_after_utterance(early, fake_live, case):
+    early.cfg.stt.live_transcript = True
+    early.sky.frame = lambda: BOTH
+    for name in ("show", "hide", "finish"):
+        setattr(fake_live, name, lambda *a, name=name: (early.sky.calls.append((name,)),
+                                                        fake_live.calls.append((name, *a))))
+    if case == "unmuted":
+        early.go(ONE_BREATH, heard={2: "Comp", 3: "Hello", 5: "Computah,"})
+        assert names(early.sky) == OPENED + ["send_prefix", "unmute", "chime", "show", "finish"]
+        assert fake_live.calls == [("show", ONE_BREATH[10:], "", BOTH), ("finish", ONE_BREATH[10:], 2.0)]
+        assert early.ctl.mute_at == pytest.approx(early.ctl.heard_at + m.END_MUTE_S)
+    elif case == "typed_all":
+        early.lag = None
+        early.go("Computah, open Safari", ready=99, n=10)
+        assert names(early.sky) == OPENED + ["send_prefix", "ensure_typing", "show", "finish"]
+        assert fake_live.calls == [("show", "open Safari", "", BOTH), ("finish", "open Safari", 2.0)]
+    elif case == "stop":
+        early.words = [("Computah,", 0.1, 0.6), ("stop", 0.7, 1.0)]
+        early.go("Computah, stop", ready=12)
+        assert names(early.sky)[-4:] == ["ensure_typing", "hide", "stop_task", "end_session"]
+        assert fake_live.calls == [("hide",)]
+    else:
+        early.words = [("Computah,", 0.1, 0.6)]
+        early.go("Computah", "open Safari", after=[0] * 3 + [1] * 10 + [0] * 10)
+        assert names(early.sky) == OPENED + ["unmute", "chime", "ensure_typing", "show", "finish"]
+        assert fake_live.calls == [("show", "open Safari", "", BOTH), ("finish", "open Safari", 2.0)]
 
 
 # --- S1: start while talking (skydive.start_while_talking): Skydive's mic goes on once the wake word is confirmed

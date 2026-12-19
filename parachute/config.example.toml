@@ -12,7 +12,7 @@ model = "mlx-community/parakeet-tdt-0.6b-v3"  # parakeet: about 3x faster, half 
 language = "en"                         # Whisper only ("" = auto-detect, ~0.85 s slower); Parakeet always detects the language
 initial_prompt = "Skydive, Safari, Brave, Finder, Slack, Gmail."  # names the speech model should spell right (the wake word is added for you)
 app_vocab = false                       # also add your installed app names to that prompt (raised WER in tests)
-live_transcript = true                  # show what you say in a box below Skydive while Parachute transcribes a command
+live_transcript = false                 # Voice mode: also show what you say in a box below Skydive (Typed mode always shows it)
 
 [capture]
 lookback_s = 2.0                        # audio kept from before the trigger (contains the wake word)
